@@ -33,8 +33,41 @@ pub fn sigmoid(x: &Tensor) -> Tensor {
     x.sigmoid()
 }
 
+pub fn log_sigmoid(x: &Tensor) -> Tensor {
+    x.log_sigmoid()
+}
+
+pub fn leaky_relu(x: &Tensor, negative_slope: f64) -> Tensor {
+    x.leaky_relu(negative_slope)
+}
+
+pub fn elu(x: &Tensor, alpha: f64) -> Tensor {
+    x.elu(alpha)
+}
+
+pub fn softplus(x: &Tensor) -> Tensor {
+    x.softplus()
+}
+
+pub fn mish(x: &Tensor) -> Tensor {
+    x.mish()
+}
+
+/// SwiGLU gated activation: `silu(gate) * up`.
+pub fn swiglu(gate: &Tensor, up: &Tensor) -> Tensor {
+    gate.silu() * up
+}
+
 pub fn softmax(x: &Tensor) -> Tensor {
     x.softmax()
+}
+
+pub fn log_softmax(x: &Tensor) -> Tensor {
+    x.log_softmax()
+}
+
+pub fn log_softmax_axis(x: &Tensor, axis: usize) -> Tensor {
+    x.log_softmax_axis(axis)
 }
 
 /// Layer normalization over the last axis of any rank `>= 1` tensor.
@@ -87,6 +120,80 @@ pub fn mse_loss(pred: &Tensor, target: &Tensor) -> Tensor {
     mse(pred, target)
 }
 
+/// Mean absolute error (L1) loss.
+pub fn l1_loss(pred: &Tensor, target: &Tensor) -> Tensor {
+    (pred - target).abs().mean()
+}
+
+/// Smooth L1 loss with quadratic transition threshold `beta`.
+pub fn smooth_l1_loss(pred: &Tensor, target: &Tensor, beta: f64) -> Tensor {
+    if beta <= 0.0 {
+        return l1_loss(pred, target);
+    }
+    let d = pred - target;
+    let abs_d = d.abs();
+    let quad = (&d * &d) * (0.5 / beta);
+    let lin = &abs_d - (0.5 * beta);
+    Tensor::where_select(&abs_d.lt_scalar(beta), &quad, &lin).mean()
+}
+
+/// Huber loss with quadratic-to-linear threshold `delta`.
+pub fn huber_loss(pred: &Tensor, target: &Tensor, delta: f64) -> Tensor {
+    let d = pred - target;
+    let abs_d = d.abs();
+    let quad = (&d * &d) * 0.5;
+    let lin = (&abs_d - (0.5 * delta)) * delta;
+    Tensor::where_select(&abs_d.lt_scalar(delta), &quad, &lin).mean()
+}
+
+/// Binary cross-entropy loss from unnormalized logits and targets in `[0, 1]`.
+/// Automatically upcasts low-precision inputs to `f32` for numerical stability.
+pub fn bce_with_logits(logits: &Tensor, targets: &Tensor) -> Tensor {
+    let l = if logits.dtype().is_low_precision() {
+        logits.to_f32()
+    } else {
+        logits.clone()
+    };
+    let t = if targets.dtype() != l.dtype() {
+        targets.to_dtype(l.dtype())
+    } else {
+        targets.clone()
+    };
+    (l.softplus() - &l * &t).mean()
+}
+
+/// Kullback-Leibler divergence `KL(target_probs || exp(log_probs))` summed over the last axis
+/// and averaged over any leading batch dimensions.
+pub fn kl_div(log_probs: &Tensor, target_probs: &Tensor) -> Tensor {
+    let lp = if log_probs.dtype().is_low_precision() {
+        log_probs.to_f32()
+    } else {
+        log_probs.clone()
+    };
+    let tp = if target_probs.dtype() != lp.dtype() {
+        target_probs.to_dtype(lp.dtype())
+    } else {
+        target_probs.clone()
+    };
+    let safe_tp = tp.max_scalar(1e-12);
+    let positive = tp.gt_scalar(0.0);
+    let term = Tensor::where_select(&positive, &(&tp * &(safe_tp.log() - &lp)), &lp.zeros_like());
+    let rank = term.ndim();
+    if rank <= 1 {
+        term.sum()
+    } else {
+        term.sum_axis(rank - 1).mean()
+    }
+}
+
+/// Cosine similarity between `a` and `b` along `axis`, with numerical floor `eps`.
+pub fn cosine_similarity(a: &Tensor, b: &Tensor, axis: usize, eps: f64) -> Tensor {
+    let dot = (a * b).sum_axis(axis);
+    let na = (a * a).sum_axis(axis).max_scalar(eps * eps).sqrt();
+    let nb = (b * b).sum_axis(axis).max_scalar(eps * eps).sqrt();
+    dot / (na * nb)
+}
+
 /// Cross-entropy loss from unnormalized logits and integer class target(s).
 /// Automatically upcasts low-precision logits (`bf16`/`f16`) to `f32` for numerical stability.
 pub fn cross_entropy(logits: &Tensor, target: &Tensor) -> Tensor {
@@ -118,6 +225,63 @@ pub fn cross_entropy(logits: &Tensor, target: &Tensor) -> Tensor {
         &(flat_logits, flat_targets),
     )
     .mean()
+}
+
+/// Cross-entropy loss with optional `label_smoothing` in `[0, 1)` and `ignore_index` masking
+/// (e.g. `Some(-100)` for padded sequence tokens).
+pub fn cross_entropy_with_options(
+    logits: &Tensor,
+    target: &Tensor,
+    label_smoothing: f64,
+    ignore_index: Option<i64>,
+) -> Tensor {
+    let logits_owned;
+    let logits = if logits.dtype().is_low_precision() {
+        logits_owned = logits.to_f32();
+        &logits_owned
+    } else {
+        logits
+    };
+    let rank = logits.ndim();
+    if rank == 0 {
+        return Tensor::from_error(crate::error::Error::msg(
+            "cross_entropy_with_options requires logits rank >= 1",
+        ));
+    }
+    let classes = logits.shape()[rank - 1];
+    let (flat_logits, flat_targets) = if rank == 1 {
+        (logits.reshape(&[1, classes]), target.reshape(&[1]))
+    } else {
+        let flat_n: usize = logits.shape()[..rank - 1].iter().product();
+        (
+            logits.reshape(&[flat_n, classes]),
+            target.reshape(&[flat_n]),
+        )
+    };
+    let log_probs = flat_logits.log_softmax_axis(1);
+    let (safe_targets, valid_mask) = match ignore_index {
+        Some(ign) => {
+            let valid = flat_targets.ne_scalar(ign as f64);
+            let safe = Tensor::where_select(&valid, &flat_targets, &flat_targets.zeros_like());
+            (safe, Some(valid))
+        }
+        None => (flat_targets, None),
+    };
+    let nll = -log_probs.gather(1, &safe_targets.unsqueeze(1)).squeeze(1);
+    let per_sample = if label_smoothing > 0.0 {
+        let smooth = -log_probs.mean_axis(1);
+        nll * (1.0 - label_smoothing) + smooth * label_smoothing
+    } else {
+        nll
+    };
+    match valid_mask {
+        Some(valid) => {
+            let valid_f = valid.where_scalars(1.0, 0.0).to_dtype(per_sample.dtype());
+            let denom = valid_f.sum().max_scalar(1.0);
+            (per_sample * valid_f).sum() / denom
+        }
+        None => per_sample.mean(),
+    }
 }
 
 /// Scaled dot-product attention: `softmax((Q @ K^T) / sqrt(d) + mask) @ V`.

@@ -74,10 +74,10 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ### Elementwise, Activations, Comparisons, and Reductions
 - Binary: `add`, `sub`, `mul`, `div`, `pow(&Tensor)`, `powf(f64)`, `maximum`, `minimum`, `max_scalar(f64)`, `min_scalar(f64)`, `clamp(lo, hi)`, `modulo`
-- Unary: `neg`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `relu`, `gelu`, `silu`, `floor`, `ceil`, `round`, `sign`
+- Unary: `neg`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `log_sigmoid`, `relu`, `leaky_relu(slope)`, `elu(alpha)`, `softplus`, `mish`, `gelu`, `silu`, `floor`, `ceil`, `round`, `sign`
 - Comparisons: `eq_tensor`, `ne_tensor`, `lt`, `le`, `gt`, `ge`, `eq_scalar`, `ne_scalar`, `lt_scalar`, `le_scalar`, `gt_scalar`, `ge_scalar`
 - Conditional: `Tensor::where_select(cond, on_true, on_false)`, `cond.where_scalars(on_true: f64, on_false: f64)`
-- Reductions: `sum()`, `sum_axis(ax)`, `sum_axes(&[ax])`, `mean()`, `mean_axis(ax)`, `mean_axes(&[ax])`, `max()`, `max_axis(ax)`, `min()`, `min_axis(ax)`, `var()`, `var_axis(ax)`, `std()`, `std_axis(ax)`, `norm()`, `logsumexp()`, `logsumexp_axis(ax)`, `softmax()`, `softmax_axis(ax)`
+- Reductions: `sum()`, `sum_axis(ax)`, `sum_axes(&[ax])`, `mean()`, `mean_axis(ax)`, `mean_axes(&[ax])`, `max()`, `max_axis(ax)`, `min()`, `min_axis(ax)`, `var()`, `var_axis(ax)`, `std()`, `std_axis(ax)`, `norm()`, `logsumexp()`, `logsumexp_axis(ax)`, `softmax()`, `softmax_axis(ax)`, `log_softmax()`, `log_softmax_axis(ax)`
 
 ### Linear Algebra, Shapes, Indexing, and Vision
 - `a.matmul(&b)`, `a.matmul_in(&b, out_dtype: Dtype)`, `einsum(subscripts: &str, operands: &[&Tensor])` (also `Tensor::einsum`)
@@ -124,10 +124,11 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `Dropout::new(p)` -> `.forward(&x, training)`
 
 ### Functional `nn` Helpers
-- `nn::relu`, `nn::gelu`, `nn::silu`, `nn::sigmoid`, `nn::softmax`, `nn::dropout(&x, p)`, `nn::sample(&logits)`
+- `nn::relu`, `nn::leaky_relu(&x, slope)`, `nn::elu(&x, alpha)`, `nn::softplus`, `nn::mish`, `nn::swiglu(&gate, &up)`, `nn::gelu`, `nn::silu`, `nn::sigmoid`, `nn::log_sigmoid`, `nn::softmax`, `nn::log_softmax`, `nn::log_softmax_axis(&x, axis)`, `nn::dropout(&x, p)`, `nn::sample(&logits)`
 - `nn::layer_norm(&x, &gain, &bias, eps)`
-- `nn::mse(&pred, &target)` / `nn::mse_loss(&pred, &target)`
-- `nn::cross_entropy(&logits, &targets)`
+- `nn::mse(&pred, &target)` / `nn::mse_loss(&pred, &target)`, `nn::l1_loss(&pred, &target)`, `nn::smooth_l1_loss(&pred, &target, beta)`, `nn::huber_loss(&pred, &target, delta)`
+- `nn::bce_with_logits(&logits, &targets)`, `nn::kl_div(&log_probs, &target_probs)`, `nn::cosine_similarity(&a, &b, axis, eps)`
+- `nn::cross_entropy(&logits, &targets)`, `nn::cross_entropy_with_options(&logits, &targets, label_smoothing, ignore_index)`
 - `nn::scaled_dot_product_attention(&q, &k, &v, mask: Option<&Tensor>)`
 - `nn::causal_mask(seq_len: usize) -> Tensor`
 - `nn::fp8_matmul(&x, &w)`, `nn::fp8_linear(&linear, &x)`

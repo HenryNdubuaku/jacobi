@@ -1112,3 +1112,121 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
     assert_eq!(eval_out.shape(), vec![4, 4, 4, 3]);
     Ok(())
 }
+
+#[test]
+fn activations_and_losses() -> Result<()> {
+    init_cpu();
+
+    // Activations including 0.0 and large magnitudes (NaN-free forward & backward)
+    let x = Tensor::from_f32(&[-50.0, -2.0, 0.0, 2.0, 50.0], &[5]);
+
+    let sp = nn::softplus(&x);
+    let sp_v = sp.to_vec_f32()?;
+    assert!(sp_v[0].abs() < 1e-6);
+    assert!((sp_v[2] - 2.0_f32.ln()).abs() < 1e-5);
+    assert!((sp_v[4] - 50.0).abs() < 1e-4);
+    let dsp = grad(|t: Tensor| nn::softplus(&t).sum(), &x).to_vec_f32()?;
+    assert!(dsp.iter().all(|v| v.is_finite()));
+    assert!((dsp[2] - 0.5).abs() < 1e-5);
+    assert!((dsp[4] - 1.0).abs() < 1e-5);
+
+    let ls = nn::log_sigmoid(&x).to_vec_f32()?;
+    assert!((ls[0] - (-50.0)).abs() < 1e-4);
+    assert!((ls[2] - (-2.0_f32.ln())).abs() < 1e-5);
+    assert!(ls[4].abs() < 1e-6);
+    let dls = grad(|t: Tensor| nn::log_sigmoid(&t).sum(), &x).to_vec_f32()?;
+    assert!(dls.iter().all(|v| v.is_finite()));
+    assert!((dls[0] - 1.0).abs() < 1e-5);
+    assert!((dls[2] - 0.5).abs() < 1e-5);
+
+    let lrelu = nn::leaky_relu(&x, 0.1).to_vec_f32()?;
+    assert_close(&lrelu, &[-5.0, -0.2, 0.0, 2.0, 50.0], 1e-5);
+
+    let elu_v = nn::elu(&x, 1.0).to_vec_f32()?;
+    assert!((elu_v[1] - ((-2.0_f32).exp() - 1.0)).abs() < 1e-5);
+    assert!((elu_v[3] - 2.0).abs() < 1e-5);
+    let delu = grad(|t: Tensor| nn::elu(&t, 1.0).sum(), &x).to_vec_f32()?;
+    assert!(delu.iter().all(|v| v.is_finite()));
+
+    let mish_v = nn::mish(&Tensor::from_f32(&[-1.0, 0.0, 1.0], &[3])).to_vec_f32()?;
+    let expected_mish: Vec<f32> = [-1.0_f32, 0.0, 1.0]
+        .iter()
+        .map(|&v| v * (1.0 + v.exp()).ln().tanh())
+        .collect();
+    assert_close(&mish_v, &expected_mish, 1e-5);
+
+    let gate = Tensor::from_f32(&[0.5, -1.0], &[2]);
+    let up = Tensor::from_f32(&[2.0, 3.0], &[2]);
+    let sg = nn::swiglu(&gate, &up).to_vec_f32()?;
+    let expected_sg = [
+        0.5 * (1.0 / (1.0 + (-0.5_f32).exp())) * 2.0,
+        -(1.0 / (1.0 + (1.0_f32).exp())) * 3.0,
+    ];
+    assert_close(&sg, &expected_sg, 1e-5);
+
+    // log_softmax vs log(softmax)
+    let logits2d = Tensor::from_f32(&[1.0, 2.0, 3.0, -1.0, 0.0, 1.0], &[2, 3]);
+    let lsm = nn::log_softmax(&logits2d);
+    assert_close(&lsm.exp().sum_axis(1).to_vec_f32()?, &[1.0, 1.0], 1e-5);
+
+    // Losses: BCE, L1, Smooth L1, Huber, KL div, cosine similarity
+    let bce_logits = Tensor::from_f32(&[-20.0, 0.0, 20.0], &[3]);
+    let bce_targets = Tensor::from_f32(&[0.0, 1.0, 1.0], &[3]);
+    let bce = nn::bce_with_logits(&bce_logits, &bce_targets).item()?;
+    assert!((bce - 2.0_f32.ln() / 3.0).abs() < 1e-5);
+    let dbce = grad(
+        |l: Tensor| nn::bce_with_logits(&l, &bce_targets),
+        &bce_logits,
+    )
+    .to_vec_f32()?;
+    assert_close(&dbce, &[0.0, -0.5 / 3.0, 0.0], 1e-5);
+
+    let pred = Tensor::from_f32(&[0.0, 0.5, 3.0], &[3]);
+    let targ = Tensor::from_f32(&[0.0, 0.0, 0.0], &[3]);
+    assert!((nn::l1_loss(&pred, &targ).item()? - 3.5 / 3.0).abs() < 1e-5);
+    let sl1 = nn::smooth_l1_loss(&pred, &targ, 1.0).item()?;
+    assert!((sl1 - (0.0 + 0.125 + 2.5) / 3.0).abs() < 1e-5);
+    let hub = nn::huber_loss(&pred, &targ, 1.0).item()?;
+    assert!((hub - (0.0 + 0.125 + 2.5) / 3.0).abs() < 1e-5);
+
+    let p = Tensor::from_f32(&[0.2, 0.5, 0.3, 0.0, 1.0, 0.0], &[2, 3]);
+    let q_log = Tensor::from_f32(&[0.25, 0.5, 0.25, 0.1, 0.8, 0.1], &[2, 3]).log();
+    let kl = nn::kl_div(&q_log, &p).item()?;
+    let expected_kl = (0.2 * (0.2_f32 / 0.25).ln()
+        + 0.5 * 0.0
+        + 0.3 * (0.3_f32 / 0.25).ln()
+        + 1.0 * (1.0_f32 / 0.8).ln())
+        / 2.0;
+    assert!((kl - expected_kl).abs() < 1e-5);
+
+    let a = Tensor::from_f32(&[1.0, 0.0, 0.0, 3.0, 4.0, 0.0], &[2, 3]);
+    let b = Tensor::from_f32(&[1.0, 0.0, 0.0, -3.0, -4.0, 0.0], &[2, 3]);
+    assert_close(
+        &nn::cosine_similarity(&a, &b, 1, 1e-8).to_vec_f32()?,
+        &[1.0, -1.0],
+        1e-5,
+    );
+
+    // cross_entropy_with_options: ignore_index + label_smoothing + gradient
+    let ce_logits = Tensor::from_f32(&[2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 10.0, -10.0, -10.0], &[3, 3]);
+    let ce_targets = Tensor::from_i32(&[0, 1, -100], &[3]);
+    let ce_ign = nn::cross_entropy_with_options(&ce_logits, &ce_targets, 0.0, Some(-100)).item()?;
+    let ce_ref = nn::cross_entropy(
+        &ce_logits.slice_axis(0, 0, 2),
+        &Tensor::from_i32(&[0, 1], &[2]),
+    )
+    .item()?;
+    assert!((ce_ign - ce_ref).abs() < 1e-5);
+
+    let ce_smooth =
+        nn::cross_entropy_with_options(&ce_logits, &ce_targets, 0.1, Some(-100)).item()?;
+    assert!(ce_smooth > ce_ign);
+    let dce = grad(
+        |l: Tensor| nn::cross_entropy_with_options(&l, &ce_targets, 0.1, Some(-100)),
+        &ce_logits,
+    )
+    .to_vec_f32()?;
+    // Ignored row (index 2) must receive zero gradient.
+    assert_close(&dce[6..9], &[0.0, 0.0, 0.0], 1e-6);
+    Ok(())
+}

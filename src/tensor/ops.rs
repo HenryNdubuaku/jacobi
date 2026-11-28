@@ -145,6 +145,40 @@ impl Tensor {
         self * (inner.tanh() + 1.0) * 0.5
     }
 
+    /// Numerically stable softplus: `log(1 + exp(x))` with NaN-free gradients everywhere.
+    pub fn softplus(&self) -> Self {
+        let pos = self.ge_scalar(0.0);
+        let zeros = self.zeros_like();
+        let safe_neg = Tensor::where_select(&pos, &-self, &zeros);
+        let safe_pos = Tensor::where_select(&pos, &zeros, self);
+        let pos_branch = self + (safe_neg.exp() + 1.0).log();
+        let neg_branch = (safe_pos.exp() + 1.0).log();
+        Tensor::where_select(&pos, &pos_branch, &neg_branch)
+    }
+
+    /// Numerically stable log-sigmoid: `log(sigmoid(x)) = -softplus(-x)`.
+    pub fn log_sigmoid(&self) -> Self {
+        -(-self).softplus()
+    }
+
+    /// Leaky ReLU: `x` when `x >= 0`, else `negative_slope * x`.
+    pub fn leaky_relu(&self, negative_slope: f64) -> Self {
+        Tensor::where_select(&self.ge_scalar(0.0), self, &(self * negative_slope))
+    }
+
+    /// Exponential Linear Unit (ELU): `x` when `x >= 0`, else `alpha * (exp(x) - 1)`.
+    pub fn elu(&self, alpha: f64) -> Self {
+        let pos = self.ge_scalar(0.0);
+        let safe_neg = Tensor::where_select(&pos, &self.zeros_like(), self);
+        let neg_branch = (safe_neg.exp() - 1.0) * alpha;
+        Tensor::where_select(&pos, self, &neg_branch)
+    }
+
+    /// Mish activation: `x * tanh(softplus(x))`.
+    pub fn mish(&self) -> Self {
+        self * &self.softplus().tanh()
+    }
+
     // ------------------------------------------------------------------
     // Comparisons & Conditional Select
     // ------------------------------------------------------------------
@@ -459,6 +493,50 @@ impl Tensor {
             let s = tr.graph.reduce_sum(&e, &[full_axis]);
             let sb = tr.graph.broadcast_along(&s, &shape, kept);
             let val = tr.graph.ewise("divide", e, sb)?;
+            Ok(BVal {
+                val,
+                bdims: v.bdims,
+            })
+        })
+    }
+
+    /// Log-softmax along the last axis.
+    pub fn log_softmax(&self) -> Self {
+        let rank = self.ndim();
+        if rank == 0 {
+            return Self::from_error(Error::msg("log_softmax needs rank >= 1"));
+        }
+        self.log_softmax_axis(rank - 1)
+    }
+
+    /// Log-softmax along `axis`.
+    pub fn log_softmax_axis(&self, axis: usize) -> Self {
+        let eng = match find_engine(&[self]) {
+            Ok(e) => e,
+            Err(e) => return Self::from_error(e),
+        };
+        trace_or_eager(eng.as_ref(), |tr| {
+            let v = tr.lift(self)?;
+            let per = per_shape(&v);
+            if axis >= per.len() {
+                return Err(Error::msg(format!(
+                    "log_softmax axis {} out of range for shape {:?}",
+                    axis, per
+                )));
+            }
+            let full_axis = v.bdims + axis;
+            let shape = v.val.shape.clone();
+            let kept: Vec<usize> = (0..shape.len()).filter(|&d| d != full_axis).collect();
+            let m = tr
+                .graph
+                .reduce("maximum", f64::NEG_INFINITY, &v.val, &[full_axis]);
+            let mb = tr.graph.broadcast_along(&m, &shape, kept.clone());
+            let d = tr.graph.ewise("subtract", v.val.clone(), mb)?;
+            let e = tr.graph.unary("exponential", &d);
+            let s = tr.graph.reduce_sum(&e, &[full_axis]);
+            let ls = tr.graph.unary("log", &s);
+            let lsb = tr.graph.broadcast_along(&ls, &shape, kept);
+            let val = tr.graph.ewise("subtract", d, lsb)?;
             Ok(BVal {
                 val,
                 bdims: v.bdims,
