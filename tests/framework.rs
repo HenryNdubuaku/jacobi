@@ -3386,3 +3386,75 @@ fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()>
     assert_eq!(p2.engine().as_ref().map(jacobi::Engine::id), Some(eng2.id()));
     Ok(())
 }
+
+#[test]
+fn nd_take_one_hot_and_nested_for_loop_vjp() -> Result<()> {
+    init_cpu();
+
+    // 1. N-D `take` (2D [B, T] indices into [V, H] table) + VJP gradient
+    let table = Tensor::from_f32(
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        &[4, 2],
+    );
+    let idx_2d = Tensor::from_i32(&[0, 2, 3, 2, 1, 0], &[2, 3]);
+    let gathered = table.take(&idx_2d);
+    assert_eq!(gathered.shape(), vec![2, 3, 2]);
+    assert_close(
+        &gathered.to_vec_f32()?,
+        &[1.0, 2.0, 5.0, 6.0, 7.0, 8.0, 5.0, 6.0, 3.0, 4.0, 1.0, 2.0],
+        1e-6,
+    );
+    let g_table = grad(|t: Tensor| t.take(&idx_2d).sum(), &table);
+    assert_close(
+        &g_table.to_vec_f32()?,
+        &[2.0, 2.0, 1.0, 1.0, 2.0, 2.0, 1.0, 1.0],
+        1e-6,
+    );
+
+    // 2. N-D `one_hot` (2D [S, K] top-k indices -> [S, K, E])
+    let top_idx = Tensor::from_i32(&[0, 3, 2, 1], &[2, 2]);
+    let oh = top_idx.one_hot(4);
+    assert_eq!(oh.shape(), vec![2, 2, 4]);
+    assert_close(
+        &oh.to_vec_f32()?,
+        &[
+            1.0, 0.0, 0.0, 0.0, // (0, 0) -> 0
+            0.0, 0.0, 0.0, 1.0, // (0, 1) -> 3
+            0.0, 0.0, 1.0, 0.0, // (1, 0) -> 2
+            0.0, 1.0, 0.0, 0.0, // (1, 1) -> 1
+        ],
+        1e-6,
+    );
+
+    // 3. Nested `for_loop` inside `for_loop` inside `grad` (looped-core transformer pattern)
+    let w = Tensor::from_f32(&[1.1, 0.9, 1.2, 0.8], &[2, 2]);
+    let x0 = Tensor::from_f32(&[1.0, -0.5], &[2]);
+    let (y, dw) = value_and_grad(
+        |weights: Tensor| {
+            let h = for_loop(2, x0.clone(), |_pass, st| {
+                for_loop(2, st, |l, inner| {
+                    let wl = weights.dynamic_slice(&l, 1).squeeze(0);
+                    &inner * &wl + 0.1
+                })
+            });
+            (&h * &h).sum()
+        },
+        &w,
+    );
+    let (y_ref, dw_ref) = value_and_grad(
+        |weights: Tensor| {
+            let w0 = weights.slice_axis(0, 0, 1).squeeze(0);
+            let w1 = weights.slice_axis(0, 1, 2).squeeze(0);
+            let mut h = x0.clone();
+            for _ in 0..2 {
+                h = &h * &w0 + 0.1;
+                h = &h * &w1 + 0.1;
+            }
+            (&h * &h).sum()
+        },
+        &w,
+    );
+    assert_close(&[y.item_f32()?], &[y_ref.item_f32()?], 1e-5);
+    assert_close(&dw.to_vec_f32()?, &dw_ref.to_vec_f32()?, 1e-4);
+    Ok(())
+}

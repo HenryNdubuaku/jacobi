@@ -127,6 +127,7 @@ impl InklingConfig {
 /// All 24 physical layers are stacked along axis 0 so the compiled `for_loop` graph stays `O(1)`
 /// in layer count while executing all 48 logical layer visits on device.
 #[module]
+#[derive(Clone)]
 struct InklingShard {
     // Vocab-sharded embeddings & output head (`[vocab_local, H]` / `[H, vocab_local]`)
     embed_w: Tensor,
@@ -193,8 +194,38 @@ fn causal_short_conv(x: &Tensor, w: &Tensor, k: usize) -> Tensor {
 }
 
 impl InklingShard {
+    /// Zero-allocation shape/dtype specification for AOT `shard_map::compile_for` before weight
+    /// materialization so XLA autotunes on empty GPU HBM.
+    fn spec_local(cfg: &InklingConfig, ep_size: usize) -> Self {
+        let h = cfg.hidden_size;
+        let l = cfg.num_hidden_layers;
+        let qd = cfg.num_attention_heads * cfg.head_dim;
+        let kvd = cfg.num_key_value_heads * cfg.head_dim;
+        let v_local = cfg.vocab_size / ep_size;
+        let e_local = cfg.n_routed_experts / ep_size;
+        Self {
+            embed_w: Tensor::spec(&[v_local, h], Dtype::BF16),
+            lm_head_w: Tensor::spec(&[h, v_local], Dtype::BF16),
+            final_norm_g: Tensor::spec(&[h], Dtype::F32),
+            attn_norm_g: Tensor::spec(&[l, h], Dtype::F32),
+            wq: Tensor::spec(&[l, h, qd], Dtype::BF16),
+            wk: Tensor::spec(&[l, h, kvd], Dtype::BF16),
+            wv: Tensor::spec(&[l, h, kvd], Dtype::BF16),
+            wo: Tensor::spec(&[l, qd, h], Dtype::BF16),
+            sconv_w: Tensor::spec(&[l, cfg.sconv_kernel_size, h], Dtype::BF16),
+            mlp_norm_g: Tensor::spec(&[l, h], Dtype::F32),
+            router_w: Tensor::spec(&[l, h, cfg.n_routed_experts], Dtype::F32),
+            router_b: Tensor::spec(&[l, cfg.n_routed_experts], Dtype::F32),
+            w_gate: Tensor::spec(&[l, e_local, h, cfg.intermediate_size], Dtype::BF16),
+            w_up: Tensor::spec(&[l, e_local, h, cfg.intermediate_size], Dtype::BF16),
+            w_down: Tensor::spec(&[l, e_local, cfg.intermediate_size, h], Dtype::BF16),
+            loop_gate_down: Tensor::spec(&[cfg.num_passes, h, cfg.gate_rank], Dtype::BF16),
+            loop_gate_up: Tensor::spec(&[cfg.num_passes, cfg.gate_rank, h], Dtype::BF16),
+        }
+    }
+
     /// Initialize one device's local shard directly in device HBM (called inside `shard_map` so
-    /// all 16 GPUs initialize their ~3.4 GB shards in parallel with zero host-RAM staging).
+    /// all 16 GPUs initialize their ~3.2 GB shards in parallel with zero host-RAM staging).
     fn init_local(cfg: &InklingConfig, ep_size: usize) -> Self {
         let h = cfg.hidden_size;
         let l = cfg.num_hidden_layers;
@@ -296,11 +327,47 @@ impl InklingShard {
                 .transpose()
         }; // [S, E_local]
 
-        // Batched local expert SwiGLU with Inkling gate/up softcaps: 3 fused Tensor Core GEMMs
-        let gate = softcap(&einsum("sh,ehi->sei", &[&m_in, &wg]), cfg.mlp_gate_softcap);
-        let up = softcap(&einsum("sh,ehi->sei", &[&m_in, &wu]), cfg.mlp_up_softcap);
-        let act = &(gate.silu() * up) * &local_routing.to_bf16().unsqueeze(2);
-        let local_out = einsum("sei,eih->sh", &[&act, &wd]).reshape(&[b, t, h]);
+        // Sparse top-k dispatch for single-GPU decode, tiled chunking for large local expert counts
+        // (E_local > 16), or single fused Tensor Core einsum when E_local <= 16 (EP=16).
+        let s_tok = b * t;
+        let local_out = if ep_size == 1 && s_tok <= 4 {
+            let flat_idx = top_idx.reshape(&[s_tok * cfg.num_experts_per_tok]);
+            let wg_sel = wg
+                .take(&flat_idx)
+                .reshape(&[s_tok, cfg.num_experts_per_tok, h, cfg.intermediate_size]);
+            let wu_sel = wu
+                .take(&flat_idx)
+                .reshape(&[s_tok, cfg.num_experts_per_tok, h, cfg.intermediate_size]);
+            let wd_sel = wd
+                .take(&flat_idx)
+                .reshape(&[s_tok, cfg.num_experts_per_tok, cfg.intermediate_size, h]);
+            let gate = softcap(&einsum("sh,skhi->ski", &[&m_in, &wg_sel]), cfg.mlp_gate_softcap);
+            let up = softcap(&einsum("sh,skhi->ski", &[&m_in, &wu_sel]), cfg.mlp_up_softcap);
+            let act = &(gate.silu() * up) * &r_weights.to_bf16().unsqueeze(2);
+            einsum("ski,skih->sh", &[&act, &wd_sel]).reshape(&[b, t, h])
+        } else if e_local > 16 && e_local % 16 == 0 {
+            let tiles = e_local / 16;
+            let lr_t = local_routing.to_bf16().transpose();
+            let acc0 = Tensor::zeros(&[s_tok, h]).to_bf16();
+            let acc = for_loop(tiles, acc0, |tile_idx, acc| {
+                let off = &tile_idx * 16.0;
+                let wgt = wg.dynamic_slice(&off, 16);
+                let wut = wu.dynamic_slice(&off, 16);
+                let wdt = wd.dynamic_slice(&off, 16);
+                let rt = lr_t.dynamic_slice(&off, 16).transpose();
+                let gate = softcap(&einsum("sh,ehi->sei", &[&m_in, &wgt]), cfg.mlp_gate_softcap);
+                let up = softcap(&einsum("sh,ehi->sei", &[&m_in, &wut]), cfg.mlp_up_softcap);
+                let act = &(gate.silu() * up) * &rt.unsqueeze(2);
+                let delta = einsum("sei,eih->sh", &[&act, &wdt]);
+                &acc + &delta
+            });
+            acc.reshape(&[b, t, h])
+        } else {
+            let gate = softcap(&einsum("sh,ehi->sei", &[&m_in, &wg]), cfg.mlp_gate_softcap);
+            let up = softcap(&einsum("sh,ehi->sei", &[&m_in, &wu]), cfg.mlp_up_softcap);
+            let act = &(gate.silu() * up) * &local_routing.to_bf16().unsqueeze(2);
+            einsum("sei,eih->sh", &[&act, &wd]).reshape(&[b, t, h])
+        };
         let moe_out = if ep_size == 1 {
             local_out
         } else {
@@ -433,7 +500,30 @@ fn main() -> Result<()> {
     manual_seed(42);
     let mesh = Mesh::new(&["ep"], &[ep_size])?;
 
-    // 1. Parallel on-device sharded initialization (zero host-RAM staging!)
+    // 1. AOT-compile distributed forward pass before allocating weights (zero HBM autotune overhead)
+    let cfg_fwd = cfg.clone();
+    let fwd_fn = shard_map(
+        mesh.clone(),
+        vec![PartitionSpec::replicated()],
+        vec![PartitionSpec::replicated()],
+        move |(shard, ids): (InklingShard, Tensor)| {
+            let logits = shard.forward(&cfg_fwd, ep_size, &ids);
+            // Return per-token logit checksum scalar (avoids downloading full 201k vocab)
+            logits.to_f32().mean()
+        },
+    );
+    let t_aot = Instant::now();
+    let spec_in = (
+        InklingShard::spec_local(&cfg, ep_size),
+        Tensor::spec(&[batch, seq_len], Dtype::I32),
+    );
+    let _mlir = fwd_fn.compile_for(&spec_in)?;
+    println!(
+        "  AOT compiled forward pass in {:.2}s (zero HBM used)",
+        t_aot.elapsed().as_secs_f64()
+    );
+
+    // 2. Parallel on-device sharded initialization (zero host-RAM staging!)
     let t_init = Instant::now();
     let cfg_init = cfg.clone();
     let init_fn = shard_map(
@@ -444,50 +534,41 @@ fn main() -> Result<()> {
     );
     let shards = init_fn.call_sharded(vec![(); ep_size])?;
     barrier()?;
-    println!("  initialized {:.2}B BF16 weights on {} devices in {:.2}s", total_params as f64 / 1e9, ep_size, t_init.elapsed().as_secs_f64());
-
-    // 2. Compile & benchmark distributed 48-visit forward pass (weights stay resident on device!)
-    let cfg_fwd = cfg.clone();
-    let fwd_fn = shard_map(
-        mesh.clone(),
-        vec![PartitionSpec::replicated()],
-        vec![PartitionSpec::replicated()],
-        move |(shard, ids): (InklingShard, Tensor)| {
-            let logits = shard.forward(&cfg_fwd, ep_size, &ids);
-            // Return per-token logit checksum scalar (avoids downloading full 201k vocab)
-            let checksum = logits.to_f32().mean();
-            (shard, checksum)
-        },
+    println!(
+        "  initialized {:.2}B BF16 weights on {} devices in {:.2}s",
+        total_params as f64 / 1e9,
+        ep_size,
+        t_init.elapsed().as_secs_f64()
     );
 
+    // 3. Benchmark distributed 48-visit forward pass (weights stay resident on device!)
     let tokens_host: Vec<i32> = (0..(batch * seq_len))
         .map(|i| ((i * 131 + 7) % cfg.vocab_size) as i32)
         .collect();
     let base_ids = Tensor::from_i32(&tokens_host, &[batch, seq_len]);
-    let mut cur_shards = shards;
+    let rep_ids = replicate_n(&base_ids, ep_size)?;
 
-    let make_step_inputs = |s: Vec<InklingShard>| -> Result<Vec<(InklingShard, Tensor)>> {
-        let rep_ids = replicate_n(&base_ids, ep_size)?;
-        Ok(s.into_iter().zip(rep_ids).collect())
-    };
-
-    let t_compile = Instant::now();
-    let warm = fwd_fn.call_sharded(make_step_inputs(cur_shards)?)?;
-    let warm_val = warm[0].1.item_f32()?;
-    let compile_s = t_compile.elapsed().as_secs_f64();
-    cur_shards = warm.into_iter().map(|(s, _)| s).collect();
+    let t_warm = Instant::now();
+    let warm_in: Vec<(InklingShard, Tensor)> =
+        shards.iter().cloned().zip(rep_ids.iter().cloned()).collect();
+    let warm = fwd_fn.call_sharded(warm_in)?;
+    let warm_val = warm[0].item_f32()?;
     assert!(warm_val.is_finite(), "non-finite output: {warm_val}");
-    println!("  forward compile + warmup: {:.2}s (checksum={:.6})", compile_s, warm_val);
+    println!(
+        "  forward warmup: {:.4}s (checksum={:.6})",
+        t_warm.elapsed().as_secs_f64(),
+        warm_val
+    );
 
     let mut times = Vec::with_capacity(runs);
     for _ in 0..runs {
-        let inp = make_step_inputs(cur_shards)?;
+        let inp: Vec<(InklingShard, Tensor)> =
+            shards.iter().cloned().zip(rep_ids.iter().cloned()).collect();
         barrier()?;
         let t0 = Instant::now();
         let out = fwd_fn.call_sharded(inp)?;
-        let _ = out[0].1.item_f32()?;
+        let _ = out[0].item_f32()?;
         times.push(t0.elapsed().as_secs_f64());
-        cur_shards = out.into_iter().map(|(s, _)| s).collect();
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let median_s = times[times.len() / 2];
@@ -509,7 +590,7 @@ fn main() -> Result<()> {
         );
     }
 
-    // 3. Verify distributed training step (forward + backward + SGD) when `--train` or `--small`
+    // 4. Verify & benchmark distributed training step (forward + backward + SGD)
     if small || args.iter().any(|a| a == "--train") {
         let cfg_tr = cfg.clone();
         let train_step = shard_map(
@@ -528,14 +609,47 @@ fn main() -> Result<()> {
                 (next, loss)
             },
         );
-        let t0 = Instant::now();
-        let out = train_step.call_sharded(make_step_inputs(cur_shards)?)?;
+        let t_compile = Instant::now();
+        let mut cur_shards = shards;
+        let out = train_step.call_sharded(
+            cur_shards
+                .into_iter()
+                .zip(rep_ids.iter().cloned())
+                .collect(),
+        )?;
         let loss_val = out[0].1.item_f32()?;
         assert!(loss_val.is_finite(), "non-finite training loss: {loss_val}");
+        cur_shards = out.into_iter().map(|(s, _)| s).collect();
         println!(
-            "  distributed BF16 train step (fwd + bwd + update): {:.2}s, loss={:.6}",
-            t0.elapsed().as_secs_f64(),
+            "  distributed BF16 train compile + step 1: {:.2}s, loss={:.6}",
+            t_compile.elapsed().as_secs_f64(),
             loss_val
+        );
+
+        let train_runs = runs.min(3);
+        let mut tr_times = Vec::with_capacity(train_runs);
+        let mut last_loss = loss_val;
+        for _ in 0..train_runs {
+            let inp: Vec<(InklingShard, Tensor)> = cur_shards
+                .into_iter()
+                .zip(rep_ids.iter().cloned())
+                .collect();
+            barrier()?;
+            let t0 = Instant::now();
+            let step_out = train_step.call_sharded(inp)?;
+            last_loss = step_out[0].1.item_f32()?;
+            tr_times.push(t0.elapsed().as_secs_f64());
+            cur_shards = step_out.into_iter().map(|(s, _)| s).collect();
+        }
+        let _ = cur_shards;
+        tr_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let tr_med = tr_times[tr_times.len() / 2];
+        println!(
+            "  distributed BF16 train median ({} runs): {:.4}s ({:.1} tok/s, loss={:.6})",
+            train_runs,
+            tr_med,
+            (batch * seq_len) as f64 / tr_med,
+            last_loss
         );
     }
     Ok(())
