@@ -33,6 +33,8 @@ let cfg = hub::load_config("Qwen/Qwen2.5-0.5B")?;
 
 You can fetch any individual repository or dataset file with `hub::download(repo, filename)` and `hub::dataset_file(repo, filename)`.
 
+For a complete runnable walkthrough that downloads `Qwen/Qwen2.5-0.5B`, maps all 24 layers into a `#[module]`, and runs compiled `KvCache` decoding, see the [Pretrained Qwen2.5 example](../examples/qwen.md).
+
 ## Hugging Face Datasets
 
 Stream rows or tokenize text columns from any public or gated Hugging Face dataset without Python.

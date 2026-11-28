@@ -29,22 +29,42 @@ The exported file runs directly in ONNX Runtime, TensorRT, CoreML, OpenVINO, and
 
 ## StableHLO MLIR Export
 
-Export any traced forward pass as standalone StableHLO MLIR with weights baked into the module.
+For small models, export a single standalone `.mlir` file with weights baked in.
 
 ```rust
 model.export(&sample_x, |m, x| m.forward(&x), "model.mlir")?;
 ```
 
-To inspect or compile the MLIR text in memory, call `io::export::trace_export_mlir(&model, &sample_x, |m, x| m.forward(&x))?`.
+For large models such as LLMs, keep weights in binary `.safetensors` and export a compact graph-only `.mlir` file (around 226 KB for a 24-layer Qwen2.5-0.5B decode step) via `io::export::export_mlir_with_weights`.
 
-## HTTP Inference Server
+```rust
+use jacobi::io::export;
 
-Serve any exported `.mlir` model over HTTP JSON with `io::serve::serve_mlir`.
+export::export_mlir_with_weights(
+    &model,
+    &sample_x,
+    |m, x| m.forward(&x),
+    "model.mlir",
+    "model.safetensors",
+)?;
+```
+
+To inspect or compile MLIR text in memory, call `io::export::trace_export_mlir` or `io::export::trace_export_mlir_external`.
+
+## HTTP Inference Server and Ecosystem Interop
+
+Serve either a standalone `.mlir` file or an external-weight `.mlir` + `.safetensors` pair over HTTP JSON (`GET /`, `GET /health`, `POST /predict`). Weights upload to the accelerator once at startup and stay resident in device memory with zero per-request copies.
 
 ```rust
 use jacobi::io::serve;
 
+// Standalone baked .mlir
 serve::serve_mlir("model.mlir", 8080)?;
+
+// Large model with external .safetensors weights
+serve::serve_mlir_with_weights("model.mlir", "model.safetensors", 8080)?;
 ```
 
-Send inference requests to `POST /predict` with a JSON body containing `"inputs"` arrays and shapes, or check readiness at `GET /health`.
+For in-process serving without HTTP overhead, load directly into `io::serve::MlirRunner::load_with_weights("model.mlir", "model.safetensors")?` and call `.run(&feeds)?`.
+
+If you want to deploy a Jacobi-trained LLM into vLLM or SGLang, export standard Hugging Face `.safetensors` checkpoints (preserving native `BF16`, `F16`, or `FP8` weights alongside `config.json` and `tokenizer.json`) rather than `.mlir`, because vLLM and SGLang load PyTorch/Hugging Face safetensors weights directly into their own PagedAttention and FlashInfer runtimes. Export `.mlir` when targeting XLA/PJRT, IREE, or TPU runtimes, and `.onnx` when targeting ONNX Runtime, TensorRT, or CoreML.

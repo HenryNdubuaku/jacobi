@@ -87,7 +87,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `x.rfft() -> (re, im)`, `Tensor::irfft(&re, &im, n)`, `Tensor::fft(&re, &im) -> (re, im)`, `Tensor::ifft(&re, &im) -> (re, im)`
 - `reshape(&[...])`, `flatten()`, `unsqueeze(ax)`, `squeeze(ax)`, `broadcast_to(&[...])`, `transpose()`, `permute(&[...])`, `reverse(&[...])`, `triu(diag)`, `tril(diag)`, `diag()`, `chunk(n, ax)`, `split(&sizes, ax)`, `repeat(&[...])`, `repeat_interleave(repeats, ax)`, `roll(shift, ax)`
 - `pad(&[(lo, hi), ...], pad_value: f64)`, `Tensor::concat(&[&a, &b], axis)`, `Tensor::stack(&[&a, &b], axis)`
-- `slice_axis(axis, start, end)`, `dynamic_slice(&start, size)`
+- `slice_axis(axis, start, end)`, `dynamic_slice(&start, size)`, `dynamic_update_slice(&update, &[&s0, ...])`, `dynamic_update_slice_axis(&update, axis, &start)`
 - `take(&indices)`, `index(idx: isize)`, `gather(axis, &indices)`, `scatter_add(axis, &indices, &updates)`, `scatter_set(axis, &indices, &updates)`, `segment_sum(&segment_ids, num_segments)`
 - `sort()`, `sort_axis(axis)`, `argsort()`, `argsort_axis(axis)`, `top_k(k) -> (values, indices)`, `top_k_axis(k, axis)`, `argmax()`, `argmax_axis(axis)`, `argmin()`, `argmin_axis(axis)`, `searchsorted(&values, right)`, `unique(size, fill_value)`, `one_hot(depth)`, `bincount(bins)`, `cumsum()`, `cumsum_axis(axis)`, `cumprod()`, `cumprod_axis(axis)`, `cumlogsumexp()`, `cumlogsumexp_axis(axis)`
 - `conv1d(&k, stride, pad)`, `conv1d_grouped(&k, stride, pad, groups)`, `conv_transpose1d(&k, stride, pad, output_pad)`
@@ -131,8 +131,8 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `BatchNorm2d::new(num_features).momentum(0.1).eps(1e-5)` -> `.forward_train(&x) -> (Tensor, BatchNormStats)`, `.apply_stats(stats)`, `.forward_eval(&x)`, `.forward(&x, training)`, `.forward_mut(&mut self, &x, training)`
 - `GroupNorm::new(num_groups, num_channels).eps(1e-5)` -> `.forward(&x)` (channels-last `[B, ..., C]`)
 - `RoPE::new(head_dim, max_seq_len)` / `RoPE::with_base(head_dim, max_seq_len, base)` -> `.apply(&x, offset)`, `.apply_dynamic(&x, &pos)`
-- `KvCache::new(batch, num_kv_heads, max_seq_len, head_dim)` / `with_dtype(...)` -> `.append(&k, &v)`, `.reset()`
-- `MultiheadAttention::new(embed_dim, num_heads)` / `MultiheadAttention::gqa(embed_dim, num_heads, num_kv_heads)` -> `.forward(&x, mask)`, `.forward_with_rope(&x, &rope, offset, mask)`, `.forward_with_cache(&x, rope, &mut cache, mask)`
+- `KvCache::new(batch, num_kv_heads, max_seq_len, head_dim)` / `with_dtype(...)` -> `.append(&k, &v)`, `.update_dynamic(&k, &v, &pos)`, `.reset()`
+- `MultiheadAttention::new(embed_dim, num_heads)` / `MultiheadAttention::gqa(embed_dim, num_heads, num_kv_heads)` -> `.forward(&x, mask)`, `.forward_with_rope(&x, &rope, offset, mask)`, `.forward_with_cache(&x, rope, &mut cache, mask)`, `.forward_with_dynamic_cache(&x, rope, &mut cache, &pos, mask)`
 - `Dropout::new(p)` -> `.forward(&x, training)`
 
 ### Functional `nn` Helpers
@@ -142,7 +142,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `nn::bce_with_logits(&logits, &targets)`, `nn::kl_div(&log_probs, &target_probs)`, `nn::cosine_similarity(&a, &b, axis, eps)`
 - `nn::cross_entropy(&logits, &targets)`, `nn::cross_entropy_with_options(&logits, &targets, label_smoothing, ignore_index)`
 - `nn::scaled_dot_product_attention(&q, &k, &v, mask: Option<&Tensor>)`
-- `nn::causal_mask(seq_len: usize) -> Tensor`
+- `nn::causal_mask(seq_len: usize) -> Tensor`, `nn::kv_cache_mask(max_seq_len: usize, step_len: usize, pos: &Tensor) -> Tensor`
 - `nn::fp8_matmul(&x, &w)`, `nn::fp8_linear(&linear, &x)`
 - `nn::fp4_matmul(&x, &w)`, `nn::fp4_linear(&linear, &x)`
 
@@ -160,7 +160,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 - Runtime (`jacobi::runtime`): `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal | Backend::Tpu | Backend::Rocm | Backend::OneApi | Backend::Auto | Backend::PluginPath(path))`, `backend_name()`, `installed_accelerator()`, `Engine::with_config(EngineConfig::default()...)`, `Prefetcher::new(iter, depth)`, `Dataset` trait, `DataLoader::new(Arc::new(dataset), batch_size, collate).shuffle(true).drop_last(false).prefetch(2).seed(42).iter_epoch(ep)`
 - Hugging Face (`jacobi::hub`, `Tokenizer`, default `hf` feature): `Tokenizer::from_pretrained(repo)`, `Tokenizer::from_file(path)`, `Tokenizer::from_bytes(bytes)`, `tok.encode(text)`, `tok.encode_tensor(text)`, `tok.decode(&ids)`, `tok.decode_tensor(&t)`, `hub::download(repo, file)`, `hub::dataset_file(repo, file)`, `hub::load_config(repo)`, `hub::load_safetensors(repo)`, `hub::load_into(&model, repo)`, `hub::load_dataset(repo, config, split)` (`.rows`, `.column_strings`, `.column_f32`, `.column_i32`, `.tokenize_column`)
-- I/O (`jacobi::io`): `io::safetensors::{save, save_with_metadata, read_metadata, read_metadata_bytes, load_map, load_bytes, load_sharded, load_into, load_from_map}` (preserves native `BF16`, `F16`, `FP8`, `I16`, `I8`), `io::onnx::{export_onnx, trace_export_onnx}`, `io::export::{export_mlir, trace_export_mlir}`, `io::serve::serve_mlir(path, port: u16)`, `io::npy::{load_npy, save_npy, load_npy_host, save_npy_host, load_idx_gz}`, `io::image::{load_png, save_png}`, `io::audio::{load_wav, load_wav_i16, save_wav}`, `io::table::{load_csv, save_csv}`, `io::text::{load_bytes, decode_bytes, SentencePiece, Tokenizer}` (`SentencePiece::from_file`/`from_bytes`, `.encode_with_offsets`, `.decode`), `io::plot::Figure` (`.title`, `.xlabel`, `.ylabel`, `.plot`, `.scatter`, `.imshow`, `.render_svg`, `.save_svg`, `.evcxr_display`)
+- I/O (`jacobi::io`): `io::safetensors::{save, save_with_metadata, read_metadata, read_metadata_bytes, load_map, load_bytes, load_sharded, load_into, load_from_map}` (preserves native `BF16`, `F16`, `FP8`, `I16`, `I8`), `io::onnx::{export_onnx, trace_export_onnx}`, `io::export::{export_mlir, trace_export_mlir, export_mlir_with_weights, trace_export_mlir_external}`, `io::serve::{serve_mlir, serve_mlir_with_weights, MlirRunner}`, `io::npy::{load_npy, save_npy, load_npy_host, save_npy_host, load_idx_gz}`, `io::image::{load_png, save_png}`, `io::audio::{load_wav, load_wav_i16, save_wav}`, `io::table::{load_csv, save_csv}`, `io::text::{load_bytes, decode_bytes, SentencePiece, Tokenizer}` (`SentencePiece::from_file`/`from_bytes`, `.encode_with_offsets`, `.decode`), `io::plot::Figure` (`.title`, `.xlabel`, `.ylabel`, `.plot`, `.scatter`, `.imshow`, `.render_svg`, `.save_svg`, `.evcxr_display`)
 
 ## 8. Canonical Example
 

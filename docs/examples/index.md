@@ -7,6 +7,7 @@ cargo run --release --example mlp
 cargo run --release --example cnn
 cargo run --release --example vit
 cargo run --release --example gpt
+cargo run --release --example qwen
 cargo run --release --example benchmark
 ```
 
@@ -19,6 +20,7 @@ Put `JACOBI_BACKEND=cpu` in front of any command to force CPU execution. Interac
   <li><a href="cnn/">CNN Image Classifier</a><span>Classifies synthetic bar images with <code>Conv2d</code>, global average pooling, <code>nn::cross_entropy</code>, <code>AdamW</code>, and <code>.safetensors</code> saving.</span></li>
   <li><a href="vit/">Vision Transformer</a><span>Builds a patch-based ViT with learnable <code>cls_token</code> and <code>pos_emb</code> tensors and multi-head attention.</span></li>
   <li><a href="gpt/">Mini GPT</a><span>Trains a causal Transformer in fused 20-step chunks, saves <code>.safetensors</code>, and runs compiled 64-token generation.</span></li>
+  <li><a href="qwen/">Pretrained Qwen2.5 (HF)</a><span>Downloads real <code>Qwen/Qwen2.5-0.5B</code> weights from Hugging Face and runs compiled fixed-shape <code>KvCache</code> generation with <code>RoPE</code> and 7x GQA.</span></li>
 </ul>
 
 ## Performance

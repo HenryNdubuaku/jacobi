@@ -110,6 +110,7 @@ cargo run --release --example mlp
 cargo run --release --example cnn
 cargo run --release --example vit
 cargo run --release --example gpt
+cargo run --release --example qwen
 cargo run --release --example benchmark
 ```
 

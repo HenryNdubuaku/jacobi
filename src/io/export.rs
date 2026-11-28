@@ -193,7 +193,7 @@ where
 /// binary `.safetensors` weight file (preserving `BF16`, `F16`, `FP8`, `I16`, `I8`, `F32`).
 ///
 /// Serve directly with [`crate::io::serve::serve_mlir_with_weights`] or run in-process via
-/// [`crate::io::serve::MlirRunner::load`].
+/// [`crate::io::serve::MlirRunner::load_with_weights`].
 pub fn export_mlir_with_weights<P, I, O>(
     model: &P,
     example_input: &I,

@@ -97,6 +97,7 @@ nav:
       - CNN Image Classifier: examples/cnn.md
       - Vision Transformer: examples/vit.md
       - Mini GPT: examples/gpt.md
+      - Pretrained Qwen2.5 (HF): examples/qwen.md
       - Hardware Benchmark: examples/benchmark.md
   - API Reference:
       - api-reference/index.md
