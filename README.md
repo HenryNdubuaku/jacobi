@@ -13,6 +13,12 @@
 A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 Jacobi feels like PyTorch, compiles like JAX, and integrates with the ML ecosystem (Hugging Face, ONNX, Safetensors, NumPy, Candle).
 
+## History
+
+This project started as Nanodl early 2023, a JAX framework for ML, but over time, I maintained a private fork for experiments and
+gradually replaced all Python interface with Rust directly on XLA, for performance. These were merged into NanoDL and renamed to Jacobi.
+The git history is preserved for old users of NanoDL and PRs should avoid rebase that breaks that.
+
 ## Benchmark
 
 200 full-batch training steps of a `1-1024-1024-1` tanh MLP on 2,048 points of `sin(x)` (`f32`), median of 5 runs after 1 warm-up. All frameworks start from identical weights and reach the exact same loss (`0.3586 -> 0.0133`). Reproduce with `./benchmark.sh`.
@@ -45,12 +51,6 @@ Measured directly in Jacobi using `pmap` and `shard_map` with zero Python runtim
 | **DeepSeek-V4-Flash (282.64B, 43 layers, FP8)** | 16x RTX PRO 6000 MIG 24GB | `TP+EP=16`, `b=1, s=1` | `0.0696s` | `14.4 tok/s` | `18.61 GB` |
 | **DeepSeek-V4-Flash (8 layers, 53.45B FP8)** | 1x Nvidia H100 80GB | Sparse top-6, `s=1` | `0.0049s` | `205.3 tok/s` (`0.61 ms/L`) | `55.52 GB` |
 | **DeepSeek-V4-Flash (8 layers, 53.45B FP8)** | 1x Nvidia H100 80GB | Tiled prefill, `s=64` | `0.1216s` | `526.5 tok/s` (`15.20 ms/L`) | `61.97 GB` |
-
-## History
-
-This project started as Nanodl early 2023, a JAX framework for ML, but over time, I maintained a private fork for experiments and
-gradually replaced all Python interface with Rust directly on XLA, for performance. These were merged into NanoDL and renamed to Jacobi.
-The git history is preserved for old users of NanoDL and PRs should avoid rebase that breaks that. 
 
 ## Quick Start
 
