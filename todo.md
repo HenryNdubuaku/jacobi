@@ -23,7 +23,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
   Add `erf` (`stablehlo.erf` for exact GELU), `expm1`, `log1p`, and `atan2`.
 - [x] **`top_k` with VJP (`tensor`, `ir`)**
   Needed for LLM top-k / top-p sampling and Mixture-of-Experts routing.
-- [ ] **8-bit integer dtypes (`I8`, `U8`)**
+- [x] **8-bit integer dtypes (`I8`, `U8`)**
   Needed for INT8 quantization and compact image or weight buffers.
 - [ ] **Transposed convs and extra pooling (`tensor`, `nn`)**
   Add `ConvTranspose1d` / `ConvTranspose2d`, `max_pool1d`, `avg_pool1d`, `adaptive_avg_pool2d`, and `upsample_nearest`.

@@ -163,6 +163,13 @@ impl Tensor {
         }
     }
 
+    pub fn from_i8(data: &[i8], shape: &[usize]) -> Self {
+        match HostTensor::from_i8(data.to_vec(), shape.to_vec()) {
+            Ok(host) => Self::from_host(&host),
+            Err(e) => Self::from_error(e),
+        }
+    }
+
     pub fn from_i32(data: &[i32], shape: &[usize]) -> Self {
         match HostTensor::from_i32(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -172,6 +179,13 @@ impl Tensor {
 
     pub fn from_i64(data: &[i64], shape: &[usize]) -> Self {
         match HostTensor::from_i64(data.to_vec(), shape.to_vec()) {
+            Ok(host) => Self::from_host(&host),
+            Err(e) => Self::from_error(e),
+        }
+    }
+
+    pub fn from_u8(data: &[u8], shape: &[usize]) -> Self {
+        match HostTensor::from_u8(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
             Err(e) => Self::from_error(e),
         }
@@ -524,11 +538,17 @@ impl Tensor {
     pub fn to_fp4(&self) -> Self {
         self.cast(Dtype::F4E2M1FN)
     }
+    pub fn to_i8(&self) -> Self {
+        self.cast(Dtype::I8)
+    }
     pub fn to_i32(&self) -> Self {
         self.cast(Dtype::I32)
     }
     pub fn to_i64(&self) -> Self {
         self.cast(Dtype::I64)
+    }
+    pub fn to_u8(&self) -> Self {
+        self.cast(Dtype::U8)
     }
     pub fn to_u32(&self) -> Self {
         self.cast(Dtype::U32)

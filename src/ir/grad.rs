@@ -935,7 +935,9 @@ impl Graph {
                 Ok(vec![(ins[0].id, da)])
             }
             OpKind::Convert => match ins[0].dtype {
-                Dtype::I1 | Dtype::I32 | Dtype::I64 | Dtype::U32 => Ok(vec![]),
+                Dtype::I1 | Dtype::I8 | Dtype::I32 | Dtype::I64 | Dtype::U8 | Dtype::U32 => {
+                    Ok(vec![])
+                }
                 _ => Ok(vec![(ins[0].id, self.convert(g, ins[0].dtype))]),
             },
             OpKind::Broadcast(dims) => {

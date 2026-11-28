@@ -44,13 +44,14 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ## 3. Dtypes (`Dtype`)
 
-`Dtype::F32`, `Dtype::F64`, `Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, `Dtype::F4E2M1FN`, `Dtype::I1`, `Dtype::I32`, `Dtype::I64`, `Dtype::U32`.
+`Dtype::F32`, `Dtype::F64`, `Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, `Dtype::F4E2M1FN`, `Dtype::I1`, `Dtype::I8`, `Dtype::I32`, `Dtype::I64`, `Dtype::U8`, `Dtype::U32`.
 
 ## 4. Tensor API (`jacobi::Tensor`)
 
 ### Constructors
 - `Tensor::from_f32(data: &[f32], shape: &[usize]) -> Tensor`
 - `Tensor::from_f64(data: &[f64], shape: &[usize]) -> Tensor`
+- `Tensor::from_i8(data: &[i8], shape: &[usize]) -> Tensor`, `Tensor::from_u8(data: &[u8], shape: &[usize]) -> Tensor`
 - `Tensor::from_i32(data: &[i32], shape: &[usize]) -> Tensor`
 - `Tensor::from_i64(data: &[i64], shape: &[usize]) -> Tensor`
 - `Tensor::from_bool(data: &[bool], shape: &[usize]) -> Tensor`
@@ -71,7 +72,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `shape() -> Vec<usize>`, `ndim() -> usize`, `numel() -> usize`, `dtype() -> Dtype`
 - `check() -> Result<()>`, `detach() -> Tensor`
 - `item() -> Result<f32>`, `item_f64() -> Result<f64>`, `to_vec_f32() -> Result<Vec<f32>>`, `to_vec_f64() -> Result<Vec<f64>>`, `to_host() -> Result<HostTensor>`
-- `cast(dtype)` / `to_dtype(dtype)`, `to_f32()`, `to_f64()`, `to_bf16()`, `to_f16()`, `to_fp8_e4m3()`, `to_fp8_e5m2()`, `to_fp4()`, `to_i32()`, `to_i64()`, `to_u32()`
+- `cast(dtype)` / `to_dtype(dtype)`, `to_f32()`, `to_f64()`, `to_bf16()`, `to_f16()`, `to_fp8_e4m3()`, `to_fp8_e5m2()`, `to_fp4()`, `to_i8()`, `to_i32()`, `to_i64()`, `to_u8()`, `to_u32()`
 
 ### Elementwise, Activations, Comparisons, and Reductions
 - Binary: `add`, `sub`, `mul`, `div`, `pow(&Tensor)`, `powf(f64)`, `atan2(&Tensor)`, `maximum`, `minimum`, `max_scalar(f64)`, `min_scalar(f64)`, `clamp(lo, hi)`, `modulo`

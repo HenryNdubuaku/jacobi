@@ -580,8 +580,10 @@ const DEFAULT_COMPILE_OPTIONS: &[u8] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferType {
     Pred = 1,
+    S8 = 2,
     S32 = 4,
     S64 = 5,
+    U8 = 6,
     U32 = 8,
     F16 = 10,
     F32 = 11,
@@ -596,8 +598,10 @@ impl BufferType {
     fn from_raw(v: c_uint) -> Result<Self> {
         match v {
             1 => Ok(Self::Pred),
+            2 => Ok(Self::S8),
             4 => Ok(Self::S32),
             5 => Ok(Self::S64),
+            6 => Ok(Self::U8),
             8 => Ok(Self::U32),
             10 => Ok(Self::F16),
             11 => Ok(Self::F32),

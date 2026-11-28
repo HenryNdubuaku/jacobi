@@ -1714,3 +1714,55 @@ fn top_k_values_indices_vjp_and_vmap() -> Result<()> {
     assert_eq!(vi.to_vec_f32()?, vec![1.0, 3.0, 2.0, 0.0]);
     Ok(())
 }
+
+#[test]
+fn int8_and_uint8_dtypes_and_quantized_matmul() -> Result<()> {
+    init_cpu();
+
+    // Direct I8 and U8 host <-> device roundtrips
+    let a = Tensor::from_i8(&[-128, -5, 0, 12, 127], &[5]);
+    assert_eq!(a.dtype(), Dtype::I8);
+    assert_eq!(a.to_host()?.as_i8()?, &[-128, -5, 0, 12, 127]);
+
+    let px = Tensor::from_u8(&[0, 64, 128, 255], &[2, 2]);
+    assert_eq!(px.dtype(), Dtype::U8);
+    assert_eq!(px.to_host()?.as_u8()?, &[0, 64, 128, 255]);
+    assert_close(
+        &px.to_f32().div(&Tensor::scalar(255.0)).to_vec_f32()?,
+        &[0.0, 64.0 / 255.0, 128.0 / 255.0, 1.0],
+        1e-5,
+    );
+
+    // INT8 quantized matmul accumulating in I32
+    let qa = Tensor::from_i8(&[1, 2, -3, 4], &[2, 2]);
+    let qb = Tensor::from_i8(&[5, -1, 2, 3], &[2, 2]);
+    let acc = qa.matmul_in(&qb, Dtype::I32);
+    assert_eq!(acc.dtype(), Dtype::I32);
+    assert_eq!(acc.to_host()?.as_i32()?, &[9, 5, -7, 15]);
+
+    // Roundtrip cast F32 -> I8 -> F32
+    let f = Tensor::from_f32(&[-10.0, 3.0, 42.0], &[3]);
+    assert_eq!(f.to_i8().to_host()?.as_i8()?, &[-10, 3, 42]);
+
+    // .safetensors and .npy roundtrip with I8 / U8
+    let tmp = std::env::temp_dir().join(format!("jacobi_i8_u8_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let st_path = tmp.join("q.safetensors");
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("w_i8".to_string(), qa.clone());
+    map.insert("img_u8".to_string(), px.clone());
+    jacobi::io::safetensors::save(&map, &st_path)?;
+    let loaded = jacobi::io::safetensors::load_map(&st_path)?;
+    assert_eq!(loaded["w_i8"].dtype(), Dtype::I8);
+    assert_eq!(loaded["w_i8"].to_host()?.as_i8()?, &[1, 2, -3, 4]);
+    assert_eq!(loaded["img_u8"].dtype(), Dtype::U8);
+    assert_eq!(loaded["img_u8"].to_host()?.as_u8()?, &[0, 64, 128, 255]);
+
+    let npy_path = tmp.join("u8.npy");
+    jacobi::io::npy::save_npy(&px, &npy_path)?;
+    let npy_loaded = jacobi::io::npy::load_npy(&npy_path)?;
+    assert_eq!(npy_loaded.dtype(), Dtype::U8);
+    assert_eq!(npy_loaded.to_host()?.as_u8()?, &[0, 64, 128, 255]);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

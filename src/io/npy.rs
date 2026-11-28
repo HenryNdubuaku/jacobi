@@ -43,6 +43,10 @@ fn parse_npy_header<'a>(bytes: &'a [u8], path_str: &str) -> Result<(Dtype, Vec<u
         Dtype::F64
     } else if header.contains("'<f2'") {
         Dtype::F16
+    } else if header.contains("'|i1'") {
+        Dtype::I8
+    } else if header.contains("'|u1'") {
+        Dtype::U8
     } else if header.contains("'<i4'") {
         Dtype::I32
     } else if header.contains("'<i8'") {
@@ -106,6 +110,8 @@ pub fn load_npy_host(path: impl AsRef<Path>) -> Result<HostTensor> {
                 .collect(),
             shape,
         ),
+        Dtype::I8 => HostTensor::from_i8(data.iter().map(|&b| b as i8).collect(), shape),
+        Dtype::U8 => HostTensor::from_u8(data.to_vec(), shape),
         Dtype::I32 => HostTensor::from_i32(
             data.chunks_exact(4)
                 .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
@@ -150,6 +156,8 @@ pub fn save_npy_host(host: &HostTensor, path: impl AsRef<Path>) -> Result<()> {
     let descr = match host.dtype() {
         Dtype::F32 => "<f4",
         Dtype::F64 => "<f8",
+        Dtype::I8 => "|i1",
+        Dtype::U8 => "|u1",
         Dtype::I32 => "<i4",
         Dtype::I64 => "<i8",
         other => return Err(Error::msg(format!("cannot save dtype {} to .npy", other))),

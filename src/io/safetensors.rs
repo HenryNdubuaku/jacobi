@@ -18,8 +18,10 @@ fn map_st_dtype(dt: StDtype) -> Result<Dtype> {
         StDtype::F16 => Ok(Dtype::F16),
         StDtype::F8_E4M3 => Ok(Dtype::F8E4M3FN),
         StDtype::F8_E5M2 => Ok(Dtype::F8E5M2),
+        StDtype::I8 => Ok(Dtype::I8),
         StDtype::I32 => Ok(Dtype::I32),
         StDtype::I64 => Ok(Dtype::I64),
+        StDtype::U8 => Ok(Dtype::U8),
         StDtype::U32 => Ok(Dtype::U32),
         StDtype::BOOL => Ok(Dtype::I1),
         other => Err(Error::msg(format!(
@@ -116,8 +118,10 @@ pub fn save<M: Module>(tree: &M, path: impl AsRef<Path>) -> Result<()> {
         let st_dtype = match host.dtype() {
             Dtype::F32 => StDtype::F32,
             Dtype::F64 => StDtype::F64,
+            Dtype::I8 => StDtype::I8,
             Dtype::I32 => StDtype::I32,
             Dtype::I64 => StDtype::I64,
+            Dtype::U8 => StDtype::U8,
             Dtype::U32 => StDtype::U32,
             Dtype::I1 => StDtype::BOOL,
             other => {

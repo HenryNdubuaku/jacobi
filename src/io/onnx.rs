@@ -180,6 +180,8 @@ impl Pb {
 fn onnx_dtype(dtype: Dtype) -> Result<i32> {
     match dtype {
         Dtype::F32 => Ok(1),
+        Dtype::U8 => Ok(2),
+        Dtype::I8 => Ok(3),
         Dtype::I32 => Ok(6),
         Dtype::I64 => Ok(7),
         Dtype::I1 => Ok(9),
@@ -228,6 +230,16 @@ fn encode_f64_slice(vals: &[f64], dtype: Dtype) -> Result<Vec<u8>> {
         Dtype::F64 => {
             for &v in vals {
                 out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        Dtype::I8 => {
+            for &v in vals {
+                out.push((v as i8) as u8);
+            }
+        }
+        Dtype::U8 => {
+            for &v in vals {
+                out.push(v as u8);
             }
         }
         Dtype::I32 => {

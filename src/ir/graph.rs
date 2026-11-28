@@ -12,8 +12,10 @@ pub enum Dtype {
     F8E5M2,
     F4E2M1FN,
     I1,
+    I8,
     I32,
     I64,
+    U8,
     U32,
 }
 
@@ -28,8 +30,10 @@ impl Dtype {
             Dtype::F8E5M2 => "f8E5M2",
             Dtype::F4E2M1FN => "f4E2M1FN",
             Dtype::I1 => "i1",
+            Dtype::I8 => "i8",
             Dtype::I32 => "i32",
             Dtype::I64 => "i64",
+            Dtype::U8 => "ui8",
             Dtype::U32 => "ui32",
         }
     }
@@ -59,12 +63,20 @@ impl Dtype {
     }
 
     pub fn is_int(self) -> bool {
-        matches!(self, Dtype::I32 | Dtype::I64 | Dtype::U32)
+        matches!(
+            self,
+            Dtype::I8 | Dtype::I32 | Dtype::I64 | Dtype::U8 | Dtype::U32
+        )
     }
 
     pub fn byte_size(self) -> usize {
         match self {
-            Dtype::I1 | Dtype::F8E4M3FN | Dtype::F8E5M2 | Dtype::F4E2M1FN => 1,
+            Dtype::I1
+            | Dtype::I8
+            | Dtype::U8
+            | Dtype::F8E4M3FN
+            | Dtype::F8E5M2
+            | Dtype::F4E2M1FN => 1,
             Dtype::BF16 | Dtype::F16 => 2,
             Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
             Dtype::F64 | Dtype::I64 => 8,
