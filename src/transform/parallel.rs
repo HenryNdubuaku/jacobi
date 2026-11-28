@@ -532,7 +532,7 @@ pub fn gather_shards(shards: &[Tensor]) -> Result<Tensor> {
 // Collective operations inside `pmap` / `shard_map`
 // ---------------------------------------------------------------------------
 
-fn all_reduce_tensor(x: &Tensor, reducer: &str, axis_name: Option<&str>) -> Tensor {
+pub(crate) fn all_reduce_tensor(x: &Tensor, reducer: &str, axis_name: Option<&str>) -> Tensor {
     if !is_tracing() {
         return x.clone();
     }

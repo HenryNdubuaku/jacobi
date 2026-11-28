@@ -308,6 +308,10 @@ pub enum OpKind {
     ReplicaId {
         is_partition: bool,
     },
+    /// GSPMD sharding annotation (`stablehlo.custom_call @Sharding {mhlo.sharding = "..."}`).
+    ShardingConstraint {
+        sharding: String,
+    },
     While {
         iter_args: Vec<usize>,
         results: Vec<usize>,
@@ -387,6 +391,7 @@ impl Graph {
                 | OpKind::AllReduce { .. }
                 | OpKind::AllGather { .. }
                 | OpKind::ReplicaId { .. }
+                | OpKind::ShardingConstraint { .. }
                 | OpKind::While { .. }
                 | OpKind::Sort { .. }
                 | OpKind::TopK { .. }

@@ -459,6 +459,17 @@ impl Graph {
             | OpKind::DenseConst(_)
             | OpKind::Compare(_)
             | OpKind::ReplicaId { .. } => Ok(vec![]),
+            OpKind::ShardingConstraint { sharding } => {
+                let dx = self.emit(
+                    OpKind::ShardingConstraint {
+                        sharding: sharding.clone(),
+                    },
+                    vec![g.id],
+                    g.shape.clone(),
+                    g.dtype,
+                );
+                Ok(vec![(ins[0].id, dx)])
+            }
             OpKind::AllReduce {
                 reducer,
                 replica_groups,

@@ -35,6 +35,7 @@ pub(crate) struct TracedTensor {
 pub(crate) enum TensorInner {
     Concrete(ConcreteTensor),
     Traced(TracedTensor),
+    Abstract { shape: Vec<usize>, dtype: Dtype },
     Error(Error),
 }
 
@@ -64,12 +65,27 @@ impl fmt::Debug for Tensor {
                 .field("dtype", &t.bval.val.dtype)
                 .field("id", &t.bval.val.id)
                 .finish(),
+            TensorInner::Abstract { shape, dtype } => f
+                .debug_struct("Tensor::Abstract")
+                .field("shape", shape)
+                .field("dtype", dtype)
+                .finish(),
             TensorInner::Error(e) => f.debug_tuple("Tensor::Error").field(e).finish(),
         }
     }
 }
 
 impl Tensor {
+    /// Create a zero-allocation abstract shape/dtype placeholder for ahead-of-time compilation
+    /// ([`crate::JitFn::compile_for`]) or shape-only tracing ([`crate::eval_shape`]).
+    pub fn spec(shape: &[usize], dtype: Dtype) -> Self {
+        Self {
+            inner: TensorInner::Abstract {
+                shape: shape.to_vec(),
+                dtype,
+            },
+        }
+    }
     pub(crate) fn from_error(err: Error) -> Self {
         Self {
             inner: TensorInner::Error(err),
@@ -100,8 +116,8 @@ impl Tensor {
                 }
                 Ok(Rc::clone(&c.buffer))
             }
-            TensorInner::Traced(_) => Err(Error::msg(
-                "cannot extract device buffer from a traced tensor",
+            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
+                "cannot extract device buffer from a traced or abstract tensor",
             )),
             TensorInner::Error(e) => Err(e.clone()),
         }
@@ -111,7 +127,7 @@ impl Tensor {
     pub fn device_index(&self) -> Result<usize> {
         match &self.inner {
             TensorInner::Concrete(c) => c.buffer.device_index(),
-            TensorInner::Traced(_) => Err(Error::msg(
+            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
                 "device_index() is only available on concrete tensors outside jit/pmap",
             )),
             TensorInner::Error(e) => Err(e.clone()),
@@ -130,8 +146,8 @@ impl Tensor {
                     c.dtype,
                 ))
             }
-            TensorInner::Traced(_) => Err(Error::msg(
-                "to_device() cannot be called on a traced tensor inside jit/pmap",
+            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
+                "to_device() cannot be called on a traced or abstract tensor",
             )),
             TensorInner::Error(e) => Err(e.clone()),
         }
@@ -148,8 +164,8 @@ impl Tensor {
                     Err(shared) => engine.duplicate(&shared),
                 }
             }
-            TensorInner::Traced(_) => Err(Error::msg(
-                "cannot extract device buffer from a traced tensor",
+            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
+                "cannot extract device buffer from a traced or abstract tensor",
             )),
             TensorInner::Error(e) => Err(e),
         }
@@ -409,6 +425,7 @@ impl Tensor {
         match &self.inner {
             TensorInner::Concrete(c) => c.shape.clone(),
             TensorInner::Traced(t) => per_shape(&t.bval),
+            TensorInner::Abstract { shape, .. } => shape.clone(),
             TensorInner::Error(_) => vec![],
         }
     }
@@ -417,6 +434,7 @@ impl Tensor {
         match &self.inner {
             TensorInner::Concrete(c) => &c.shape,
             TensorInner::Traced(t) => &t.bval.val.shape,
+            TensorInner::Abstract { shape, .. } => shape,
             TensorInner::Error(_) => &[],
         }
     }
@@ -444,6 +462,7 @@ impl Tensor {
         match &self.inner {
             TensorInner::Concrete(c) => c.dtype,
             TensorInner::Traced(t) => t.bval.val.dtype,
+            TensorInner::Abstract { dtype, .. } => *dtype,
             TensorInner::Error(_) => Dtype::F32,
         }
     }
@@ -465,8 +484,8 @@ impl Tensor {
     pub fn to_host(&self) -> Result<HostTensor> {
         match &self.inner {
             TensorInner::Concrete(c) => c.engine.download(&c.buffer),
-            TensorInner::Traced(_) => Err(Error::msg(
-                "cannot call to_host() on a traced tensor inside jit/grad/vmap",
+            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
+                "cannot call to_host() on a traced or abstract tensor",
             )),
             TensorInner::Error(e) => Err(e.clone()),
         }
@@ -477,8 +496,8 @@ impl Tensor {
     pub fn to_raw_bytes(&self) -> Result<Vec<u8>> {
         match &self.inner {
             TensorInner::Concrete(c) => Ok(c.engine.download_raw(&c.buffer)?.2),
-            TensorInner::Traced(_) => Err(Error::msg(
-                "cannot call to_raw_bytes() on a traced tensor inside jit/grad/vmap",
+            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
+                "cannot call to_raw_bytes() on a traced or abstract tensor",
             )),
             TensorInner::Error(e) => Err(e.clone()),
         }

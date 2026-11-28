@@ -1,0 +1,1140 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::rc::Rc;
+
+use super::CloneViaLeaves;
+use super::parallel::{active_group_size, all_gather_in_group, all_reduce_tensor};
+use crate::backend::pjrt::{Buffer, LoadedExecutable};
+use crate::error::{Error, Result};
+use crate::ir::emit::build_module_with_aliasing;
+use crate::ir::graph::{BVal, Dtype, OpKind, Val};
+use crate::ir::trace::{
+    CollectiveContext, find_engine, is_tracing, with_active_trace, with_autocast, with_new_trace,
+};
+use crate::module::{Module, leaves, module_map, unflatten};
+use crate::runtime::{Engine, default_engine};
+use crate::tensor::{ConcreteTensor, Tensor};
+
+// ---------------------------------------------------------------------------
+// Mesh, PartitionSpec, NamedSharding
+// ---------------------------------------------------------------------------
+
+/// Multi-dimensional named grid of PJRT devices for SPMD sharding and [`shard_map`].
+///
+/// For example, `Mesh::new(&["dp", "tp"], &[2, 2])` arranges 4 devices into a 2x2 grid where
+/// `"dp"` spans rows (`[[0, 2], [1, 3]]`) and `"tp"` spans columns (`[[0, 1], [2, 3]]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mesh {
+    axis_names: Vec<String>,
+    shape: Vec<usize>,
+    device_ids: Vec<usize>,
+}
+
+impl Mesh {
+    /// Create a named device mesh using devices `0..shape.iter().product()`.
+    pub fn new(axis_names: &[&str], shape: &[usize]) -> Result<Self> {
+        let total: usize = shape.iter().product();
+        Self::from_devices(axis_names, shape, (0..total).collect())
+    }
+
+    /// Create a named device mesh over an explicit ordered list of PJRT device indices.
+    pub fn from_devices(
+        axis_names: &[&str],
+        shape: &[usize],
+        device_ids: Vec<usize>,
+    ) -> Result<Self> {
+        if axis_names.len() != shape.len() {
+            return Err(Error::msg(format!(
+                "Mesh axis_names length ({}) must match shape length ({})",
+                axis_names.len(),
+                shape.len()
+            )));
+        }
+        if shape.is_empty() || shape.contains(&0) {
+            return Err(Error::msg(format!(
+                "Mesh shape must be non-empty with positive dimensions, got {:?}",
+                shape
+            )));
+        }
+        let total: usize = shape.iter().product();
+        if device_ids.len() != total {
+            return Err(Error::msg(format!(
+                "Mesh shape {:?} requires {} devices, got {}",
+                shape,
+                total,
+                device_ids.len()
+            )));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut names = Vec::with_capacity(axis_names.len());
+        for &n in axis_names {
+            if n.is_empty() {
+                return Err(Error::msg("Mesh axis name cannot be empty"));
+            }
+            if !seen.insert(n) {
+                return Err(Error::msg(format!("duplicate Mesh axis name '{}'", n)));
+            }
+            names.push(n.to_string());
+        }
+        Ok(Self {
+            axis_names: names,
+            shape: shape.to_vec(),
+            device_ids,
+        })
+    }
+
+    /// Create a 1D data-parallel mesh spanning all addressable PJRT devices on the default engine.
+    pub fn data_parallel(axis_name: &str) -> Result<Self> {
+        let n = default_engine()?.num_devices()?;
+        Self::new(&[axis_name], &[n])
+    }
+
+    pub fn axis_names(&self) -> &[String] {
+        &self.axis_names
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn device_ids(&self) -> &[usize] {
+        &self.device_ids
+    }
+
+    /// Total number of devices in this mesh.
+    pub fn size(&self) -> usize {
+        self.device_ids.len()
+    }
+
+    /// Look up the index and size of a named mesh axis.
+    pub fn axis_pos(&self, name: &str) -> Result<usize> {
+        self.axis_names
+            .iter()
+            .position(|a| a == name)
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "unknown mesh axis '{}' (mesh axes: {:?})",
+                    name, self.axis_names
+                ))
+            })
+    }
+
+    /// Size of a named mesh axis.
+    pub fn axis_size(&self, name: &str) -> Result<usize> {
+        let pos = self.axis_pos(name)?;
+        Ok(self.shape[pos])
+    }
+
+    /// Multi-index coordinate of mesh position `flat_idx` (`0..self.size()`).
+    pub fn coords_of(&self, mut flat_idx: usize) -> Vec<usize> {
+        let mut coords = vec![0usize; self.shape.len()];
+        for d in (0..self.shape.len()).rev() {
+            coords[d] = flat_idx % self.shape[d];
+            flat_idx /= self.shape[d];
+        }
+        coords
+    }
+
+    /// Flat mesh position (`0..self.size()`) for multi-index `coords`.
+    pub fn flat_index(&self, coords: &[usize]) -> usize {
+        let mut idx = 0;
+        for (&c, &dim) in coords.iter().zip(&self.shape) {
+            idx = idx * dim + c;
+        }
+        idx
+    }
+
+    /// Compute XLA `replica_groups` along `axis_name` (each inner vec holds participating replica IDs).
+    pub fn axis_groups(&self, axis_name: &str) -> Result<Vec<Vec<i64>>> {
+        let ax = self.axis_pos(axis_name)?;
+        let ax_len = self.shape[ax];
+        let mut outer_shape: Vec<usize> = self.shape.clone();
+        outer_shape[ax] = 1;
+        let num_groups = self.size() / ax_len;
+        let mut groups = Vec::with_capacity(num_groups);
+        for g in 0..num_groups {
+            // Decode g into coordinates over all dims except `ax`.
+            let mut rem = g;
+            let mut coords = vec![0usize; self.shape.len()];
+            for d in (0..self.shape.len()).rev() {
+                if d == ax {
+                    continue;
+                }
+                coords[d] = rem % self.shape[d];
+                rem /= self.shape[d];
+            }
+            let mut members = Vec::with_capacity(ax_len);
+            for k in 0..ax_len {
+                coords[ax] = k;
+                members.push(self.flat_index(&coords) as i64);
+            }
+            groups.push(members);
+        }
+        Ok(groups)
+    }
+
+    /// Return a map of `axis_name -> replica_groups` for every axis in this mesh.
+    pub fn all_axis_groups(&self) -> HashMap<String, Vec<Vec<i64>>> {
+        let mut out = HashMap::with_capacity(self.axis_names.len());
+        for name in &self.axis_names {
+            if let Ok(g) = self.axis_groups(name) {
+                out.insert(name.clone(), g);
+            }
+        }
+        out
+    }
+
+    /// Return a map of `axis_name -> per-device coordinate` for every axis in this mesh.
+    pub fn all_axis_coords(&self) -> HashMap<String, Vec<i64>> {
+        let mut out = HashMap::with_capacity(self.axis_names.len());
+        for (ax_idx, name) in self.axis_names.iter().enumerate() {
+            let coords: Vec<i64> = (0..self.size())
+                .map(|flat| self.coords_of(flat)[ax_idx] as i64)
+                .collect();
+            out.insert(name.clone(), coords);
+        }
+        out
+    }
+}
+
+/// Specifies how each dimension of a tensor maps to named axes of a [`Mesh`].
+///
+/// `None` (or omitted trailing dimensions) means the dimension is replicated.
+/// `Some("dp")` partitions that tensor dimension evenly along the `"dp"` mesh axis.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PartitionSpec {
+    axes: Vec<Option<String>>,
+}
+
+impl PartitionSpec {
+    /// Fully replicated across all mesh devices.
+    pub fn replicated() -> Self {
+        Self { axes: Vec::new() }
+    }
+
+    /// Construct a `PartitionSpec` from optional mesh axis names per tensor dimension.
+    pub fn new(axes: &[Option<&str>]) -> Self {
+        Self {
+            axes: axes.iter().map(|&o| o.map(str::to_string)).collect(),
+        }
+    }
+
+    /// Shard tensor dimension `0` along `axis_name`, replicating all remaining dimensions.
+    pub fn by_axis(axis_name: &str) -> Self {
+        Self {
+            axes: vec![Some(axis_name.to_string())],
+        }
+    }
+
+    pub fn axes(&self) -> &[Option<String>] {
+        &self.axes
+    }
+
+    /// Return the shard factor (`>= 1`) for each of the `rank` tensor dimensions.
+    pub fn dim_factors(&self, mesh: &Mesh, rank: usize) -> Result<Vec<usize>> {
+        if self.axes.len() > rank {
+            return Err(Error::msg(format!(
+                "PartitionSpec has {} entries for a rank-{} tensor",
+                self.axes.len(),
+                rank
+            )));
+        }
+        let mut used = std::collections::HashSet::new();
+        let mut factors = vec![1usize; rank];
+        for (d, opt) in self.axes.iter().enumerate() {
+            if let Some(name) = opt {
+                if !used.insert(name.as_str()) {
+                    return Err(Error::msg(format!(
+                        "PartitionSpec uses mesh axis '{}' more than once",
+                        name
+                    )));
+                }
+                factors[d] = mesh.axis_size(name)?;
+            }
+        }
+        Ok(factors)
+    }
+
+    /// Format this `PartitionSpec` over `mesh` as an XLA GSPMD `mhlo.sharding` attribute string.
+    pub fn to_mhlo_sharding(&self, mesh: &Mesh, rank: usize) -> Result<String> {
+        let factors = self.dim_factors(mesh, rank)?;
+        let num_tiles: usize = factors.iter().product();
+        if num_tiles <= 1 || mesh.size() <= 1 {
+            return Ok("{replicated}".to_string());
+        }
+        // Determine which mesh axes are bound to tensor dims vs replicated.
+        let mut mesh_axis_for_dim: Vec<Option<usize>> = vec![None; rank];
+        let mut bound_mesh_axes = vec![false; mesh.shape().len()];
+        for (d, opt) in self.axes.iter().enumerate() {
+            if let Some(name) = opt {
+                let pos = mesh.axis_pos(name)?;
+                mesh_axis_for_dim[d] = Some(pos);
+                bound_mesh_axes[pos] = true;
+            }
+        }
+        let rep_axes: Vec<usize> = (0..mesh.shape().len())
+            .filter(|&a| !bound_mesh_axes[a])
+            .collect();
+        let rep_factor = mesh.size() / num_tiles;
+
+        // Build tile shape: [factors[0], ..., factors[rank-1]] (+ [rep_factor] if replicated).
+        let mut tile_dims = factors.clone();
+        if rep_factor > 1 {
+            tile_dims.push(rep_factor);
+        }
+
+        // Enumerate every tile coordinate in row-major order and compute the mesh device ID.
+        let total_entries: usize = tile_dims.iter().product();
+        let mut device_order = Vec::with_capacity(total_entries);
+        for flat in 0..total_entries {
+            let mut rem = flat;
+            let mut tile_coords = vec![0usize; tile_dims.len()];
+            for i in (0..tile_dims.len()).rev() {
+                tile_coords[i] = rem % tile_dims[i];
+                rem /= tile_dims[i];
+            }
+            let mut mesh_coords = vec![0usize; mesh.shape().len()];
+            for d in 0..rank {
+                if let Some(m_ax) = mesh_axis_for_dim[d] {
+                    mesh_coords[m_ax] = tile_coords[d];
+                }
+            }
+            if rep_factor > 1 {
+                let mut r_rem = tile_coords[rank];
+                for &m_ax in rep_axes.iter().rev() {
+                    mesh_coords[m_ax] = r_rem % mesh.shape()[m_ax];
+                    r_rem /= mesh.shape()[m_ax];
+                }
+            }
+            let flat_dev = mesh.flat_index(&mesh_coords);
+            device_order.push(mesh.device_ids()[flat_dev].to_string());
+        }
+
+        let dims_str: Vec<String> = tile_dims.iter().map(|d| d.to_string()).collect();
+        if rep_factor > 1 {
+            Ok(format!(
+                "{{devices=[{}]{} last_tile_dim_replicate}}",
+                dims_str.join(","),
+                device_order.join(",")
+            ))
+        } else {
+            Ok(format!(
+                "{{devices=[{}]{}}}",
+                dims_str.join(","),
+                device_order.join(",")
+            ))
+        }
+    }
+}
+
+/// Pairing of a [`Mesh`] and a [`PartitionSpec`] describing how a tensor is distributed across
+/// devices (JAX-style `NamedSharding`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedSharding {
+    pub mesh: Mesh,
+    pub spec: PartitionSpec,
+}
+
+impl NamedSharding {
+    pub fn new(mesh: Mesh, spec: PartitionSpec) -> Self {
+        Self { mesh, spec }
+    }
+
+    pub fn replicated(mesh: Mesh) -> Self {
+        Self {
+            mesh,
+            spec: PartitionSpec::replicated(),
+        }
+    }
+
+    /// Return the XLA GSPMD `mhlo.sharding` string for a tensor of the given `rank`.
+    pub fn mhlo_sharding(&self, rank: usize) -> Result<String> {
+        self.spec.to_mhlo_sharding(&self.mesh, rank)
+    }
+
+    /// Compute the local per-device shard shape for a global tensor of shape `global_shape`.
+    pub fn local_shape(&self, global_shape: &[usize]) -> Result<Vec<usize>> {
+        let factors = self.spec.dim_factors(&self.mesh, global_shape.len())?;
+        let mut local = Vec::with_capacity(global_shape.len());
+        for (d, (&dim, &f)) in global_shape.iter().zip(&factors).enumerate() {
+            if dim % f != 0 {
+                return Err(Error::msg(format!(
+                    "global shape {:?} dim {} (size {}) is not divisible by shard factor {}",
+                    global_shape, d, dim, f
+                )));
+            }
+            local.push(dim / f);
+        }
+        Ok(local)
+    }
+
+    /// Compute the global tensor shape reconstructed from a local shard of shape `local_shape`.
+    pub fn global_shape(&self, local_shape: &[usize]) -> Result<Vec<usize>> {
+        let factors = self.spec.dim_factors(&self.mesh, local_shape.len())?;
+        Ok(local_shape
+            .iter()
+            .zip(&factors)
+            .map(|(&dim, &f)| dim * f)
+            .collect())
+    }
+
+    /// Split a concrete global tensor into per-device local shards placed onto `self.mesh.device_ids()`.
+    pub fn shard_tensor(&self, global: &Tensor) -> Result<Vec<Tensor>> {
+        global.check()?;
+        let shape = global.shape();
+        let factors = self.spec.dim_factors(&self.mesh, shape.len())?;
+        let local_shape = self.local_shape(&shape)?;
+        let mut axis_map: Vec<Option<usize>> = vec![None; shape.len()];
+        for (d, opt) in self.spec.axes().iter().enumerate() {
+            if let Some(name) = opt {
+                axis_map[d] = Some(self.mesh.axis_pos(name)?);
+            }
+        }
+        let mut out = Vec::with_capacity(self.mesh.size());
+        for flat in 0..self.mesh.size() {
+            let coords = self.mesh.coords_of(flat);
+            let mut slice = global.clone();
+            for (d, (&f, &loc)) in factors.iter().zip(&local_shape).enumerate() {
+                if f > 1 {
+                    let c = coords[axis_map[d].unwrap()];
+                    let start = c * loc;
+                    slice = slice.slice_axis(d, start, start + loc);
+                }
+            }
+            let placed = slice.to_device(self.mesh.device_ids()[flat])?;
+            out.push(placed);
+        }
+        Ok(out)
+    }
+
+    /// Reconstruct a global tensor on device `0` from per-device local shards produced on `self.mesh`.
+    pub fn gather_tensor(&self, shards: &[Tensor]) -> Result<Tensor> {
+        if shards.len() != self.mesh.size() {
+            return Err(Error::msg(format!(
+                "gather_tensor expected {} shards for mesh {:?}, got {}",
+                self.mesh.size(),
+                self.mesh.shape(),
+                shards.len()
+            )));
+        }
+        let rank = shards[0].ndim();
+        let factors = self.spec.dim_factors(&self.mesh, rank)?;
+        let sharded_dims: Vec<(usize, usize)> = self
+            .spec
+            .axes()
+            .iter()
+            .enumerate()
+            .filter_map(|(d, opt)| {
+                opt.as_ref()
+                    .and_then(|name| self.mesh.axis_pos(name).ok())
+                    .filter(|_| factors[d] > 1)
+                    .map(|m_ax| (d, m_ax))
+            })
+            .collect();
+
+        if sharded_dims.is_empty() {
+            let first = &shards[0];
+            return if first.device_index().unwrap_or(0) == 0 {
+                Ok(first.clone())
+            } else {
+                first.to_device(0)
+            };
+        }
+
+        // Recursively concatenate along each sharded tensor dimension (from last to first).
+        fn concat_recursive(
+            mesh: &Mesh,
+            shards: &[Tensor],
+            sharded_dims: &[(usize, usize)],
+            depth: usize,
+            mesh_coords: &mut [usize],
+        ) -> Result<Tensor> {
+            if depth == sharded_dims.len() {
+                let flat = mesh.flat_index(mesh_coords);
+                let t = &shards[flat];
+                return if t.device_index().unwrap_or(0) == 0 {
+                    Ok(t.clone())
+                } else {
+                    t.to_device(0)
+                };
+            }
+            let (tensor_dim, mesh_ax) = sharded_dims[depth];
+            let count = mesh.shape()[mesh_ax];
+            let mut pieces = Vec::with_capacity(count);
+            for c in 0..count {
+                mesh_coords[mesh_ax] = c;
+                pieces.push(concat_recursive(
+                    mesh,
+                    shards,
+                    sharded_dims,
+                    depth + 1,
+                    mesh_coords,
+                )?);
+            }
+            mesh_coords[mesh_ax] = 0;
+            let refs: Vec<&Tensor> = pieces.iter().collect();
+            let cat = Tensor::concat(&refs, tensor_dim);
+            cat.check()?;
+            Ok(cat)
+        }
+
+        let mut coords = vec![0usize; self.mesh.shape().len()];
+        concat_recursive(&self.mesh, shards, &sharded_dims, 0, &mut coords)
+    }
+}
+
+/// Annotate a traced tensor with a GSPMD sharding constraint (`stablehlo.custom_call @Sharding`).
+///
+/// Outside a trace, returns `tensor.clone()`. Inside a trace, emits a sharding constraint that
+/// XLA's GSPMD partitioner respects and preserves across reverse- and forward-mode autodiff.
+pub fn with_sharding_constraint(tensor: &Tensor, sharding: &NamedSharding) -> Tensor {
+    if !is_tracing() {
+        return tensor.clone();
+    }
+    with_active_trace(|tr| match tr.lift(tensor) {
+        Ok(bval) => {
+            let rank = bval.val.shape.len();
+            match sharding.mhlo_sharding(rank) {
+                Ok(attr) => {
+                    let out = tr.graph.emit(
+                        OpKind::ShardingConstraint { sharding: attr },
+                        vec![bval.val.id],
+                        bval.val.shape.clone(),
+                        bval.val.dtype,
+                    );
+                    tr.wrap(BVal {
+                        val: out,
+                        bdims: bval.bdims,
+                    })
+                }
+                Err(e) => {
+                    tr.record_error(e);
+                    let d = tr.dummy();
+                    tr.wrap(d)
+                }
+            }
+        }
+        Err(e) => {
+            tr.record_error(e);
+            let d = tr.dummy();
+            tr.wrap(d)
+        }
+    })
+    .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Named-axis collectives & multi-device barrier
+// ---------------------------------------------------------------------------
+
+/// Return this device's coordinate along mesh axis `axis_name` as a scalar `I32` tensor
+/// (`0..mesh.axis_size(axis_name)`). Returns `0` outside [`shard_map`].
+pub fn axis_index(axis_name: &str) -> Tensor {
+    if !is_tracing() {
+        return Tensor::scalar_i32(0);
+    }
+    with_active_trace(|tr| {
+        let Some(ctx) = tr.collective.as_ref() else {
+            let z = tr.graph.constant(0.0, Dtype::I32);
+            return tr.wrap(BVal { val: z, bdims: 0 });
+        };
+        let Some(coords) = ctx.axis_coords.get(axis_name).cloned() else {
+            tr.record_error(Error::msg(format!(
+                "axis_index: unknown mesh axis '{}'",
+                axis_name
+            )));
+            let d = tr.dummy();
+            return tr.wrap(d);
+        };
+        if ctx.num_devices <= 1 || coords.iter().all(|&c| c == 0) {
+            let z = tr.graph.constant(0.0, Dtype::I32);
+            return tr.wrap(BVal { val: z, bdims: 0 });
+        }
+        let is_partition = ctx.is_spmd;
+        let rid = tr.graph.emit(
+            OpKind::ReplicaId { is_partition },
+            vec![],
+            vec![],
+            Dtype::U32,
+        );
+        let rid_i64 = tr.graph.convert(&rid, Dtype::I64);
+        let rid_1d = tr.graph.reshape(&rid_i64, vec![1]);
+        let table_vals: Vec<f64> = coords.iter().map(|&c| c as f64).collect();
+        let table = tr.graph.emit(
+            OpKind::DenseConst(table_vals),
+            vec![],
+            vec![coords.len()],
+            Dtype::I32,
+        );
+        let gathered = tr.graph.emit(
+            OpKind::Gather(1),
+            vec![table.id, rid_1d.id],
+            vec![1],
+            Dtype::I32,
+        );
+        let scalar = tr.graph.reshape(&gathered, vec![]);
+        tr.wrap(BVal {
+            val: scalar,
+            bdims: 0,
+        })
+    })
+    .unwrap()
+}
+
+/// Sum every tensor leaf of `value` across mesh axis `axis_name` inside [`shard_map`].
+pub fn psum_axis<M: Module>(value: &M, axis_name: &str) -> M {
+    module_map(value, |t| all_reduce_tensor(t, "add", Some(axis_name)))
+}
+
+/// Average every floating-point leaf of `value` across mesh axis `axis_name` inside [`shard_map`].
+pub fn pmean_axis<M: Module>(value: &M, axis_name: &str) -> M {
+    let n = active_group_size(Some(axis_name));
+    if n <= 1 {
+        return value.clone_via_leaves();
+    }
+    let scale = 1.0 / n as f64;
+    module_map(value, |t| {
+        let summed = all_reduce_tensor(t, "add", Some(axis_name));
+        if summed.dtype().is_float() {
+            let s = Tensor::constant(scale, summed.dtype());
+            &summed * &s
+        } else {
+            summed
+        }
+    })
+}
+
+/// Elementwise maximum of every leaf of `value` across mesh axis `axis_name` inside [`shard_map`].
+pub fn pmax_axis<M: Module>(value: &M, axis_name: &str) -> M {
+    module_map(value, |t| all_reduce_tensor(t, "maximum", Some(axis_name)))
+}
+
+/// Elementwise minimum of every leaf of `value` across mesh axis `axis_name` inside [`shard_map`].
+pub fn pmin_axis<M: Module>(value: &M, axis_name: &str) -> M {
+    module_map(value, |t| all_reduce_tensor(t, "minimum", Some(axis_name)))
+}
+
+/// All-gather `tensor` along dimension `dim` across mesh axis `axis_name` inside [`shard_map`].
+pub fn all_gather_axis(tensor: &Tensor, dim: usize, axis_name: &str) -> Tensor {
+    all_gather_in_group(tensor, dim, Some(axis_name))
+}
+
+/// Synchronize all addressable devices (and multi-host processes when running distributed PJRT)
+/// using a zero-payload collective barrier.
+pub fn barrier() -> Result<()> {
+    let engine = default_engine()?;
+    barrier_on(&engine)
+}
+
+/// Synchronize all addressable devices managed by `engine`.
+pub fn barrier_on(engine: &Engine) -> Result<()> {
+    let n = engine.num_devices()?;
+    if n <= 1 {
+        return Ok(());
+    }
+    let group: Vec<String> = (0..n).map(|d| d.to_string()).collect();
+    let mlir = format!(
+        "module {{\n  func.func @main(%0: tensor<i32>) -> (tensor<i32>) {{\n    %1 = \"stablehlo.all_reduce\"(%0) ({{\n    ^bb0(%a: tensor<i32>, %b: tensor<i32>):\n      %c = stablehlo.add %a, %b : tensor<i32>\n      stablehlo.return %c : tensor<i32>\n    }}) {{replica_groups = dense<[[{}]]> : tensor<1x{}xi64>}} : (tensor<i32>) -> tensor<i32>\n    return %1 : tensor<i32>\n  }}\n}}\n",
+        group.join(", "),
+        n
+    );
+    let exec = engine.compile_with_options(&mlir, n, 1, false)?;
+    let token = crate::runtime::HostTensor::scalar_i32(1);
+    let mut bufs = Vec::with_capacity(n);
+    for d in 0..n {
+        bufs.push(engine.upload_on_device(&token, d)?);
+    }
+    let refs: Vec<Vec<&Buffer>> = bufs.iter().map(|b| vec![b]).collect();
+    let _outs = engine.run_multi(&exec, &refs)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// shard_map
+// ---------------------------------------------------------------------------
+
+type ShardSigKey = Vec<(Vec<usize>, Dtype)>;
+
+enum InputBuf {
+    Owned(Buffer),
+    Shared(Rc<Buffer>),
+}
+
+impl InputBuf {
+    fn as_ref(&self) -> &Buffer {
+        match self {
+            InputBuf::Owned(b) => b,
+            InputBuf::Shared(rc) => rc,
+        }
+    }
+}
+
+struct CompiledShardMapEntry<O> {
+    executable: Rc<LoadedExecutable>,
+    mlir: String,
+    captured_per_device: Vec<Vec<Rc<Buffer>>>,
+    donated: Vec<bool>,
+    out_template: O,
+    out_meta: Vec<(Vec<usize>, Dtype)>,
+    uses_rng: bool,
+}
+
+/// SPMD sharded computation created by [`shard_map`] over a named [`Mesh`].
+///
+/// The body closure operates on **local shards** and can call named-axis collectives
+/// ([`axis_index`], [`psum_axis`], [`pmean_axis`], [`all_gather_axis`]) across any mesh axis
+/// (enabling data parallelism, FSDP weight gathering, and 2D/3D tensor parallelism).
+pub struct ShardMapFn<I, O, F> {
+    engine: Option<Engine>,
+    mesh: Mesh,
+    in_specs: Vec<PartitionSpec>,
+    out_specs: Vec<PartitionSpec>,
+    func: F,
+    cache: RefCell<HashMap<ShardSigKey, CompiledShardMapEntry<O>>>,
+    donate_buffers: bool,
+    autocast_dtype: Option<Dtype>,
+    _marker: PhantomData<fn(I) -> O>,
+}
+
+/// Create an SPMD [`ShardMapFn`] over `mesh` with per-leaf input and output [`PartitionSpec`]s.
+///
+/// If `in_specs` (or `out_specs`) has length `1`, that spec is applied to every input (or output)
+/// leaf. Otherwise its length must match the number of leaves in `I` (or `O`).
+pub fn shard_map<I, O, F>(
+    mesh: Mesh,
+    in_specs: Vec<PartitionSpec>,
+    out_specs: Vec<PartitionSpec>,
+    func: F,
+) -> ShardMapFn<I, O, F>
+where
+    I: Module,
+    O: Module,
+    F: Fn(I) -> O,
+{
+    ShardMapFn {
+        engine: None,
+        mesh,
+        in_specs,
+        out_specs,
+        func,
+        cache: RefCell::new(HashMap::new()),
+        donate_buffers: true,
+        autocast_dtype: None,
+        _marker: PhantomData,
+    }
+}
+
+/// Create an SPMD [`ShardMapFn`] pinned to an explicit [`Engine`].
+pub fn shard_map_on<I, O, F>(
+    engine: &Engine,
+    mesh: Mesh,
+    in_specs: Vec<PartitionSpec>,
+    out_specs: Vec<PartitionSpec>,
+    func: F,
+) -> ShardMapFn<I, O, F>
+where
+    I: Module,
+    O: Module,
+    F: Fn(I) -> O,
+{
+    ShardMapFn {
+        engine: Some(engine.clone()),
+        mesh,
+        in_specs,
+        out_specs,
+        func,
+        cache: RefCell::new(HashMap::new()),
+        donate_buffers: true,
+        autocast_dtype: None,
+        _marker: PhantomData,
+    }
+}
+
+fn expand_specs(specs: &[PartitionSpec], count: usize, label: &str) -> Result<Vec<PartitionSpec>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if specs.len() == 1 {
+        return Ok(vec![specs[0].clone(); count]);
+    }
+    if specs.len() == count {
+        return Ok(specs.to_vec());
+    }
+    Err(Error::msg(format!(
+        "shard_map {}_specs has {} entries, expected 1 or {}",
+        label,
+        specs.len(),
+        count
+    )))
+}
+
+impl<I, O, F> ShardMapFn<I, O, F>
+where
+    I: Module,
+    O: Module,
+    F: Fn(I) -> O,
+{
+    pub fn donate(mut self, enabled: bool) -> Self {
+        self.donate_buffers = enabled;
+        self
+    }
+
+    pub fn autocast(mut self, dtype: Dtype) -> Self {
+        self.autocast_dtype = Some(dtype);
+        self
+    }
+
+    pub fn mesh(&self) -> &Mesh {
+        &self.mesh
+    }
+
+    fn resolve_engine(&self, sample_leaves: &[Tensor]) -> Result<Engine> {
+        if let Some(ref e) = self.engine {
+            return Ok(e.clone());
+        }
+        let refs: Vec<&Tensor> = sample_leaves.iter().collect();
+        if let Some(e) = find_engine(&refs)? {
+            return Ok(e);
+        }
+        default_engine()
+    }
+
+    fn get_or_compile_local(&self, engine: &Engine, local_example: &I) -> Result<ShardSigKey> {
+        let n_devs = self.mesh.size();
+        let avail = engine.num_devices()?;
+        if n_devs > avail {
+            return Err(Error::msg(format!(
+                "shard_map mesh {:?} requires {} devices, but only {} addressable PJRT devices are available",
+                self.mesh.shape(),
+                n_devs,
+                avail
+            )));
+        }
+        let in_leaves = leaves(local_example);
+        for t in &in_leaves {
+            t.check()?;
+        }
+        let key: ShardSigKey = in_leaves.iter().map(|t| (t.shape(), t.dtype())).collect();
+        if self.cache.borrow().contains_key(&key) {
+            return Ok(key);
+        }
+
+        let axis_groups = self.mesh.all_axis_groups();
+        let axis_coords = self.mesh.all_axis_coords();
+        let (out_tree, trace) = with_new_trace(|| {
+            let param_tensors: Vec<Tensor> = with_active_trace(|tr| {
+                tr.collective = Some(CollectiveContext::mesh(
+                    n_devs,
+                    false,
+                    axis_groups,
+                    axis_coords,
+                ));
+                in_leaves
+                    .iter()
+                    .map(|t| {
+                        let bval = tr.add_param(t.shape(), t.dtype());
+                        tr.wrap(bval)
+                    })
+                    .collect()
+            })
+            .unwrap();
+            let traced_in = match unflatten(local_example, &param_tensors) {
+                Ok(v) => v,
+                Err(e) => {
+                    with_active_trace(|tr| tr.record_error(e));
+                    return None;
+                }
+            };
+            let run = || (self.func)(traced_in);
+            let out = match self.autocast_dtype {
+                Some(dt) => with_autocast(dt, run),
+                None => run(),
+            };
+            Some(out)
+        });
+
+        if let Some(err) = trace.error {
+            return Err(err);
+        }
+        let out_template = out_tree.ok_or_else(|| Error::msg("shard_map tracing failed"))?;
+        let out_leaves = leaves(&out_template);
+        let mut trace = trace;
+        let mut out_vals: Vec<Val> = Vec::with_capacity(out_leaves.len());
+        for t in &out_leaves {
+            let b = trace.lift(t)?;
+            if b.bdims != 0 {
+                return Err(Error::msg(
+                    "shard_map output still has unclosed vmap batch dims",
+                ));
+            }
+            out_vals.push(b.val);
+        }
+
+        let uses_rng = trace.rng_param_id.is_some();
+        let user_out_count = out_vals.len();
+        let out_meta: Vec<(Vec<usize>, Dtype)> = out_vals
+            .iter()
+            .map(|v| (v.shape.clone(), v.dtype))
+            .collect();
+        if uses_rng {
+            if let Some(rng_out) = trace.rng_current.clone() {
+                out_vals.push(rng_out);
+            }
+        }
+
+        let param_ids = trace.all_param_ids();
+        let mut aliases: Vec<(usize, usize)> = Vec::new();
+        let mut donated = vec![false; in_leaves.len()];
+        if self.donate_buffers && !engine.is_metal() {
+            let mut used_out = vec![false; out_vals.len()];
+            for (p_idx, &pid) in param_ids.iter().enumerate().take(in_leaves.len()) {
+                let pnode = &trace.graph.nodes[pid];
+                for o_idx in 0..user_out_count {
+                    if !used_out[o_idx]
+                        && out_vals[o_idx].shape == pnode.shape
+                        && out_vals[o_idx].dtype == pnode.dtype
+                    {
+                        aliases.push((p_idx, o_idx));
+                        donated[p_idx] = true;
+                        used_out[o_idx] = true;
+                        break;
+                    }
+                }
+            }
+            if uses_rng && out_vals.len() > user_out_count {
+                aliases.push((param_ids.len() - 1, out_vals.len() - 1));
+            }
+        }
+
+        let mlir = build_module_with_aliasing(&trace.graph.nodes, &param_ids, &out_vals, &aliases);
+        let executable = engine.compile_with_options(&mlir, n_devs, 1, false)?;
+
+        let captured_outer: Vec<ConcreteTensor> =
+            trace.captured.into_iter().map(|(_, c)| c).collect();
+        let mut captured_per_device: Vec<Vec<Rc<Buffer>>> = Vec::with_capacity(n_devs);
+        for flat in 0..n_devs {
+            let dev_id = self.mesh.device_ids()[flat];
+            let mut dev_caps = Vec::with_capacity(captured_outer.len());
+            for c in &captured_outer {
+                if c.buffer.device_index().unwrap_or(0) == dev_id {
+                    dev_caps.push(Rc::clone(&c.buffer));
+                } else {
+                    dev_caps.push(Rc::new(engine.copy_to_device(&c.buffer, dev_id)?));
+                }
+            }
+            captured_per_device.push(dev_caps);
+        }
+
+        self.cache.borrow_mut().insert(
+            key.clone(),
+            CompiledShardMapEntry {
+                executable,
+                mlir,
+                captured_per_device,
+                donated,
+                out_template,
+                out_meta,
+                uses_rng,
+            },
+        );
+        Ok(key)
+    }
+
+    /// Execute directly on already-sharded per-device inputs (`inputs.len() == mesh.size()`),
+    /// keeping all weights, activations, and optimizer state device-resident across steps.
+    pub fn call_sharded(&self, inputs: Vec<I>) -> Result<Vec<O>> {
+        let n_devs = self.mesh.size();
+        if inputs.len() != n_devs {
+            return Err(Error::msg(format!(
+                "shard_map::call_sharded expected {} per-device shards for mesh {:?}, got {}",
+                n_devs,
+                self.mesh.shape(),
+                inputs.len()
+            )));
+        }
+        let first_leaves = leaves(&inputs[0]);
+        let engine = self.resolve_engine(&first_leaves)?;
+        let key = self.get_or_compile_local(&engine, &inputs[0])?;
+        drop(first_leaves);
+
+        let mut all_dev_leaves: Vec<Vec<Tensor>> = Vec::with_capacity(n_devs);
+        for (flat, item) in inputs.into_iter().enumerate() {
+            let ls = leaves(&item);
+            if ls.len() != key.len() {
+                return Err(Error::msg(format!(
+                    "shard_map device {} has {} leaves, expected {}",
+                    flat,
+                    ls.len(),
+                    key.len()
+                )));
+            }
+            for (i, t) in ls.iter().enumerate() {
+                t.check()?;
+                if (t.shape(), t.dtype()) != key[i] {
+                    return Err(Error::msg(format!(
+                        "shard_map device {} leaf {} has {:?}:{}, expected {:?}:{}",
+                        flat,
+                        i,
+                        t.shape(),
+                        t.dtype(),
+                        key[i].0,
+                        key[i].1
+                    )));
+                }
+            }
+            all_dev_leaves.push(ls);
+        }
+
+        let cache = self.cache.borrow();
+        let entry = cache.get(&key).unwrap();
+
+        let mut rng_keys_per_dev: Vec<Option<Buffer>> = Vec::with_capacity(n_devs);
+        if entry.uses_rng {
+            let base = crate::rng::take_rng_device_buffer(&engine)?;
+            let host = engine.download(&base)?;
+            let base_words = match host.data() {
+                crate::runtime::HostData::U32(v) if v.len() >= 2 => [v[0], v[1]],
+                _ => [0u32, 0u32],
+            };
+            for flat in 0..n_devs {
+                let dev_id = self.mesh.device_ids()[flat];
+                let k = crate::runtime::HostTensor::from_u32(
+                    vec![
+                        base_words[0].wrapping_add(flat as u32),
+                        base_words[1].wrapping_add(1),
+                    ],
+                    vec![2],
+                )?;
+                rng_keys_per_dev.push(Some(engine.upload_on_device(&k, dev_id)?));
+            }
+        } else {
+            for _ in 0..n_devs {
+                rng_keys_per_dev.push(None);
+            }
+        }
+
+        let mut owned_per_dev: Vec<Vec<InputBuf>> = Vec::with_capacity(n_devs);
+        for (flat, dev_leaves) in all_dev_leaves.into_iter().enumerate() {
+            let dev_id = self.mesh.device_ids()[flat];
+            let cap_count = entry.captured_per_device[flat].len();
+            let mut dev_bufs =
+                Vec::with_capacity(dev_leaves.len() + cap_count + usize::from(entry.uses_rng));
+            for (i, t) in dev_leaves.into_iter().enumerate() {
+                let on_dev = t.device_index().unwrap_or(usize::MAX) == dev_id;
+                if entry.donated[i] {
+                    if on_dev {
+                        dev_bufs.push(InputBuf::Owned(t.take_or_duplicate_buffer(&engine)?));
+                    } else {
+                        let shared = t.share_buffer(&engine)?;
+                        dev_bufs.push(InputBuf::Owned(engine.copy_to_device(&shared, dev_id)?));
+                    }
+                } else if on_dev {
+                    dev_bufs.push(InputBuf::Shared(t.share_buffer(&engine)?));
+                } else {
+                    let shared = t.share_buffer(&engine)?;
+                    dev_bufs.push(InputBuf::Owned(engine.copy_to_device(&shared, dev_id)?));
+                }
+            }
+            for cap in &entry.captured_per_device[flat] {
+                dev_bufs.push(InputBuf::Shared(Rc::clone(cap)));
+            }
+            if let Some(rng_buf) = rng_keys_per_dev[flat].take() {
+                dev_bufs.push(InputBuf::Owned(rng_buf));
+            }
+            owned_per_dev.push(dev_bufs);
+        }
+
+        let per_dev_refs: Vec<Vec<&Buffer>> = owned_per_dev
+            .iter()
+            .map(|v| v.iter().map(InputBuf::as_ref).collect())
+            .collect();
+        let mut all_out_bufs = engine.run_multi(&entry.executable, &per_dev_refs)?;
+        drop(owned_per_dev);
+
+        if entry.uses_rng {
+            if let Some(first_dev) = all_out_bufs.first_mut() {
+                if let Some(next_rng) = first_dev.pop() {
+                    crate::rng::store_rng_device_buffer(engine.clone(), next_rng);
+                }
+            }
+            for dev_out in all_out_bufs.iter_mut().skip(1) {
+                let _ = dev_out.pop();
+            }
+        }
+
+        let mut results = Vec::with_capacity(n_devs);
+        for dev_bufs in all_out_bufs {
+            let tensors: Vec<Tensor> = dev_bufs
+                .into_iter()
+                .zip(&entry.out_meta)
+                .map(|(buf, (shape, dtype))| {
+                    Tensor::from_device_buffer(engine.clone(), buf, shape.clone(), *dtype)
+                })
+                .collect();
+            results.push(unflatten(&entry.out_template, &tensors)?);
+        }
+        Ok(results)
+    }
+
+    /// Shard a global input `I` according to `in_specs`, execute across `self.mesh`, and gather
+    /// per-device outputs back into a global `O` according to `out_specs`.
+    pub fn call(&self, global_input: I) -> Result<O> {
+        let in_leaves = leaves(&global_input);
+        let in_specs = expand_specs(&self.in_specs, in_leaves.len(), "in")?;
+        let n_devs = self.mesh.size();
+
+        let mut sharded_by_leaf: Vec<Vec<Tensor>> = Vec::with_capacity(in_leaves.len());
+        for (leaf, spec) in in_leaves.iter().zip(&in_specs) {
+            let ns = NamedSharding::new(self.mesh.clone(), spec.clone());
+            sharded_by_leaf.push(ns.shard_tensor(leaf)?);
+        }
+
+        let mut per_dev_inputs = Vec::with_capacity(n_devs);
+        for flat in 0..n_devs {
+            let dev_leaves: Vec<Tensor> = sharded_by_leaf
+                .iter()
+                .map(|leaf_shards| leaf_shards[flat].clone())
+                .collect();
+            per_dev_inputs.push(unflatten(&global_input, &dev_leaves)?);
+        }
+
+        let per_dev_outputs = self.call_sharded(per_dev_inputs)?;
+        let out_template = &per_dev_outputs[0];
+        let out_leaf_count = leaves(out_template).len();
+        let out_specs = expand_specs(&self.out_specs, out_leaf_count, "out")?;
+
+        let per_dev_out_leaves: Vec<Vec<Tensor>> = per_dev_outputs.iter().map(leaves).collect();
+        let mut global_out_leaves = Vec::with_capacity(out_leaf_count);
+        for (leaf_idx, spec) in out_specs.iter().enumerate() {
+            let leaf_shards: Vec<Tensor> = (0..n_devs)
+                .map(|flat| per_dev_out_leaves[flat][leaf_idx].clone())
+                .collect();
+            let ns = NamedSharding::new(self.mesh.clone(), spec.clone());
+            global_out_leaves.push(ns.gather_tensor(&leaf_shards)?);
+        }
+        unflatten(out_template, &global_out_leaves)
+    }
+
+    /// Ahead-of-time compile and return the StableHLO MLIR module for a global example `I`
+    /// (supports zero-allocation [`Tensor::spec`] inputs).
+    pub fn compile_for(&self, global_example: &I) -> Result<String> {
+        let in_leaves = leaves(global_example);
+        let engine = self.resolve_engine(&in_leaves)?;
+        let in_specs = expand_specs(&self.in_specs, in_leaves.len(), "in")?;
+        let mut local_specs = Vec::with_capacity(in_leaves.len());
+        for (leaf, spec) in in_leaves.iter().zip(&in_specs) {
+            let ns = NamedSharding::new(self.mesh.clone(), spec.clone());
+            let loc = ns.local_shape(&leaf.shape())?;
+            local_specs.push(Tensor::spec(&loc, leaf.dtype()));
+        }
+        let local_example = unflatten(global_example, &local_specs)?;
+        let key = self.get_or_compile_local(&engine, &local_example)?;
+        Ok(self.cache.borrow().get(&key).unwrap().mlir.clone())
+    }
+
+    /// Return the StableHLO MLIR module for a global example `I`.
+    pub fn mlir(&self, global_example: &I) -> Result<String> {
+        self.compile_for(global_example)
+    }
+}

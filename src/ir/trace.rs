@@ -23,6 +23,7 @@ pub struct CollectiveContext {
     pub is_spmd: bool,
     pub default_groups: Vec<Vec<i64>>,
     pub axis_groups: HashMap<String, Vec<Vec<i64>>>,
+    pub axis_coords: HashMap<String, Vec<i64>>,
     pub next_channel_id: i64,
 }
 
@@ -34,18 +35,24 @@ impl CollectiveContext {
             is_spmd: false,
             default_groups: vec![group],
             axis_groups: HashMap::new(),
+            axis_coords: HashMap::new(),
             next_channel_id: 1,
         }
     }
 
-    #[allow(dead_code)]
-    pub fn spmd(num_devices: usize, axis_groups: HashMap<String, Vec<Vec<i64>>>) -> Self {
+    pub fn mesh(
+        num_devices: usize,
+        is_spmd: bool,
+        axis_groups: HashMap<String, Vec<Vec<i64>>>,
+        axis_coords: HashMap<String, Vec<i64>>,
+    ) -> Self {
         let group: Vec<i64> = (0..num_devices as i64).collect();
         Self {
             num_devices,
-            is_spmd: true,
+            is_spmd,
             default_groups: vec![group],
             axis_groups,
+            axis_coords,
             next_channel_id: 1,
         }
     }
@@ -189,6 +196,9 @@ impl ActiveTrace {
                 self.captured.push((val.id, c.clone()));
                 Ok(BVal { val, bdims: 0 })
             }
+            TensorInner::Abstract { .. } => Err(Error::msg(
+                "abstract Tensor::spec cannot be captured directly inside a trace; pass it as a function argument",
+            )),
             TensorInner::Error(e) => Err(e.clone()),
         }
     }
@@ -424,7 +434,7 @@ pub fn find_engine(tensors: &[&Tensor]) -> Result<Option<Engine>> {
                     engine = Some(c.engine.clone());
                 }
             }
-            TensorInner::Traced(_) => {}
+            TensorInner::Traced(_) | TensorInner::Abstract { .. } => {}
         }
     }
     Ok(engine)

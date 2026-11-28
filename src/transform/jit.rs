@@ -334,12 +334,22 @@ where
         self.call_async(input)?.wait()
     }
 
-    /// Return the StableHLO MLIR module generated for the given example input shapes/dtypes.
-    pub fn mlir(&self, example: &I) -> Result<String> {
+    /// Ahead-of-time trace, compile, and cache the XLA executable for `example`'s shapes and dtypes
+    /// without executing it.
+    ///
+    /// Pass either concrete tensors or zero-allocation [`Tensor::spec`] placeholders. Subsequent
+    /// [`JitFn::call`] invocations with matching shapes and dtypes hit the compiled executable cache
+    /// with zero compilation latency.
+    pub fn compile_for(&self, example: &I) -> Result<String> {
         let in_leaves = leaves(example);
         let engine = self.resolve_engine(&in_leaves)?;
         let key = self.get_or_compile(&engine, example)?;
         Ok(self.cache.borrow().get(&key).unwrap().mlir.clone())
+    }
+
+    /// Return the StableHLO MLIR module generated for the given example input shapes/dtypes.
+    pub fn mlir(&self, example: &I) -> Result<String> {
+        self.compile_for(example)
     }
 }
 
@@ -404,6 +414,30 @@ pub struct TensorSpec {
 }
 
 impl TensorSpec {
+    /// Construct a shape/dtype specification without allocating device memory.
+    pub fn new(shape: &[usize], dtype: Dtype) -> Self {
+        Self {
+            name: String::new(),
+            shape: shape.to_vec(),
+            dtype,
+        }
+    }
+
+    /// Construct a named shape/dtype specification.
+    pub fn named(name: impl Into<String>, shape: &[usize], dtype: Dtype) -> Self {
+        Self {
+            name: name.into(),
+            shape: shape.to_vec(),
+            dtype,
+        }
+    }
+
+    /// Convert this specification into a zero-allocation abstract [`Tensor`] usable with
+    /// [`JitFn::compile_for`] and [`eval_shape`].
+    pub fn to_tensor(&self) -> Tensor {
+        Tensor::spec(&self.shape, self.dtype)
+    }
+
     /// Total number of scalar elements in this tensor shape.
     pub fn numel(&self) -> usize {
         self.shape.iter().product::<usize>().max(1)

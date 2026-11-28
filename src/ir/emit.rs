@@ -179,6 +179,13 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
                 "\"stablehlo.replica_id\"() : () -> tensor<ui32>".to_string()
             }
         }
+        OpKind::ShardingConstraint { sharding } => format!(
+            "\"stablehlo.custom_call\"({}) {{call_target_name = \"Sharding\", mhlo.sharding = \"{}\"}} : ({}) -> {}",
+            arg(0),
+            sharding.replace('"', "\\\""),
+            t(0),
+            out
+        ),
         OpKind::Gather(window) => {
             let operand = &nodes[node.inputs[0]].shape;
             let mut sizes = vec![*window];
@@ -1005,15 +1012,39 @@ pub fn build_module_with_aliasing(
     outputs: &[Val],
     aliases: &[(usize, usize)],
 ) -> String {
+    build_module_with_sharding(nodes, params, outputs, aliases, &[], &[])
+}
+
+/// Emit a StableHLO MLIR module with optional PJRT buffer donation (`tf.aliasing_output`)
+/// and GSPMD sharding (`mhlo.sharding`) annotations on parameters and outputs.
+pub fn build_module_with_sharding(
+    nodes: &[Node],
+    params: &[usize],
+    outputs: &[Val],
+    aliases: &[(usize, usize)],
+    param_shardings: &[Option<String>],
+    out_shardings: &[Option<String>],
+) -> String {
     let types: Vec<String> = outputs
         .iter()
         .map(|v| tensor_type(&v.shape, v.dtype))
         .collect();
+    let out_sig_items: Vec<String> = types
+        .iter()
+        .enumerate()
+        .map(|(idx, ty)| {
+            if let Some(Some(sh)) = out_shardings.get(idx) {
+                format!("{} {{mhlo.sharding = \"{}\"}}", ty, sh.replace('"', "\\\""))
+            } else {
+                ty.clone()
+            }
+        })
+        .collect();
     let names: Vec<String> = outputs.iter().map(|v| val_name(v.id, nodes)).collect();
-    let signature = if types.is_empty() {
+    let signature = if out_sig_items.is_empty() {
         String::new()
     } else {
-        format!(" -> ({})", types.join(", "))
+        format!(" -> ({})", out_sig_items.join(", "))
     };
     let ret = if names.is_empty() {
         "    return\n".to_string()
@@ -1025,10 +1056,17 @@ pub fn build_module_with_aliasing(
         .enumerate()
         .map(|(p_idx, &id)| {
             let ty = tensor_type(&nodes[id].shape, nodes[id].dtype);
+            let mut attrs = Vec::new();
             if let Some(&(_, out_idx)) = aliases.iter().find(|&&(pi, _)| pi == p_idx) {
-                format!("%{}: {} {{tf.aliasing_output = {} : i32}}", id, ty, out_idx)
-            } else {
+                attrs.push(format!("tf.aliasing_output = {} : i32", out_idx));
+            }
+            if let Some(Some(sh)) = param_shardings.get(p_idx) {
+                attrs.push(format!("mhlo.sharding = \"{}\"", sh.replace('"', "\\\"")));
+            }
+            if attrs.is_empty() {
                 format!("%{}: {}", id, ty)
+            } else {
+                format!("%{}: {} {{{}}}", id, ty, attrs.join(", "))
             }
         })
         .collect();

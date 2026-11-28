@@ -113,6 +113,20 @@ impl Graph {
 
             OpKind::Barrier | OpKind::OptBarrier => Ok(tan.get(&node.inputs[0]).cloned()),
 
+            OpKind::ShardingConstraint { sharding } => {
+                let Some(da) = tan.get(&node.inputs[0]).cloned() else {
+                    return Ok(None);
+                };
+                Ok(Some(self.emit(
+                    OpKind::ShardingConstraint {
+                        sharding: sharding.clone(),
+                    },
+                    vec![da.id],
+                    out.shape,
+                    out.dtype,
+                )))
+            }
+
             OpKind::Proj(slot) => {
                 let parent = node.inputs[0];
                 match &self.nodes[parent].kind {

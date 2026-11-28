@@ -50,10 +50,13 @@ pub use runtime::{
 };
 pub use tensor::{Tensor, einsum, einsum_in};
 pub use transform::{
-    JitFn, PendingCall, PmapFn, TensorSpec, all_gather, checkpoint, cond, custom_vjp, eval,
-    eval_shape, for_loop, gather_shards, grad, hvp, jacfwd, jacobian, jit, jit_autocast, jit_on,
-    jvp, pmap, pmap_on, pmax, pmean, pmin, psum, remat, replica_id, replicate, replicate_n, scan,
-    shard_batch, shard_batch_n, switch, unreplicate, value_and_grad, vmap, while_loop,
+    JitFn, Mesh, NamedSharding, PartitionSpec, PendingCall, PmapFn, ShardMapFn, TensorSpec,
+    all_gather, all_gather_axis, axis_index, barrier, barrier_on, checkpoint, cond, custom_vjp,
+    eval, eval_shape, for_loop, gather_shards, grad, hvp, jacfwd, jacobian, jit, jit_autocast,
+    jit_on, jvp, pmap, pmap_on, pmax, pmax_axis, pmean, pmean_axis, pmin, pmin_axis, psum,
+    psum_axis, remat, replica_id, replicate, replicate_n, scan, shard_batch, shard_batch_n,
+    shard_map, shard_map_on, switch, unreplicate, value_and_grad, vmap, while_loop,
+    with_sharding_constraint,
 };
 
 pub mod prelude {
@@ -82,11 +85,13 @@ pub mod prelude {
     };
     pub use crate::tensor::{Tensor, einsum, einsum_in};
     pub use crate::transform::{
-        JitFn, PendingCall, PmapFn, TensorSpec, all_gather, checkpoint, cond, custom_vjp, eval,
-        eval_shape, for_loop, gather_shards, grad, hvp, jacfwd, jacobian, jit, jit_autocast,
-        jit_on, jvp, pmap, pmap_on, pmax, pmean, pmin, psum, remat, replica_id, replicate,
-        replicate_n, scan, shard_batch, shard_batch_n, switch, unreplicate, value_and_grad, vmap,
-        while_loop,
+        JitFn, Mesh, NamedSharding, PartitionSpec, PendingCall, PmapFn, ShardMapFn, TensorSpec,
+        all_gather, all_gather_axis, axis_index, barrier, barrier_on, checkpoint, cond, custom_vjp,
+        eval, eval_shape, for_loop, gather_shards, grad, hvp, jacfwd, jacobian, jit, jit_autocast,
+        jit_on, jvp, pmap, pmap_on, pmax, pmax_axis, pmean, pmean_axis, pmin, pmin_axis, psum,
+        psum_axis, remat, replica_id, replicate, replicate_n, scan, shard_batch, shard_batch_n,
+        shard_map, shard_map_on, switch, unreplicate, value_and_grad, vmap, while_loop,
+        with_sharding_constraint,
     };
     pub use jacobi_macros::module;
 }

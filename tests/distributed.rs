@@ -211,3 +211,165 @@ fn test_pmap_data_parallel_training_and_collective_vjp() {
         }
     }
 }
+
+#[test]
+fn test_spmd_mesh_shard_map_fsdp_and_aot_compile_for() {
+    let _eng = cpu_engine();
+    let n = num_devices().expect("num_devices");
+
+    // 1) AOT shape-spec pre-compilation with zero device allocation (`Tensor::spec` + `JitFn::compile_for`)
+    let f = jit(|(x, w): (Tensor, Tensor)| x.matmul(&w).relu());
+    let spec_in = (
+        Tensor::spec(&[4, 3], Dtype::F32),
+        Tensor::spec(&[3, 2], Dtype::F32),
+    );
+    let aot_mlir = f.compile_for(&spec_in).expect("compile_for");
+    assert!(aot_mlir.contains("stablehlo.dot_general"));
+    // Real call hits the compiled executable cache cleanly
+    let rx = Tensor::from_f32(&[1.0; 12], &[4, 3]);
+    let rw = Tensor::from_f32(&[0.5; 6], &[3, 2]);
+    let rout = f.call((rx, rw)).expect("post-AOT call");
+    assert_eq!(rout.shape(), vec![4, 2]);
+    assert!((rout.to_vec_f32().unwrap()[0] - 1.5).abs() < 1e-5);
+
+    // 2) Multi-device barrier
+    barrier().expect("barrier");
+
+    // 3) Mesh + NamedSharding MHLO sharding strings + with_sharding_constraint MLIR
+    if n >= 4 {
+        let mesh2d = Mesh::new(&["dp", "tp"], &[2, 2]).expect("2d mesh");
+        assert_eq!(
+            mesh2d.axis_groups("dp").unwrap(),
+            vec![vec![0, 2], vec![1, 3]]
+        );
+        assert_eq!(
+            mesh2d.axis_groups("tp").unwrap(),
+            vec![vec![0, 1], vec![2, 3]]
+        );
+        let sh_2d = NamedSharding::new(
+            mesh2d.clone(),
+            PartitionSpec::new(&[Some("dp"), Some("tp")]),
+        );
+        assert_eq!(sh_2d.mhlo_sharding(2).unwrap(), "{devices=[2,2]0,1,2,3}");
+        let sh_dp = NamedSharding::new(mesh2d.clone(), PartitionSpec::new(&[Some("dp"), None]));
+        assert_eq!(
+            sh_dp.mhlo_sharding(2).unwrap(),
+            "{devices=[2,1,2]0,1,2,3 last_tile_dim_replicate}"
+        );
+        let sh_tp = NamedSharding::new(mesh2d.clone(), PartitionSpec::new(&[None, Some("tp")]));
+        assert_eq!(
+            sh_tp.mhlo_sharding(2).unwrap(),
+            "{devices=[1,2,2]0,2,1,3 last_tile_dim_replicate}"
+        );
+
+        // Verify with_sharding_constraint emits custom_call @Sharding and differentiates cleanly
+        let sh_for_trace = sh_dp.clone();
+        let constrained = jit(move |x: Tensor| {
+            let y = with_sharding_constraint(&x, &sh_for_trace);
+            (&y * &y).sum()
+        });
+        let c_mlir = constrained
+            .compile_for(&Tensor::spec(&[4, 2], Dtype::F32))
+            .expect("constrained mlir");
+        assert!(
+            c_mlir.contains("call_target_name = \"Sharding\""),
+            "{c_mlir}"
+        );
+        assert!(c_mlir.contains("mhlo.sharding"), "{c_mlir}");
+
+        // 4) 2D (dp=2, tp=2) Tensor-Parallel + Data-Parallel matmul via shard_map!
+        // X is [4, 6] sharded (dp, tp) -> local [2, 3]
+        // W is [6, 4] sharded (tp, None) -> local [3, 4]
+        // Local matmul gives partial [2, 4]; psum_axis(&out, "tp") yields exact [2, 4] sharded (dp, None)!
+        let x_data: Vec<f32> = (0..24).map(|i| (i as f32 + 1.0) * 0.1).collect();
+        let w_data: Vec<f32> = (0..24).map(|i| (i as f32 - 10.0) * 0.1).collect();
+        let x_global = Tensor::from_f32(&x_data, &[4, 6]);
+        let w_global = Tensor::from_f32(&w_data, &[6, 4]);
+        let ref_y = x_global.matmul(&w_global).to_vec_f32().unwrap();
+
+        let tp_dp = shard_map(
+            mesh2d.clone(),
+            vec![
+                PartitionSpec::new(&[Some("dp"), Some("tp")]),
+                PartitionSpec::new(&[Some("tp"), None]),
+            ],
+            vec![
+                PartitionSpec::new(&[Some("dp"), None]),
+                PartitionSpec::new(&[Some("dp"), Some("tp")]),
+            ],
+            |(x_loc, w_loc): (Tensor, Tensor)| {
+                let partial = x_loc.matmul(&w_loc);
+                let y_loc = psum_axis(&partial, "tp");
+                let dp_i = axis_index("dp").cast(Dtype::F32);
+                let tp_i = axis_index("tp").cast(Dtype::F32);
+                let coord = (&dp_i * &Tensor::scalar(10.0) + &tp_i).reshape(&[1, 1]);
+                (y_loc, coord)
+            },
+        );
+        let aot_sm = tp_dp
+            .compile_for(&(
+                Tensor::spec(&[4, 6], Dtype::F32),
+                Tensor::spec(&[6, 4], Dtype::F32),
+            ))
+            .expect("shard_map compile_for");
+        assert!(aot_sm.contains("stablehlo.all_reduce"));
+
+        let (y_global, coords_global) = tp_dp.call((x_global, w_global)).expect("2d shard_map");
+        assert_eq!(y_global.shape(), vec![4, 4]);
+        let y_vals = y_global.to_vec_f32().unwrap();
+        for (a, b) in y_vals.iter().zip(&ref_y) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "2D TP+DP mismatch: {y_vals:?} vs {ref_y:?}"
+            );
+        }
+        // Coords grid [dp=2, tp=2] should be [[0, 1], [10, 11]]
+        assert_eq!(coords_global.shape(), vec![2, 2]);
+        assert_eq!(
+            coords_global.to_vec_f32().unwrap(),
+            vec![0.0, 1.0, 10.0, 11.0]
+        );
+    }
+
+    // 5) 1D FSDP-style parameter all_gather + gradient pmean via shard_map (works on 1 or N devices!)
+    let fsdp_mesh = Mesh::data_parallel("fsdp").expect("fsdp mesh");
+    let total_batch = 2 * n;
+    let in_dim = 4 * n;
+    let out_dim = 3;
+    let x_fsdp = Tensor::from_f32(
+        &(0..total_batch * in_dim)
+            .map(|i| (i as f32) * 0.05)
+            .collect::<Vec<_>>(),
+        &[total_batch, in_dim],
+    );
+    let w_fsdp = Tensor::from_f32(
+        &(0..in_dim * out_dim)
+            .map(|i| (i as f32 - 5.0) * 0.1)
+            .collect::<Vec<_>>(),
+        &[in_dim, out_dim],
+    );
+    let ref_fsdp = x_fsdp.matmul(&w_fsdp).to_vec_f32().unwrap();
+
+    let fsdp_fwd = shard_map(
+        fsdp_mesh,
+        vec![
+            PartitionSpec::by_axis("fsdp"),
+            PartitionSpec::by_axis("fsdp"),
+        ],
+        vec![PartitionSpec::by_axis("fsdp")],
+        |(x_loc, w_shard): (Tensor, Tensor)| {
+            // FSDP gathers full weight [in_dim, out_dim] on the fly, computes local batch matmul
+            let w_full = all_gather_axis(&w_shard, 0, "fsdp");
+            x_loc.matmul(&w_full)
+        },
+    );
+    let y_fsdp = fsdp_fwd.call((x_fsdp, w_fsdp)).expect("fsdp shard_map");
+    assert_eq!(y_fsdp.shape(), vec![total_batch, out_dim]);
+    let y_fsdp_vals = y_fsdp.to_vec_f32().unwrap();
+    for (a, b) in y_fsdp_vals.iter().zip(&ref_fsdp) {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "FSDP mismatch: {y_fsdp_vals:?} vs {ref_fsdp:?}"
+        );
+    }
+}

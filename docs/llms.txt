@@ -97,7 +97,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ## 5. Transforms (`jacobi::transform`)
 
-- `jit(func) -> JitFn<I, O, F>` (`.donate(false)`, `.autocast(Dtype::BF16)`, `.call(input)?`, `.call_async(input)?`, `.mlir(&example)?`)
+- `jit(func) -> JitFn<I, O, F>` (`.donate(false)`, `.autocast(Dtype::BF16)`, `.compile_for(&spec_example)?`, `.call(input)?`, `.call_async(input)?`, `.mlir(&example)?`)
 - `jit_autocast(dtype: Dtype, func) -> JitFn<I, O, F>`, `jit_on(&engine, func)`
 - `PendingCall<O>` (`.is_ready() -> Result<bool>`, `.wait(self) -> Result<O>`)
 - `eval(f) -> Result<O>`, `eval_shape(&input, f) -> Result<Vec<TensorSpec>>`, `with_autocast(dtype: Dtype, f) -> R`
@@ -107,7 +107,8 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `while_loop(init, |state| cond, |state| next_state) -> S`
 - `cond(&pred, &operand, |x| on_true, |x| on_false) -> O` (`stablehlo.if`, differentiable, `vmap`-safe)
 - `switch(&index, &operand, &[&b0, &b1, ...]) -> O` (`stablehlo.case`, differentiable)
-- Multi-device `pmap(func) -> PmapFn<I, O, F>` (`.num_devices(n)`, `.donate(bool)`, `.autocast(dt)`, `.call(per_device_inputs: Vec<I>)?`, `.mlir(&example)?`), `pmap_on(&engine, func)`, `devices()`, `num_devices()`, `Tensor::device_index()`, `Tensor::to_device(idx)`, `replicate(&m)`, `replicate_n(&m, n)`, `unreplicate(&replicas)`, `shard_batch(&x)`, `shard_batch_n(&x, n)`, `gather_shards(&shards)`, collectives `psum(&x)`, `pmean(&x)`, `pmax(&x)`, `pmin(&x)`, `all_gather(&t, axis)`, `replica_id()`
+- Multi-device `pmap(func) -> PmapFn<I, O, F>` (`.num_devices(n)`, `.donate(bool)`, `.autocast(dt)`, `.call(per_device_inputs: Vec<I>)?`, `.mlir(&example)?`), `pmap_on(&engine, func)`, `devices()`, `num_devices()`, `Tensor::device_index()`, `Tensor::to_device(idx)`, `Tensor::spec(&shape, dtype)`, `replicate(&m)`, `replicate_n(&m, n)`, `unreplicate(&replicas)`, `shard_batch(&x)`, `shard_batch_n(&x, n)`, `gather_shards(&shards)`, collectives `psum(&x)`, `pmean(&x)`, `pmax(&x)`, `pmin(&x)`, `all_gather(&t, axis)`, `replica_id()`
+- SPMD sharding: `Mesh::new(&["dp", "tp"], &[2, 2])` / `Mesh::data_parallel("dp")`, `PartitionSpec::new(&[Some("dp"), None])` / `by_axis("dp")` / `replicated()`, `NamedSharding::new(mesh, spec)` (`.shard_tensor`, `.gather_tensor`, `.mhlo_sharding`), `with_sharding_constraint(&t, &sharding)`, `shard_map(mesh, in_specs, out_specs, f)` (`.call(global)?`, `.call_sharded(per_dev)?`, `.compile_for(&spec)?`), `axis_index("dp")`, `psum_axis(&x, "dp")`, `pmean_axis(&x, "dp")`, `pmax_axis`, `pmin_axis`, `all_gather_axis(&t, dim, "fsdp")`, `barrier()`
 
 ## 6. Modules, Layers (`jacobi::nn`), and Optimizers (`jacobi::optim`)
 

@@ -2,6 +2,7 @@ mod autodiff;
 mod jit;
 mod loops;
 mod parallel;
+mod sharding;
 
 pub use autodiff::{
     checkpoint, custom_vjp, grad, hvp, jacfwd, jacobian, jvp, remat, value_and_grad, vmap,
@@ -11,6 +12,11 @@ pub use loops::{cond, for_loop, scan, switch, while_loop};
 pub use parallel::{
     PmapFn, all_gather, gather_shards, pmap, pmap_on, pmax, pmean, pmin, psum, replica_id,
     replicate, replicate_n, shard_batch, shard_batch_n, unreplicate,
+};
+pub use sharding::{
+    Mesh, NamedSharding, PartitionSpec, ShardMapFn, all_gather_axis, axis_index, barrier,
+    barrier_on, pmax_axis, pmean_axis, pmin_axis, psum_axis, shard_map, shard_map_on,
+    with_sharding_constraint,
 };
 
 use crate::error::Error;
