@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::module::Module;
 use crate::nn::{
     Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d, Embedding, GroupNorm, LayerNorm,
-    Linear, RmsNorm,
+    Linear, LoraLinear, RmsNorm,
 };
 use crate::tensor::Tensor;
 
@@ -21,6 +21,12 @@ pub trait Layer {
 impl Layer for Linear {
     fn forward(&self, x: &Tensor) -> Tensor {
         Linear::forward(self, x)
+    }
+}
+
+impl Layer for LoraLinear {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        LoraLinear::forward(self, x)
     }
 }
 

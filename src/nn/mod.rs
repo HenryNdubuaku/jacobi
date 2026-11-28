@@ -6,7 +6,8 @@ mod sequential;
 pub use attention::{KvCache, MultiheadAttention, RoPE};
 pub use conv::{Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d};
 pub use layers::{
-    BatchNorm2d, BatchNormStats, Dropout, Embedding, GroupNorm, LayerNorm, Linear, RmsNorm,
+    BatchNorm2d, BatchNormStats, Dropout, Embedding, GroupNorm, LayerNorm, Linear, LoraLinear,
+    RmsNorm,
 };
 pub use sequential::{Layer, Sequential};
 

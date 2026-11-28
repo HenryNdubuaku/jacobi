@@ -1,6 +1,7 @@
 use jacobi_macros::module;
 
 use super::layer_norm;
+use crate::ir::graph::Dtype;
 use crate::rng::{InitRng, with_default_rng};
 use crate::tensor::Tensor;
 
@@ -26,6 +27,116 @@ impl Linear {
 
     pub fn forward(&self, x: &Tensor) -> Tensor {
         x.matmul(&self.w) + &self.b
+    }
+}
+
+/// Low-Rank Adaptation (LoRA) wrapper around a frozen [`Linear`] layer for parameter-efficient
+/// post-training (SFT, DPO, GRPO, RLHF).
+///
+/// Only the low-rank adapters `a` and `b` are exposed as trainable [`crate::Module`] leaves, so
+/// `grad`, `AdamW`, and `Muon` neither allocate optimizer state for `base_w`/`base_b` nor apply
+/// weight decay to frozen base weights. Call [`LoraLinear::merge`] after training to fold the
+/// adapter back into a plain [`Linear`] for zero-overhead inference or direct export to Candle
+/// and Hugging Face via [`crate::HfExporter`].
+#[derive(Debug, Clone)]
+pub struct LoraLinear {
+    pub base_w: Tensor,
+    pub base_b: Tensor,
+    pub a: Tensor,
+    pub b: Tensor,
+    pub alpha: f64,
+    pub rank: usize,
+}
+
+impl crate::module::Module for LoraLinear {
+    fn flatten(&self, out: &mut Vec<Tensor>) {
+        out.push(self.a.clone());
+        out.push(self.b.clone());
+    }
+
+    fn flatten_named(&self, prefix: &str, out: &mut Vec<(String, Tensor)>) {
+        let ka = if prefix.is_empty() {
+            "a".to_string()
+        } else {
+            format!("{}.a", prefix)
+        };
+        let kb = if prefix.is_empty() {
+            "b".to_string()
+        } else {
+            format!("{}.b", prefix)
+        };
+        out.push((ka, self.a.clone()));
+        out.push((kb, self.b.clone()));
+    }
+
+    fn unflatten(&self, leaves: &mut std::slice::Iter<'_, Tensor>) -> crate::error::Result<Self> {
+        let a = leaves
+            .next()
+            .ok_or_else(|| crate::error::Error::msg("missing LoraLinear.a leaf"))?
+            .clone();
+        let b = leaves
+            .next()
+            .ok_or_else(|| crate::error::Error::msg("missing LoraLinear.b leaf"))?
+            .clone();
+        Ok(Self {
+            base_w: self.base_w.clone(),
+            base_b: self.base_b.clone(),
+            a,
+            b,
+            alpha: self.alpha,
+            rank: self.rank,
+        })
+    }
+}
+
+impl LoraLinear {
+    /// Wrap an existing [`Linear`] layer with a LoRA adapter of rank `rank` and scaling `alpha`.
+    ///
+    /// Initializes `a` with Kaiming uniform and `b` with zeros so the initial forward output is
+    /// identical to `base`.
+    pub fn from_linear(base: Linear, rank: usize, alpha: f64) -> Self {
+        let shape = base.w.shape();
+        let (in_f, out_f) = (shape[0], shape[1]);
+        let dtype = base.w.dtype();
+        let r = rank.max(1);
+        let mut a = crate::rng::kaiming_uniform(&[in_f, r]);
+        let mut b = Tensor::zeros(&[r, out_f]);
+        if dtype != Dtype::F32 && dtype.is_float() {
+            a = a.to_dtype(dtype);
+            b = b.to_dtype(dtype);
+        }
+        Self {
+            base_w: base.w,
+            base_b: base.b,
+            a,
+            b,
+            alpha,
+            rank: r,
+        }
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.alpha / self.rank.max(1) as f64
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        let base_out = x.matmul(&self.base_w.detach()) + &self.base_b.detach();
+        let delta = x.matmul(&self.a).matmul(&self.b) * self.scale();
+        base_out + delta
+    }
+
+    /// Fold the trained LoRA adapter into the base weights, returning a plain [`Linear`].
+    pub fn merge(&self) -> Linear {
+        let delta_w = self.a.matmul(&self.b) * self.scale();
+        let merged_w = if delta_w.dtype() != self.base_w.dtype() {
+            &self.base_w + delta_w.to_dtype(self.base_w.dtype())
+        } else {
+            &self.base_w + delta_w
+        };
+        Linear {
+            w: merged_w,
+            b: self.base_b.clone(),
+        }
     }
 }
 

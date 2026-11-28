@@ -14,7 +14,7 @@ use hf_hub::{Repo, RepoType};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::io::safetensors::{load_from_map, load_map};
+use crate::io::safetensors::{WeightLoader, load_from_map, load_map};
 use crate::io::text::Tokenizer;
 use crate::module::Module;
 use crate::tensor::Tensor;
@@ -120,6 +120,67 @@ pub fn load_safetensors(repo_id: &str) -> Result<BTreeMap<String, Tensor>> {
         out.extend(load_map(shard_path)?);
     }
     Ok(out)
+}
+
+/// Open a lazy, memory-mapped scoped [`WeightLoader`] directly from a Hugging Face model repo ID
+/// (supports both single `model.safetensors` and sharded `model.safetensors.index.json`).
+///
+/// ```no_run
+/// use jacobi::prelude::*;
+///
+/// let w = hub::weights("Qwen/Qwen2.5-0.5B")?.dtype(Dtype::BF16);
+/// let q_proj = w.pp("model.layers").pp(0).linear("self_attn.q_proj")?;
+/// # Ok::<(), jacobi::Error>(())
+/// ```
+pub fn weights(repo_id: &str) -> Result<WeightLoader> {
+    weights_impl(repo_id, None)
+}
+
+/// Open a lazy, memory-mapped scoped [`WeightLoader`] from a specific branch, tag, or commit of
+/// a Hugging Face model repository.
+pub fn weights_revision(repo_id: &str, revision: &str) -> Result<WeightLoader> {
+    weights_impl(repo_id, Some(revision))
+}
+
+fn weights_impl(repo_id: &str, revision: Option<&str>) -> Result<WeightLoader> {
+    let model_repo = match revision {
+        Some(rev) => api()?.repo(Repo::with_revision(
+            repo_id.to_string(),
+            RepoType::Model,
+            rev.to_string(),
+        )),
+        None => api()?.model(repo_id.to_string()),
+    };
+    if let Ok(path) = model_repo.get("model.safetensors") {
+        return WeightLoader::from_file(path);
+    }
+    let index_path = model_repo
+        .get("model.safetensors.index.json")
+        .map_err(|e| {
+            Error::msg(format!(
+                "repo {} has neither model.safetensors nor model.safetensors.index.json: {}",
+                repo_id, e
+            ))
+        })?;
+    let raw = fs::read_to_string(&index_path)?;
+    let doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| Error::msg(format!("invalid safetensors index in {}: {}", repo_id, e)))?;
+    let weight_map = doc
+        .get("weight_map")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| Error::msg("safetensors index missing 'weight_map'"))?;
+    let shards: BTreeSet<&str> = weight_map.values().filter_map(|v| v.as_str()).collect();
+    let mut paths = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let shard_path = model_repo.get(shard).map_err(|e| {
+            Error::msg(format!(
+                "failed to download shard {}/{}: {}",
+                repo_id, shard, e
+            ))
+        })?;
+        paths.push(shard_path);
+    }
+    WeightLoader::from_files(&paths)
 }
 
 /// Download safetensors weights from a Hugging Face repo directly into a matching [`Module`].

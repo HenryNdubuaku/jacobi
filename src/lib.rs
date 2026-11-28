@@ -39,6 +39,7 @@ pub use io::dlpack::{
     DLDataType, DLDevice, DLManagedTensor, DLTensor, DlPackCapsule, from_dlpack, from_dlpack_ptr,
     to_dlpack,
 };
+pub use io::safetensors::{HfExporter, WeightLoader};
 pub use io::text::SentencePiece;
 #[cfg(feature = "hf")]
 pub use io::text::Tokenizer;
@@ -80,6 +81,7 @@ pub mod prelude {
     #[cfg(feature = "hf")]
     pub use crate::hub;
     pub use crate::io::dlpack::{DlPackCapsule, from_dlpack, to_dlpack};
+    pub use crate::io::safetensors::{HfExporter, WeightLoader};
     pub use crate::io::text::SentencePiece;
     #[cfg(feature = "hf")]
     pub use crate::io::text::Tokenizer;
@@ -93,7 +95,7 @@ pub mod prelude {
     pub use crate::nn::{
         self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, ConvTranspose1d,
         ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, Layer, LayerNorm, Linear,
-        MultiheadAttention, RmsNorm, RoPE, Sequential,
+        LoraLinear, MultiheadAttention, RmsNorm, RoPE, Sequential,
     };
     pub use crate::optim::{self, Adam, AdamW, Ema, Muon, RMSprop, Sgd};
     pub use crate::rng::{

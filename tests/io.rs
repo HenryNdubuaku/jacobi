@@ -524,3 +524,122 @@ fn dlpack_zero_copy_and_strided_roundtrip() {
         vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0]
     );
 }
+
+#[test]
+fn scoped_weight_loader_lora_posttrain_and_candle_hf_export() {
+    use std::collections::BTreeMap;
+
+    let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
+    manual_seed(99);
+
+    // 1) Simulate a Hugging Face / Candle checkpoint directory (weights stored in [out, in] layout).
+    let base_dir = std::env::temp_dir().join(format!("jacobi_hf_base_{}", std::process::id()));
+    let out_dir = std::env::temp_dir().join(format!("jacobi_hf_out_{}", std::process::id()));
+    std::fs::create_dir_all(&base_dir).unwrap();
+
+    let mut raw_hf = BTreeMap::new();
+    let emb_w = Tensor::randn(&[8, 6]);
+    let norm_w = Tensor::ones(&[6]);
+    let q_w_hf = Tensor::randn(&[4, 6]); // HF/PyTorch/Candle [out=4, in=6]
+    let q_b_hf = Tensor::from_f32(&[0.1, -0.2, 0.3, -0.4], &[4]);
+    raw_hf.insert("model.embed_tokens.weight".to_string(), emb_w.clone());
+    raw_hf.insert("model.layers.0.input_layernorm.weight".to_string(), norm_w);
+    raw_hf.insert(
+        "model.layers.0.self_attn.q_proj.weight".to_string(),
+        q_w_hf.clone(),
+    );
+    raw_hf.insert(
+        "model.layers.0.self_attn.q_proj.bias".to_string(),
+        q_b_hf.clone(),
+    );
+    jacobi::io::safetensors::save_map(&raw_hf, base_dir.join("model.safetensors")).unwrap();
+
+    // 2) Load lazily with scoped WeightLoader (just like Candle VarBuilder).
+    let w = WeightLoader::from_dir(&base_dir).expect("WeightLoader::from_dir");
+    assert!(w.contains("model.embed_tokens.weight"));
+    let embed = w.embedding("model.embed_tokens").expect("embedding");
+    assert_eq!(embed.w.shape(), vec![8, 6]);
+
+    let blk0 = w.pp("model.layers").pp(0);
+    let norm = blk0.rms_norm("input_layernorm", 1e-6).expect("rms_norm");
+    let q_base = blk0.linear("self_attn.q_proj").expect("linear");
+    assert_eq!(q_base.w.shape(), vec![6, 4]); // Auto-transposed [out, in] -> [in, out]
+
+    // 3) Post-train with LoRA: base weights remain frozen, adapter learns, loss drops!
+    let x = Tensor::randn(&[16, 6]);
+    let target = Tensor::randn(&[16, 4]);
+    let base_out_before = q_base.forward(&x).to_vec_f32().unwrap();
+    let base_w_before = q_base.w.to_vec_f32().unwrap();
+
+    let mut lora = LoraLinear::from_linear(q_base, 4, 8.0);
+    // Initial output matches base identically (b initialized to zeros).
+    let lora_init_out = lora.forward(&x).to_vec_f32().unwrap();
+    for (a, b) in base_out_before.iter().zip(&lora_init_out) {
+        assert!((a - b).abs() < 1e-5, "LoRA init mismatch: {a} vs {b}");
+    }
+
+    let mut opt = AdamW::new(&lora, 5e-2);
+    let step = jit(move |(mut m, mut o): (LoraLinear, AdamW<LoraLinear>)| {
+        let (loss, grads) = value_and_grad(|p| nn::mse_loss(&p.forward(&x), &target), &m);
+        o.step(&mut m, &grads);
+        (m, o, loss)
+    });
+
+    let mut loss0 = 0.0f32;
+    let mut loss_end = 0.0f32;
+    for i in 0..20 {
+        let l;
+        (lora, opt, l) = step.call((lora, opt)).expect("lora step");
+        let v = l.item_f32().unwrap();
+        if i == 0 {
+            loss0 = v;
+        }
+        loss_end = v;
+    }
+    assert!(
+        loss_end < loss0 * 0.6,
+        "LoRA loss did not decrease: {loss0} -> {loss_end}"
+    );
+    // Base weights stayed frozen!
+    let base_w_after = lora.base_w.to_vec_f32().unwrap();
+    for (a, b) in base_w_before.iter().zip(&base_w_after) {
+        assert!((a - b).abs() < 1e-6, "base_w should remain frozen");
+    }
+
+    // 4) Merge LoRA and export directly to a Candle / Hugging Face directory in BF16.
+    let probe = Tensor::randn(&[2, 6]);
+    let trained_out = lora.forward(&probe).to_vec_f32().unwrap();
+
+    let mut exporter = HfExporter::new().dtype(Dtype::BF16);
+    exporter.add_embedding("model.embed_tokens", &embed);
+    exporter.add_rms_norm("model.layers.0.input_layernorm", &norm);
+    exporter.add_lora_merged("model.layers.0.self_attn.q_proj", &lora, true);
+    exporter.save_dir(&out_dir, None).expect("save_dir");
+
+    // Verify exported safetensors has HF metadata, BF16 dtype, and [out=4, in=6] shape!
+    let meta = jacobi::io::safetensors::read_metadata(out_dir.join("model.safetensors")).unwrap();
+    assert_eq!(meta.get("format").map(String::as_str), Some("pt"));
+
+    let reloaded = WeightLoader::from_dir(&out_dir).expect("reload exported dir");
+    let raw_q = reloaded
+        .tensor("model.layers.0.self_attn.q_proj.weight")
+        .unwrap();
+    assert_eq!(raw_q.dtype(), Dtype::BF16);
+    assert_eq!(raw_q.shape(), vec![4, 6]); // HF / Candle [out, in] layout!
+
+    let q_reloaded = reloaded
+        .dtype(Dtype::F32)
+        .pp("model.layers.0")
+        .linear("self_attn.q_proj")
+        .unwrap();
+    let reloaded_out = q_reloaded.forward(&probe).to_vec_f32().unwrap();
+    for (a, b) in trained_out.iter().zip(&reloaded_out) {
+        assert!(
+            (a - b).abs() < 5e-2,
+            "merged BF16 export mismatch: {a} vs {b}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
