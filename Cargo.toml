@@ -15,7 +15,7 @@ documentation = "https://henryndubuaku.github.io/jacobi/"
 readme = "README.md"
 keywords = ["machine-learning", "deep-learning", "xla", "pjrt", "autodiff"]
 categories = ["science", "algorithms"]
-exclude = [".github/*", "assets/*", "docs/*", "notebooks/*", "mkdocs.yml", "benchmark.sh"]
+exclude = [".github/*", "assets/*", "docs/*", "notebooks/*", "mkdocs.yml", "benchmark.sh", "todo.md"]
 
 [lib]
 name = "jacobi"
