@@ -95,7 +95,7 @@ fn main() -> Result<()> {
 <div class="jacobi-feature-text" markdown>
 ### Composable transforms
 
-Combine `jit`, `grad`, `vmap`, `for_loop`, and `scan` across plain Rust functions and structs, with automatic buffer donation and async dispatch.
+Combine `jit`, `grad`, `jvp`, `hvp`, `vmap`, `checkpoint`, `custom_vjp`, `for_loop`, `scan`, `cond`, and `switch` across plain Rust functions and structs, with automatic buffer donation and async dispatch.
 
 [Transforms guide &rarr;](guide/transforms.md)
 </div>
@@ -119,7 +119,7 @@ let dwh = grad(|w| {
 <div class="jacobi-feature-text" markdown>
 ### PyTorch ergonomics
 
-Define models with `#[module]`, `Linear`, `Conv1d`/`2d`/`3d`, `BatchNorm2d`, `LayerNorm`, stateful `AdamW`, and implicit device RNG.
+Define models with `#[module]`, `Linear`, `Conv1d`/`2d`/`3d`, `ConvTranspose1d`/`2d`, `MultiheadAttention`, `RoPE`, `KvCache`, `BatchNorm2d`, `GroupNorm`, `LayerNorm`, stateful `AdamW` and `Muon`, `Ema`, and implicit device RNG.
 
 [Models and optimizers &rarr;](guide/models.md)
 </div>
@@ -128,8 +128,8 @@ Define models with `#[module]`, `Linear`, `Conv1d`/`2d`/`3d`, `BatchNorm2d`, `La
 ```rust
 #[module]
 struct Block {
-    conv: Conv2d,
-    bn: BatchNorm2d,
+    norm: RmsNorm,
+    attn: MultiheadAttention,
     proj: Linear,
     heads: usize, // plain config fields pass through automatically
 }
@@ -143,9 +143,9 @@ let mut opt = AdamW::new(&model, 1e-3).weight_decay(1e-2);
 
 <div class="jacobi-feature-row" markdown>
 <div class="jacobi-feature-text" markdown>
-### Mixed precision
+### Mixed precision and quantization
 
-Use `jit_autocast` for `BF16` and `FP16`, or train with dynamically scaled `FP8` and `FP4` matmuls while keeping norms and losses in `f32`.
+Use `jit_autocast` for `BF16` and `FP16`, train with dynamically scaled `FP8` and `FP4` matmuls, or store and multiply quantized `INT8` and `UINT8` tensors with `i32` accumulation.
 
 [Mixed precision &rarr;](guide/precision.md)
 </div>
@@ -225,10 +225,10 @@ Figure::new().title("Loss").plot(&steps, &losses, None)?
 <div class="jacobi-index-group" markdown>
 ### Core Guide
 
-- [Tensors and Randomness](guide/tensors.md)<span>Tensor creation, `einsum`, `gather`, `cumsum`, and RNG.</span>
-- [Transforms](guide/transforms.md)<span>`jit`, `grad`, `vmap`, `for_loop`, `scan`, and async dispatch.</span>
-- [Models and Optimizers](guide/models.md)<span>`#[module]`, built-in layers, `BatchNorm2d`, and optimizers.</span>
-- [Mixed Precision](guide/precision.md)<span>`jit_autocast`, `BF16`, `FP16`, `FP8`, and `FP4` training.</span>
+- [Tensors and Randomness](guide/tensors.md)<span>Tensors, `einsum`, `top_k`, Cholesky, FFT, and implicit RNG.</span>
+- [Transforms](guide/transforms.md)<span>`jit`, `grad`, `jvp`, `hvp`, `checkpoint`, `custom_vjp`, `vmap`, loops, and `cond`.</span>
+- [Models and Optimizers](guide/models.md)<span>`#[module]`, attention, `RoPE`, `KvCache`, optimizers, and `DataLoader`.</span>
+- [Mixed Precision](guide/precision.md)<span>`jit_autocast`, `BF16`, `FP16`, `FP8`, `FP4`, and `INT8` quantization.</span>
 </div>
 
 <div class="jacobi-index-group" markdown>

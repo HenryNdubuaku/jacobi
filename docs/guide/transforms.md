@@ -2,7 +2,7 @@
 
 Jacobi compiles plain Rust closures into fused XLA programs. Every transform composes freely with the others.
 
-## Compilation (`jit`, `call_async`, and `eval`)
+## Compilation (`jit`, `call_async`, `eval`, and `eval_shape`)
 
 `jit` traces your function once per unique `(shape, dtype)` signature and caches the compiled executable in memory and on disk (`~/.jacobi/cache`). Matching uniquely-owned input and output buffers are donated in place via `tf.aliasing_output` automatically (toggle with `.donate(false)`).
 
@@ -15,15 +15,16 @@ let pending = f.call_async(Tensor::randn(&[1024]))?;
 let out_async = pending.wait()?;
 ```
 
-Pair `call_async` with `Prefetcher::new(batch_iter, 2)` to load and preprocess the next host batch on a background thread while the accelerator runs the current step.
+Pair `call_async` with `DataLoader` or `Prefetcher::new(batch_iter, 2)` to load and preprocess the next host batch on a background thread while the accelerator runs the current step.
 
-For one-off computations, `eval` compiles and runs a closure right away.
+For one-off computations, `eval` compiles and runs a closure right away. To inspect output shapes and dtypes without allocating buffers or compiling XLA executables, call `eval_shape`.
 
 ```rust
 let out = eval(|| model.forward(&x))?;
+let specs = eval_shape(&x, |t| model.forward(&t))?; // Vec<TensorSpec>
 ```
 
-## Autodiff (`grad`, `value_and_grad`, `jacobian`)
+## Reverse-Mode Autodiff (`grad`, `value_and_grad`, `jacobian`)
 
 Compute gradients with respect to a `Tensor`, a tuple, or any `#[module]` struct.
 
@@ -38,7 +39,38 @@ let x = Tensor::scalar(2.5);
 let d2 = grad(|t| grad(|u| &u * &u * &u, &t), &x); // 15.0
 ```
 
-Call `x.detach()` anywhere to stop gradients from flowing through a tensor. For 1D vector functions, `jacobian(|x| f(x), &x)` returns the full Jacobian matrix.
+Call `x.detach()` anywhere to stop gradients from flowing through a tensor. For 1D vector functions, `jacobian(|x| f(x), &x)` returns the full reverse-mode Jacobian matrix.
+
+## Forward-Mode Autodiff (`jvp`, `jacfwd`, and `hvp`)
+
+Use `jvp` to compute a Jacobian-vector product in a single forward pass across any `#[module]` input and output. `jacfwd` computes full forward-mode Jacobians (ideal when output dimension exceeds input dimension), and `hvp` computes Hessian-vector products via forward-over-reverse autodiff in constant passes regardless of parameter count.
+
+```rust
+let (y, dy) = jvp(|t: Tensor| (&t * &t).sin(), &x, &tangent);
+let jac = jacfwd(|t: Tensor| model.forward(&t), &x);
+let hv = hvp(|p: MyNet| p.loss(&x, &y), &model, &tangent_model);
+```
+
+## Activation Checkpointing (`checkpoint` and `remat`)
+
+Wrap deep blocks (such as Transformer layers) in `checkpoint` (or its alias `remat`) to drop intermediate activations after forward and recompute them behind `stablehlo.optimization_barrier` during backward. Outside `grad`, `checkpoint` runs the closure directly with zero overhead.
+
+```rust
+let h = checkpoint(|t| block.forward(&t), &h);
+```
+
+## Custom Derivatives (`custom_vjp`)
+
+Attach a custom backward pass to any forward function with `custom_vjp(&input, fwd, bwd)`. `fwd` returns `(output, residuals)`, and `bwd(residuals, cotangent)` returns gradients matching `input`. It composes with `jit`, `vmap`, `checkpoint`, `while_loop`, and higher-order `grad`.
+
+```rust
+// Straight-through estimator for rounding
+let q = custom_vjp(
+    &x,
+    |t| (t.round(), ()),
+    |(), cotangent| cotangent,
+);
+```
 
 ## Vectorization (`vmap`)
 
@@ -76,3 +108,21 @@ let (final_h, ys) = scan(&xs, h0, |h, x_t| {
 ```
 
 For condition-driven loops, use `while_loop(init, |state| cond, |state| body)`.
+
+## Compiled Conditionals (`cond` and `switch`)
+
+Use `cond` (`stablehlo.if`) for dynamic two-way branching and `switch` (`stablehlo.case`) for multi-way indexed dispatch on device. Both execute only the taken branch during forward and reverse passes. Under `vmap` with a per-element predicate, `cond` lowers automatically to elementwise `select`.
+
+```rust
+let out = cond(
+    &pred,
+    &x,
+    |t| (&t * &t).sum(),
+    |t| (&t * 3.0).sum(),
+);
+
+let b0 = |t: Tensor| &t * 2.0;
+let b1 = |t: Tensor| &t * &t;
+let b2 = |t: Tensor| t.relu();
+let picked = switch(&branch_idx, &x, &[&b0, &b1, &b2]);
+```

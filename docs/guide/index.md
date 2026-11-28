@@ -13,10 +13,10 @@ The guide covers everything from installation and interactive notebooks to compi
 ## Core Concepts
 
 <ul class="jacobi-list">
-  <li><a href="tensors/">Tensors and Randomness</a><span>Create tensors, sample with implicit device RNG, and browse the full operations table.</span></li>
-  <li><a href="transforms/">Transforms</a><span>Compile graphs with <code>jit</code>, differentiate with <code>grad</code>, vectorize with <code>vmap</code>, and use checkpointed loops.</span></li>
-  <li><a href="models/">Models and Optimizers</a><span>Define structs with <code>#[module]</code>, compose layers, and train with <code>Sgd</code>, <code>Adam</code>, and <code>AdamW</code>.</span></li>
-  <li><a href="precision/">Mixed Precision</a><span>Use <code>jit_autocast</code> for <code>BF16</code> and <code>FP16</code>, or train in <code>FP8</code> and <code>FP4</code> with <code>f32</code> accumulation.</span></li>
+  <li><a href="tensors/">Tensors and Randomness</a><span>Create tensors, sample with implicit RNG, run linear algebra and FFT, and browse the operations table.</span></li>
+  <li><a href="transforms/">Transforms</a><span>Compile with <code>jit</code>, differentiate with <code>grad</code>, <code>jvp</code>, <code>hvp</code>, <code>checkpoint</code>, and <code>custom_vjp</code>, vectorize with <code>vmap</code>, and use compiled loops and conditionals.</span></li>
+  <li><a href="models/">Models and Optimizers</a><span>Define structs with <code>#[module]</code>, compose vision and transformer layers, load batches with <code>DataLoader</code>, and train with <code>Sgd</code>, <code>Adam</code>, <code>AdamW</code>, <code>RMSprop</code>, <code>Muon</code>, and <code>Ema</code>.</span></li>
+  <li><a href="precision/">Mixed Precision</a><span>Use <code>jit_autocast</code> for <code>BF16</code> and <code>FP16</code>, train in <code>FP8</code> and <code>FP4</code>, or run quantized <code>INT8</code> and <code>UINT8</code> workloads.</span></li>
 </ul>
 
 ## Ecosystem and Deployment

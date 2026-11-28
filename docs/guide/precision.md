@@ -1,6 +1,6 @@
-# Mixed Precision
+# Mixed Precision and Quantization
 
-Jacobi supports native XLA and GPU low-precision dtypes including `Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, and `Dtype::F4E2M1FN`.
+Jacobi supports native XLA and GPU low-precision and integer dtypes including `Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, `Dtype::F4E2M1FN`, `Dtype::I8`, and `Dtype::U8`.
 
 ## Autocast (`jit_autocast` and `with_autocast`)
 
@@ -31,7 +31,7 @@ let train_step = jit(move |(mut m, mut o): (MyNet, AdamW<MyNet>)| {
 });
 ```
 
-`LayerNorm`, `RmsNorm`, `nn::cross_entropy`, and `nn::scaled_dot_product_attention` automatically run reductions and softmax in `f32` when given low-precision inputs so training stays numerically stable.
+`LayerNorm`, `RmsNorm`, `GroupNorm`, `nn::cross_entropy`, and `nn::scaled_dot_product_attention` automatically run reductions and softmax in `f32` when given low-precision inputs so training stays numerically stable.
 
 ## FP8 and FP4 Training
 
@@ -49,4 +49,14 @@ You can also control accumulation precision directly on any matrix multiplicatio
 
 ```rust
 let c = a.to_fp8_e4m3().matmul_in(&b.to_fp8_e4m3(), Dtype::F32);
+```
+
+## INT8 and UINT8 Quantization
+
+`Dtype::I8` and `Dtype::U8` work end to end across PJRT, StableHLO, `HostTensor`, `.safetensors`, `.npy`, and `.onnx` export. Use `matmul_in(..., Dtype::I32)` for integer quantized matrix multiplications with `i32` accumulation.
+
+```rust
+let qa = a.to_i8();
+let qb = b.to_i8();
+let acc = qa.matmul_in(&qb, Dtype::I32);
 ```
