@@ -35,6 +35,12 @@ fn safetensors_module_roundtrip() -> Result<()> {
     let reloaded = m.load(&path)?;
     assert_eq!(m.l1.w.to_vec_f32()?, reloaded.l1.w.to_vec_f32()?);
     assert_eq!(m.l2.b.to_vec_f32()?, reloaded.l2.b.to_vec_f32()?);
+
+    // Verify zero-copy mmap slice directly
+    let mapped = io::mmap::MmapFile::open(&path)?;
+    assert!(!mapped.is_empty());
+    let from_mmap = io::safetensors::load_bytes(&mapped)?;
+    assert_eq!(from_mmap["l1.w"].to_vec_f32()?, m.l1.w.to_vec_f32()?);
     let _ = fs::remove_file(&path);
     Ok(())
 }

@@ -128,6 +128,14 @@ impl Tensor {
         }
     }
 
+    /// Upload raw native-endian bytes directly onto the default backend with zero intermediate
+    /// heap copy (used by memory-mapped `.safetensors` and `.npy` loaders).
+    pub fn from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Self> {
+        let engine = crate::runtime::default_engine()?;
+        let buffer = engine.upload_raw(bytes, shape, dtype)?;
+        Ok(Self::from_device_buffer(engine, buffer, shape.to_vec(), dtype))
+    }
+
     pub fn from_f32(data: &[f32], shape: &[usize]) -> Self {
         match HostTensor::from_f32(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),

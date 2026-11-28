@@ -1,81 +1,28 @@
 # User Guide
 
-The guide walks through every part of Jacobi, from installation and interactive notebooks to mixed-precision training, Hugging Face integration, and model export.
+The guide covers everything from installation and interactive notebooks to compiled transforms, mixed-precision training, Hugging Face integration, and export.
 
 ## Start Here
 
-<div class="grid cards jacobi-cards-3col" markdown>
-
--   :material-rocket-launch-outline: **[Getting Started](../getting-started.md)**
-
-    ---
-
-    Install the crate, run your first tensor ops, and train a compiled neural network.
-
--   :material-notebook-outline: **[Notebooks](notebooks.md)**
-
-    ---
-
-    Run interactive Rust notebooks in VS Code or JupyterLab with inline SVG plots and tensor previews.
-
--   :material-server: **[Hardware Backends](backends.md)**
-
-    ---
-
-    Choose between CPU, CUDA, Metal, ROCm, and TPU, and configure caching or offline mode.
-
-</div>
+<ul class="jacobi-list">
+  <li><a href="../getting-started/">Getting Started</a><span>Install Jacobi, run your first tensor ops, and train a compiled neural network.</span></li>
+  <li><a href="notebooks/">Notebooks</a><span>Run interactive Rust notebooks in VS Code or JupyterLab with inline SVG plots and tensor previews.</span></li>
+  <li><a href="backends/">Hardware Backends</a><span>Select CPU, CUDA, Metal, ROCm, or TPU and configure caching or offline mode.</span></li>
+</ul>
 
 ## Core Concepts
 
-<div class="grid cards jacobi-cards-2col" markdown>
-
--   :material-matrix: **[Tensors and Randomness](tensors.md)**
-
-    ---
-
-    Create tensors, use implicit device RNG, and browse the full operations table.
-
--   :material-function-variant: **[Transforms](transforms.md)**
-
-    ---
-
-    Compile graphs with `jit`, differentiate with `grad`, batch with `vmap`, and fuse loops.
-
--   :material-layers-outline: **[Models and Optimizers](models.md)**
-
-    ---
-
-    Define structs with `#[module]`, compose `nn` layers, and train with `Sgd`, `Adam`, and `AdamW`.
-
--   :material-chip: **[Mixed Precision](precision.md)**
-
-    ---
-
-    Train in `BF16`, `FP16`, `FP8`, and `FP4` with `f32` accumulation and straight-through gradients.
-
-</div>
+<ul class="jacobi-list">
+  <li><a href="tensors/">Tensors and Randomness</a><span>Create tensors, sample with implicit device RNG, and browse the full operations table.</span></li>
+  <li><a href="transforms/">Transforms</a><span>Compile graphs with <code>jit</code>, differentiate with <code>grad</code>, vectorize with <code>vmap</code>, and use checkpointed loops.</span></li>
+  <li><a href="models/">Models and Optimizers</a><span>Define structs with <code>#[module]</code>, compose layers, and train with <code>Sgd</code>, <code>Adam</code>, and <code>AdamW</code>.</span></li>
+  <li><a href="precision/">Mixed Precision</a><span>Use <code>jit_autocast</code> for <code>BF16</code> and <code>FP16</code>, or train in <code>FP8</code> and <code>FP4</code> with <code>f32</code> accumulation.</span></li>
+</ul>
 
 ## Ecosystem and Deployment
 
-<div class="grid cards jacobi-cards-3col" markdown>
-
--   :material-hub-outline: **[Hugging Face](huggingface.md)**
-
-    ---
-
-    Load pretrained tokenizers, sharded safetensors weights, and datasets from the Hub.
-
--   :material-export-variant: **[Export and Serving](export.md)**
-
-    ---
-
-    Save checkpoints, export to ONNX or StableHLO MLIR, and run an HTTP inference server.
-
--   :material-file-chart-outline: **[Data Formats and Plotting](io.md)**
-
-    ---
-
-    Read and write `.npy`, `.png`, `.wav`, `.csv`, and MNIST files, and render SVG plots.
-
-</div>
+<ul class="jacobi-list">
+  <li><a href="huggingface/">Hugging Face</a><span>Load pretrained tokenizers, sharded safetensors weights, and datasets from the Hub.</span></li>
+  <li><a href="export/">Export and Serving</a><span>Save checkpoints, export to ONNX or StableHLO MLIR, and run an HTTP inference server.</span></li>
+  <li><a href="io/">Data Formats and Plotting</a><span>Read and write <code>.npy</code>, <code>.png</code>, <code>.wav</code>, <code>.csv</code>, and MNIST files, and render SVG plots.</span></li>
+</ul>

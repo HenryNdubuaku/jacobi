@@ -1,30 +1,26 @@
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::graph::Dtype;
+use crate::io::mmap::MmapFile;
 use crate::runtime::HostTensor;
 use crate::tensor::Tensor;
 
-pub fn load_npy_host(path: impl AsRef<Path>) -> Result<HostTensor> {
-    let path_str = path.as_ref().to_string_lossy();
-    let mut f = fs::File::open(path.as_ref())?;
-    let mut intro = [0u8; 8];
-    f.read_exact(&mut intro)?;
-    if &intro[0..6] != b"\x93NUMPY" {
+fn parse_npy_header<'a>(bytes: &'a [u8], path_str: &str) -> Result<(Dtype, Vec<usize>, &'a [u8])> {
+    if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
         return Err(Error::msg(format!("{} is not a .npy file", path_str)));
     }
-    let header_len = match intro[6] {
-        1 => {
-            let mut b = [0u8; 2];
-            f.read_exact(&mut b)?;
-            u16::from_le_bytes(b) as usize
-        }
+    let (header_len, header_start) = match bytes[6] {
+        1 => (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10usize),
         2 => {
-            let mut b = [0u8; 4];
-            f.read_exact(&mut b)?;
-            u32::from_le_bytes(b) as usize
+            if bytes.len() < 12 {
+                return Err(Error::msg(format!("truncated .npy v2 header in {}", path_str)));
+            }
+            (
+                u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
+                12usize,
+            )
         }
         v => {
             return Err(Error::msg(format!(
@@ -33,20 +29,28 @@ pub fn load_npy_host(path: impl AsRef<Path>) -> Result<HostTensor> {
             )))
         }
     };
-    let mut header_bytes = vec![0u8; header_len];
-    f.read_exact(&mut header_bytes)?;
-    let header = String::from_utf8_lossy(&header_bytes);
+    let data_start = header_start + header_len;
+    if bytes.len() < data_start {
+        return Err(Error::msg(format!("truncated .npy header in {}", path_str)));
+    }
+    let header = String::from_utf8_lossy(&bytes[header_start..data_start]);
     let dtype = if header.contains("'<f4'") {
         Dtype::F32
     } else if header.contains("'<f8'") {
         Dtype::F64
+    } else if header.contains("'<f2'") {
+        Dtype::F16
     } else if header.contains("'<i4'") {
         Dtype::I32
     } else if header.contains("'<i8'") {
         Dtype::I64
+    } else if header.contains("'<u4'") {
+        Dtype::U32
+    } else if header.contains("'|b1'") {
+        Dtype::I1
     } else {
         return Err(Error::msg(format!(
-            "unsupported dtype in {} (need little-endian f32/f64/i32/i64): {}",
+            "unsupported dtype in {} (need little-endian f32/f64/f16/i32/i64/u32/bool): {}",
             path_str,
             header.trim()
         )));
@@ -76,8 +80,16 @@ pub fn load_npy_host(path: impl AsRef<Path>) -> Result<HostTensor> {
     }
     let count: usize = shape.iter().product();
     let expected_bytes = count * dtype.byte_size();
-    let mut data = vec![0u8; expected_bytes];
-    f.read_exact(&mut data)?;
+    let payload = bytes
+        .get(data_start..data_start + expected_bytes)
+        .ok_or_else(|| Error::msg(format!("truncated .npy payload in {}", path_str)))?;
+    Ok((dtype, shape, payload))
+}
+
+pub fn load_npy_host(path: impl AsRef<Path>) -> Result<HostTensor> {
+    let path_str = path.as_ref().to_string_lossy();
+    let mapped = MmapFile::open(path.as_ref())?;
+    let (dtype, shape, data) = parse_npy_header(&mapped, &path_str)?;
     match dtype {
         Dtype::F32 => HostTensor::from_f32(
             data.chunks_exact(4)
@@ -103,15 +115,27 @@ pub fn load_npy_host(path: impl AsRef<Path>) -> Result<HostTensor> {
                 .collect(),
             shape,
         ),
-        _ => unreachable!(),
+        Dtype::U32 => HostTensor::from_u32(
+            data.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+            shape,
+        ),
+        Dtype::I1 => HostTensor::from_bool(data.iter().map(|&b| b != 0).collect(), shape),
+        other => Err(Error::msg(format!(
+            "load_npy_host does not support dtype {} (use load_npy for device upload)",
+            other
+        ))),
     }
 }
 
+/// Memory-map a `.npy` file and upload its raw tensor payload directly onto device memory
+/// without copying through an intermediate Rust heap vector.
 pub fn load_npy(path: impl AsRef<Path>) -> Result<Tensor> {
-    let host = load_npy_host(path)?;
-    let t = Tensor::from_host(&host);
-    t.check()?;
-    Ok(t)
+    let path_str = path.as_ref().to_string_lossy();
+    let mapped = MmapFile::open(path.as_ref())?;
+    let (dtype, shape, payload) = parse_npy_header(&mapped, &path_str)?;
+    Tensor::from_raw_bytes(payload, &shape, dtype)
 }
 
 pub fn save_npy(tensor: &Tensor, path: impl AsRef<Path>) -> Result<()> {

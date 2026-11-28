@@ -1,7 +1,5 @@
 :root {
-  --jacobi-navy: #0b1a33;
   --jacobi-blue: #2563eb;
-  --jacobi-violet: #7c3aed;
   --jacobi-border: #e5e7eb;
   --jacobi-surface: #f8fafc;
 }
@@ -13,7 +11,7 @@
   --md-primary-bg-color: #0f172a;
   --md-primary-bg-color--light: #475569;
   --md-accent-fg-color: #2563eb;
-  --md-typeset-a-color: #2563eb;
+  --md-typeset-a-color: #1d4ed8;
   --md-code-bg-color: #f8fafc;
 }
 
@@ -32,12 +30,8 @@
   --md-code-bg-color: #111827;
 }
 
-/* Clean hairline header & tabs instead of heavy Material elevation shadows */
-.md-header {
-  box-shadow: none !important;
-  border-bottom: 1px solid var(--jacobi-border);
-}
-
+/* Flat hairline header and tabs */
+.md-header,
 .md-tabs {
   box-shadow: none !important;
   border-bottom: 1px solid var(--jacobi-border);
@@ -46,7 +40,7 @@
 .md-tabs__link {
   font-weight: 500;
   opacity: 0.72;
-  transition: opacity 0.15s ease, color 0.15s ease;
+  transition: opacity 0.12s ease, color 0.12s ease;
 }
 
 .md-tabs__link--active,
@@ -55,7 +49,7 @@
   color: var(--md-accent-fg-color);
 }
 
-/* Keep brand title crisp and pinned on scroll (avoid overlapping topic swap) */
+/* Keep brand title pinned on scroll without overlapping page titles */
 .md-header__title {
   font-weight: 600;
   letter-spacing: -0.01em;
@@ -72,7 +66,6 @@
   display: none !important;
 }
 
-/* Screen-reader only utility for landing page H1 */
 .jacobi-sr-only {
   position: absolute !important;
   width: 1px !important;
@@ -85,17 +78,17 @@
   border: 0 !important;
 }
 
-/* Refined typography */
+/* Typography */
 .md-typeset {
   font-size: 0.78rem;
-  line-height: 1.68;
+  line-height: 1.7;
 }
 
 .md-typeset h1 {
   color: var(--md-default-fg-color);
   font-weight: 700;
   letter-spacing: -0.025em;
-  margin-bottom: 0.9rem;
+  margin-bottom: 0.85rem;
 }
 
 .md-typeset h2 {
@@ -103,7 +96,7 @@
   letter-spacing: -0.015em;
   border-bottom: 1px solid var(--jacobi-border);
   padding-bottom: 0.35rem;
-  margin-top: 2rem;
+  margin-top: 2.2rem;
 }
 
 .md-typeset h3 {
@@ -113,13 +106,13 @@
 
 /* Code blocks and inline code */
 .md-typeset pre > code {
-  border-radius: 10px;
+  border-radius: 6px;
   border: 1px solid var(--jacobi-border);
   font-size: 0.84em;
 }
 
 .md-typeset :not(pre) > code {
-  border-radius: 5px;
+  border-radius: 4px;
   white-space: nowrap;
 }
 
@@ -133,18 +126,30 @@
   color: #0f172a;
 }
 
+[data-md-color-scheme="slate"] .md-code__button,
+[data-md-color-scheme="slate"] .md-clipboard {
+  color: #94a3b8;
+}
+
+[data-md-color-scheme="slate"] .md-code__button:hover,
+[data-md-color-scheme="slate"] .md-clipboard:hover {
+  color: #f8fafc;
+}
+
 /* Tables */
 .md-typeset table:not([class]) {
-  border: 1px solid var(--jacobi-border);
-  border-radius: 10px;
+  border: none;
+  border-top: 1px solid var(--jacobi-border);
+  border-bottom: 1px solid var(--jacobi-border);
+  border-radius: 0;
   box-shadow: none;
-  overflow: hidden;
-  font-size: 0.75rem;
+  font-size: 0.76rem;
 }
 
 .md-typeset table:not([class]) th {
-  background-color: var(--jacobi-surface);
+  background-color: transparent;
   font-weight: 600;
+  color: var(--md-default-fg-color--light);
   border-bottom: 1px solid var(--jacobi-border);
 }
 
@@ -152,115 +157,222 @@
   border-top: 1px solid var(--jacobi-border);
 }
 
-/* Cards */
-.md-typeset .grid.cards > ul > li,
-.md-typeset .grid.cards > ol > li {
-  border: 1px solid var(--jacobi-border);
-  border-radius: 12px;
-  background-color: var(--md-default-bg-color);
-  padding: 1.05rem 1.15rem;
-  box-shadow: none;
-  transition: border-color 0.16s ease, transform 0.16s ease;
+/* Editorial landing page */
+.jacobi-home {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 0.5rem 0 2rem;
 }
 
-.md-typeset .grid.cards > ul > li:hover,
-.md-typeset .grid.cards > ol > li:hover {
-  border-color: var(--md-accent-fg-color);
-  box-shadow: none;
-  transform: translateY(-1px);
+.jacobi-intro {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2rem;
+  align-items: start;
+  padding: 1.2rem 0 2.4rem;
+  border-bottom: 1px solid var(--jacobi-border);
 }
 
-@media screen and (min-width: 45em) {
-  .md-typeset .grid.cards.jacobi-cards-2col {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+@media screen and (min-width: 58em) {
+  .jacobi-intro {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+    gap: 2.6rem;
   }
 }
 
-@media screen and (min-width: 60em) {
-  .md-typeset .grid.cards.jacobi-cards-3col {
-    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
-  }
+.jacobi-wordmark {
+  max-width: 310px;
+  margin: 0 0 1rem -8px;
 }
 
-/* Landing page hero */
-.jacobi-hero {
-  max-width: 780px;
-  margin: 0.6rem auto 2.4rem;
-  text-align: center;
-}
-
-.jacobi-banner-frame {
-  margin: 0 auto 1.25rem;
-  max-width: 620px;
-}
-
-.jacobi-banner-frame img {
+.jacobi-wordmark img {
   display: block;
   width: 100%;
   height: auto;
 }
 
-[data-md-color-scheme="default"] .jacobi-banner-frame img {
+[data-md-color-scheme="default"] .jacobi-wordmark img {
+  filter: brightness(1.04) contrast(1.08);
   mix-blend-mode: multiply;
 }
 
-[data-md-color-scheme="slate"] .jacobi-banner-frame img {
+[data-md-color-scheme="slate"] .jacobi-wordmark img {
   filter: invert(1) hue-rotate(180deg) brightness(1.06) contrast(1.04);
   mix-blend-mode: lighten;
 }
 
-.jacobi-hero-lead {
-  font-size: 1.02rem;
-  line-height: 1.55;
-  color: var(--md-default-fg-color--light);
-  max-width: 580px;
-  margin: 0 auto 1.4rem;
+.jacobi-lead {
+  font-size: 0.94rem;
+  line-height: 1.62;
+  color: var(--md-default-fg-color);
+  margin: 0 0 1.25rem;
 }
 
-.jacobi-hero-actions {
+.jacobi-install-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.75rem;
-  justify-content: center;
   align-items: center;
-  margin-bottom: 1.25rem;
+  gap: 1rem;
+  margin-bottom: 1.35rem;
 }
 
-.jacobi-hero-actions .md-button {
-  border-radius: 8px;
-  padding: 0.55rem 1.2rem;
-  font-weight: 600;
-  font-size: 0.78rem;
-}
-
-.jacobi-hero-actions .md-button--primary {
-  background-color: var(--jacobi-blue);
-  border-color: var(--jacobi-blue);
-  color: #ffffff;
-}
-
-.jacobi-hero-actions .md-button--primary:hover {
-  background-color: #1d4ed8;
-  border-color: #1d4ed8;
-}
-
-.jacobi-install {
+.jacobi-cmd {
   display: inline-flex;
   align-items: center;
-  gap: 0.6rem;
-  padding: 0.45rem 0.95rem;
-  border-radius: 8px;
+  gap: 0.5rem;
+  padding: 0.42rem 0.78rem;
+  border-radius: 6px;
   border: 1px solid var(--jacobi-border);
   background: var(--jacobi-surface);
   font-family: var(--md-code-font-family);
-  font-size: 0.76rem;
+  font-size: 0.75rem;
+  color: var(--md-default-fg-color);
 }
 
-.jacobi-section-title {
-  text-align: center;
-  border-bottom: none !important;
-  margin-top: 2.5rem !important;
-  margin-bottom: 1rem !important;
+.jacobi-cmd-prompt {
+  color: var(--md-default-fg-color--light);
+  user-select: none;
+}
+
+.jacobi-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
+.jacobi-links a {
+  text-decoration: none;
+}
+
+.jacobi-links a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.jacobi-intro-code .highlight,
+.jacobi-intro-code pre {
+  margin-top: 0 !important;
+}
+
+/* Borderless editorial columns (no boxes, no icons) */
+.jacobi-columns {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.6rem 2.4rem;
+  padding: 2rem 0;
+  border-bottom: 1px solid var(--jacobi-border);
+}
+
+@media screen and (min-width: 48em) {
+  .jacobi-columns {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.jacobi-col h3 {
+  margin: 0 0 0.35rem !important;
+  font-size: 0.82rem;
+  font-weight: 650;
+  color: var(--md-default-fg-color);
+}
+
+.jacobi-col p {
+  margin: 0;
+  font-size: 0.76rem;
+  line-height: 1.6;
+  color: var(--md-default-fg-color--light);
+}
+
+/* Clean documentation index rows (no boxes) */
+.jacobi-index {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.8rem 2.8rem;
+  padding-top: 1.6rem;
+}
+
+@media screen and (min-width: 48em) {
+  .jacobi-index {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.jacobi-index-group h3 {
+  margin: 0 0 0.75rem !important;
+  font-size: 0.7rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--md-default-fg-color--light);
+}
+
+.jacobi-index-group ul {
+  list-style: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.jacobi-index-group li {
+  margin: 0 0 0.7rem !important;
+  padding: 0 !important;
+}
+
+.jacobi-index-group li a {
+  font-weight: 600;
+  font-size: 0.78rem;
+  text-decoration: none;
+}
+
+.jacobi-index-group li a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.jacobi-index-group li span {
+  display: block;
+  font-size: 0.74rem;
+  line-height: 1.5;
+  color: var(--md-default-fg-color--light);
+}
+
+/* Clean editorial list rows for Guide & Examples index pages */
+.jacobi-list {
+  list-style: none !important;
+  margin: 0.5rem 0 1.8rem !important;
+  padding: 0 !important;
+  border-top: 1px solid var(--jacobi-border);
+}
+
+.jacobi-list li {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.25rem 1.5rem;
+  margin: 0 !important;
+  padding: 0.8rem 0 !important;
+  border-bottom: 1px solid var(--jacobi-border);
+}
+
+@media screen and (min-width: 42em) {
+  .jacobi-list li {
+    grid-template-columns: 210px minmax(0, 1fr);
+    align-items: baseline;
+  }
+}
+
+.jacobi-list li a {
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.jacobi-list li a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.jacobi-list li span {
+  color: var(--md-default-fg-color--light);
+  font-size: 0.76rem;
 }
 
 /* Sidebar polish */

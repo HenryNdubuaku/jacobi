@@ -11,7 +11,11 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -25,14 +29,17 @@ jobs:
           path: |
             target
             ~/.jacobi
-          key: ${{ runner.os }}-jacobi-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-jacobi-${{ hashFiles('Cargo.toml', 'crates/jacobi-macros/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-jacobi-
 
-      - name: Check workspace & examples
-        run: cargo check --workspace --all-targets
+      - name: Check workspace, examples, and minimal feature build
+        run: |
+          cargo check --workspace --all-targets
+          cargo check --no-default-features --all-targets
 
       - name: Check rustdoc
+        if: matrix.os == 'ubuntu-latest'
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps
@@ -41,3 +48,12 @@ jobs:
         env:
           JACOBI_BACKEND: cpu
         run: cargo test --workspace -- --test-threads=1
+
+      - name: Run example smoke tests (CPU PJRT)
+        env:
+          JACOBI_BACKEND: cpu
+        run: |
+          cargo run --example mlp
+          cargo run --example cnn
+          cargo run --example vit
+          cargo run --example gpt

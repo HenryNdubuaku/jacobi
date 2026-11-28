@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod export;
 pub mod image;
+pub mod mmap;
 pub mod net;
 pub mod npy;
 pub mod onnx;

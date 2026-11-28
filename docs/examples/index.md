@@ -1,6 +1,6 @@
 # Examples
 
-Every example in this section is a complete, runnable Rust program in [`examples/`](https://github.com/HenryNdubuaku/jacobi/tree/main/examples).
+Every example below is a complete, runnable Rust program in [`examples/`](https://github.com/HenryNdubuaku/jacobi/tree/main/examples).
 
 ```sh
 cargo run --release --example mlp
@@ -10,46 +10,19 @@ cargo run --release --example gpt
 cargo run --release --example benchmark
 ```
 
-Put `JACOBI_BACKEND=cpu` in front of any command if you want to force CPU execution.
+Put `JACOBI_BACKEND=cpu` in front of any command to force CPU execution. Interactive versions are also available in [`notebooks/`](https://github.com/HenryNdubuaku/jacobi/tree/main/notebooks).
 
 ## Model Walkthroughs
 
-<div class="grid cards jacobi-cards-2col" markdown>
-
--   :material-chart-bell-curve: **[MLP and Fused Epochs](mlp.md)**
-
-    ---
-
-    Fits `sin(x)` with a compiled full-epoch loop, implicit `randperm` shuffling, and `.safetensors` checkpoint export.
-
--   :material-image-filter-center-focus: **[CNN Image Classifier](cnn.md)**
-
-    ---
-
-    Classifies bar images with `Conv2d`, global average pooling, `nn::cross_entropy`, and `AdamW`.
-
--   :material-view-grid-outline: **[Vision Transformer](vit.md)**
-
-    ---
-
-    Builds a patch-based ViT with learnable `cls_token` and `pos_emb` tensors and multi-head attention.
-
--   :material-message-text-outline: **[Mini GPT](gpt.md)**
-
-    ---
-
-    Trains a causal Transformer on text in fused 20-step chunks and runs compiled 64-token autoregressive generation.
-
-</div>
+<ul class="jacobi-list">
+  <li><a href="mlp/">MLP and Fused Epochs</a><span>Fits <code>sin(x)</code> with a compiled full-epoch loop, implicit <code>randperm</code> shuffling, and <code>.safetensors</code> checkpoint export.</span></li>
+  <li><a href="cnn/">CNN Image Classifier</a><span>Classifies synthetic bar images with <code>Conv2d</code>, global average pooling, <code>nn::cross_entropy</code>, <code>AdamW</code>, and <code>.safetensors</code> saving.</span></li>
+  <li><a href="vit/">Vision Transformer</a><span>Builds a patch-based ViT with learnable <code>cls_token</code> and <code>pos_emb</code> tensors and multi-head attention.</span></li>
+  <li><a href="gpt/">Mini GPT</a><span>Trains a causal Transformer in fused 20-step chunks, saves <code>.safetensors</code>, and runs compiled 64-token generation.</span></li>
+</ul>
 
 ## Performance
 
-<div class="grid cards" markdown>
-
--   :material-speedometer: **[Hardware Benchmark](benchmark.md)**
-
-    ---
-
-    Compares compile time, steady-state execution time, and loss parity between CPU and installed GPU or TPU accelerators.
-
-</div>
+<ul class="jacobi-list">
+  <li><a href="benchmark/">Hardware Benchmark</a><span>Compares compile time, steady-state execution time, and loss parity between CPU and installed GPU or TPU accelerators.</span></li>
+</ul>

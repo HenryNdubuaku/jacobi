@@ -418,6 +418,40 @@ impl Engine {
             .map_err(|e| Error::msg(format!("host-to-device transfer failed: {}", e)))
     }
 
+    /// Upload raw native-endian bytes (for example from a memory-mapped `.safetensors` or `.npy`
+    /// file) directly into a PJRT device buffer with zero intermediate heap allocation.
+    pub fn upload_raw(&self, bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Buffer> {
+        let count: usize = shape.iter().product();
+        let expected = count * dtype.byte_size();
+        if bytes.len() != expected {
+            return Err(Error::msg(format!(
+                "raw buffer size mismatch for {:?}:{}: got {} bytes, expected {}",
+                shape,
+                dtype,
+                bytes.len(),
+                expected
+            )));
+        }
+        let ty = match dtype {
+            Dtype::F32 => BufferType::F32,
+            Dtype::F64 => BufferType::F64,
+            Dtype::BF16 => BufferType::BF16,
+            Dtype::F16 => BufferType::F16,
+            Dtype::F8E4M3FN => BufferType::F8E4M3FN,
+            Dtype::F8E5M2 => BufferType::F8E5M2,
+            Dtype::F4E2M1FN => BufferType::F4E2M1FN,
+            Dtype::I1 => BufferType::Pred,
+            Dtype::I32 => BufferType::S32,
+            Dtype::I64 => BufferType::S64,
+            Dtype::U32 => BufferType::U32,
+        };
+        let dims: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
+        let client = self.inner.client.borrow().clone();
+        client
+            .buffer_from_host(bytes, ty, &dims)
+            .map_err(|e| Error::msg(format!("raw host-to-device transfer failed: {}", e)))
+    }
+
     pub fn duplicate(&self, buffer: &Buffer) -> Result<Buffer> {
         buffer
             .duplicate()
