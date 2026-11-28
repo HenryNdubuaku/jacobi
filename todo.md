@@ -41,7 +41,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
 
 ## Tier 3 (Autodiff and Control Flow)
 
-- [ ] **Activation checkpointing (`remat` / `checkpoint`)**
+- [x] **Activation checkpointing (`remat` / `checkpoint`)**
   Recompute forward activations during backward on arbitrary blocks (such as deep Transformer layers) outside loops.
 - [ ] **Custom derivatives (`custom_vjp`)**
   Let users attach custom backward rules for straight-through estimators and custom kernels.

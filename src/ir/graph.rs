@@ -244,7 +244,13 @@ pub enum OpKind {
     IterArg,
     Proj(usize),
     Barrier,
+    OptBarrier,
     StopGrad,
+    Remat {
+        inputs: Vec<usize>,
+        body: Vec<usize>,
+        results: Vec<usize>,
+    },
     While {
         iter_args: Vec<usize>,
         results: Vec<usize>,
@@ -316,7 +322,9 @@ impl Graph {
                 | OpKind::IterArg
                 | OpKind::Proj(_)
                 | OpKind::Barrier
+                | OpKind::OptBarrier
                 | OpKind::StopGrad
+                | OpKind::Remat { .. }
                 | OpKind::While { .. }
                 | OpKind::Sort { .. }
                 | OpKind::TopK { .. }

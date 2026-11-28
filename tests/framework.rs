@@ -2121,3 +2121,88 @@ fn linalg_cholesky_triangular_solve_solve_and_fft() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn activation_checkpointing_remat_nested_and_higher_order() -> Result<()> {
+    init_cpu();
+    manual_seed(55);
+
+    #[module]
+    struct Block {
+        l1: Linear,
+        l2: Linear,
+    }
+    let b1 = Block {
+        l1: Linear::new(4, 8),
+        l2: Linear::new(8, 4),
+    };
+    let b2 = Block {
+        l1: Linear::new(4, 8),
+        l2: Linear::new(8, 4),
+    };
+    let x = Tensor::randn(&[3, 4]);
+
+    let run_block = |b: &Block, h: Tensor| &h + b.l2.forward(&b.l1.forward(&h).gelu());
+
+    // 1. Checkpointed gradients match uncheckpointed gradients (including nested checkpointing!)
+    let (v_ref, g_ref) = value_and_grad(
+        |(m1, m2, xi): (Block, Block, Tensor)| {
+            let h1 = run_block(&m1, xi);
+            let h2 = run_block(&m2, h1);
+            h2.powf(2.0).sum()
+        },
+        &(b1.clone(), b2.clone(), x.clone()),
+    );
+    let (v_cp, g_cp) = value_and_grad(
+        |(m1, m2, xi): (Block, Block, Tensor)| {
+            let h1 = checkpoint(|(m, h)| run_block(&m, h), &(m1, xi));
+            let h2 = remat(
+                |(m, h)| {
+                    let inner = checkpoint(|t: Tensor| m.l1.forward(&t).gelu(), &h);
+                    &h + m.l2.forward(&inner)
+                },
+                &(m2, h1),
+            );
+            h2.powf(2.0).sum()
+        },
+        &(b1.clone(), b2.clone(), x.clone()),
+    );
+    assert!((v_ref.item()? - v_cp.item()?).abs() < 1e-5);
+    assert_close(
+        &g_ref.0.l1.w.to_vec_f32()?,
+        &g_cp.0.l1.w.to_vec_f32()?,
+        1e-5,
+    );
+    assert_close(
+        &g_ref.1.l2.w.to_vec_f32()?,
+        &g_cp.1.l2.w.to_vec_f32()?,
+        1e-5,
+    );
+    assert_close(&g_ref.2.to_vec_f32()?, &g_cp.2.to_vec_f32()?, 1e-5);
+
+    // 2. Verify emitted MLIR contains stablehlo.optimization_barrier (prevents XLA CSE merging!)
+    let compiled = jit(|(m, xi): (Block, Tensor)| {
+        grad(
+            |(bm, bx): (Block, Tensor)| {
+                let h = checkpoint(|(mm, xx)| run_block(&mm, xx), &(bm, bx));
+                h.powf(2.0).sum()
+            },
+            &(m, xi),
+        )
+    });
+    let mlir = compiled.mlir(&(b1.clone(), x.clone()))?;
+    assert!(
+        mlir.contains("stablehlo.optimization_barrier"),
+        "expected optimization_barrier in checkpointed MLIR:\n{}",
+        mlir
+    );
+
+    // 3. Higher-order derivative through checkpoint
+    let s = Tensor::scalar(2.5);
+    let d2 = grad(
+        |t: Tensor| grad(|u: Tensor| checkpoint(|z: Tensor| &z * &z * &z, &u), &t),
+        &s,
+    );
+    assert!((d2.item()? - 15.0).abs() < 1e-4); // d^2/dx^2 (x^3) = 6x = 15.0
+    Ok(())
+}

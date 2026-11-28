@@ -60,6 +60,9 @@ fn val_name(id: usize, nodes: &[Node]) -> String {
         OpKind::Barrier | OpKind::StopGrad => val_name(nodes[id].inputs[0], nodes),
         OpKind::Proj(k) => {
             let w = nodes[id].inputs[0];
+            if let OpKind::Remat { results, .. } = &nodes[w].kind {
+                return val_name(results[*k], nodes);
+            }
             let count = match &nodes[w].kind {
                 OpKind::While { iter_args, .. } => iter_args.len(),
                 OpKind::Sort { num, .. } => *num,
@@ -101,6 +104,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
         | OpKind::Proj(_)
         | OpKind::Barrier
         | OpKind::StopGrad
+        | OpKind::Remat { .. }
         | OpKind::While { .. }
         | OpKind::Sort { .. }
         | OpKind::TopK { .. }
@@ -170,6 +174,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
             }
         }
         OpKind::Convert => format!("stablehlo.convert {} : ({}) -> {}", arg(0), t(0), out),
+        OpKind::OptBarrier => format!("stablehlo.optimization_barrier {} : {}", arg(0), out),
         OpKind::Broadcast(dims) => format!(
             "stablehlo.broadcast_in_dim {}, dims = [{}] : ({}) -> {}",
             arg(0),
@@ -723,7 +728,8 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
             | OpKind::IterArg
             | OpKind::Proj(_)
             | OpKind::Barrier
-            | OpKind::StopGrad => {}
+            | OpKind::StopGrad
+            | OpKind::Remat { .. } => {}
             OpKind::While { .. } => write_while(s, id, nodes, indent),
             OpKind::Sort { .. } => write_sort(s, id, nodes, indent),
             OpKind::TopK { k } => {

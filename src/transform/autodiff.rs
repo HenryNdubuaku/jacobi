@@ -1,9 +1,98 @@
-use super::{eval, module_error_like};
+use super::{CloneViaLeaves, eval, module_error_like};
 use crate::error::{Error, Result};
-use crate::ir::graph::{BVal, OpKind, Val, per_shape};
+use crate::ir::graph::{BVal, Dtype, OpKind, Val, per_shape};
 use crate::ir::trace::{is_tracing, with_active_trace};
 use crate::module::{Module, leaves, unflatten};
 use crate::tensor::Tensor;
+
+/// Activation checkpointing (gradient rematerialization, JAX-style `remat` / PyTorch `checkpoint`).
+///
+/// Outside `grad`, runs `f(input)` directly with zero overhead. Inside `grad`, drops intermediate
+/// activations of `f` after forward and recomputes them behind `stablehlo.optimization_barrier`
+/// during backward to trade compute for VRAM on deep blocks (e.g. Transformer layers).
+pub fn checkpoint<I: Module, O: Module>(f: impl Fn(I) -> O, input: &I) -> O {
+    let active_grad = with_active_trace(|tr| tr.grad_depth > 0).unwrap_or(false);
+    if !active_grad {
+        return f(input.clone_via_leaves());
+    }
+    checkpoint_traced(&f, input)
+}
+
+/// Alias for [`checkpoint`] (JAX naming).
+pub fn remat<I: Module, O: Module>(f: impl Fn(I) -> O, input: &I) -> O {
+    checkpoint(f, input)
+}
+
+fn checkpoint_traced<I: Module, O: Module>(f: &dyn Fn(I) -> O, input: &I) -> O {
+    let in_leaves = leaves(input);
+    let prep: Result<(Vec<usize>, usize)> = with_active_trace(|tr| {
+        let mut in_ids = Vec::with_capacity(in_leaves.len());
+        for t in &in_leaves {
+            let b = tr.lift(t)?;
+            in_ids.push(b.val.id);
+        }
+        tr.graph.push_scope();
+        let body_start = tr.graph.nodes.len();
+        Ok((in_ids, body_start))
+    })
+    .unwrap();
+
+    let (in_ids, body_start) = match prep {
+        Ok(v) => v,
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e));
+            return f(input.clone_via_leaves());
+        }
+    };
+
+    let out = f(input.clone_via_leaves());
+    let out_leaves = leaves(&out);
+
+    let wrapped: Result<Vec<Tensor>> = with_active_trace(|tr| {
+        tr.graph.pop_scope();
+        let body: Vec<usize> = (body_start..tr.graph.nodes.len())
+            .filter(|id| !tr.graph.claimed.contains(id))
+            .collect();
+        let mut out_bvals = Vec::with_capacity(out_leaves.len());
+        for t in &out_leaves {
+            out_bvals.push(tr.lift(t)?);
+        }
+        let results: Vec<usize> = out_bvals.iter().map(|b| b.val.id).collect();
+        let remat_node = tr.graph.emit(
+            OpKind::Remat {
+                inputs: in_ids,
+                body,
+                results,
+            },
+            vec![],
+            vec![],
+            Dtype::F32,
+        );
+        let mut projs = Vec::with_capacity(out_bvals.len());
+        for (slot, b) in out_bvals.into_iter().enumerate() {
+            let pv = tr.graph.emit(
+                OpKind::Proj(slot),
+                vec![remat_node.id],
+                b.val.shape,
+                b.val.dtype,
+            );
+            projs.push(tr.wrap(BVal {
+                val: pv,
+                bdims: b.bdims,
+            }));
+        }
+        Ok(projs)
+    })
+    .unwrap();
+
+    match wrapped {
+        Ok(ls) => unflatten(&out, &ls).expect("checkpoint output unflatten"),
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e));
+            out
+        }
+    }
+}
 
 /// Reverse-mode automatic differentiation returning both `(value, gradients)` with respect to `params`.
 pub fn value_and_grad<P: Module>(f: impl Fn(P) -> Tensor, params: &P) -> (Tensor, P) {

@@ -10,6 +10,7 @@ impl Graph {
         }
         let mut cot: HashMap<usize, Val> = HashMap::new();
         let mut while_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
+        let mut remat_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut fft_cots: HashMap<usize, (Option<Val>, Option<Val>)> = HashMap::new();
         cot.insert(y.id, seed);
         let stop = targets.iter().map(|t| t.id).min().unwrap();
@@ -17,6 +18,16 @@ impl Graph {
             for id in (stop + 1..=y.id).rev() {
                 if let Some(cots) = while_cots.remove(&id) {
                     for (input_id, contribution) in self.vjp_checkpointed_while(id, &cots)? {
+                        let merged = match cot.remove(&input_id) {
+                            Some(prev) => self.ewise("add", prev, contribution)?,
+                            None => contribution,
+                        };
+                        cot.insert(input_id, merged);
+                    }
+                    continue;
+                }
+                if let Some(cots) = remat_cots.remove(&id) {
+                    for (input_id, contribution) in self.vjp_remat(id, &cots)? {
                         let merged = match cot.remove(&input_id) {
                             Some(prev) => self.ewise("add", prev, contribution)?,
                             None => contribution,
@@ -48,6 +59,15 @@ impl Graph {
                         }
                     ) {
                         let entry = while_cots.entry(parent).or_default();
+                        let merged = match entry.remove(&k) {
+                            Some(prev) => self.ewise("add", prev, g)?,
+                            None => g,
+                        };
+                        entry.insert(k, merged);
+                        continue;
+                    }
+                    if matches!(self.nodes[parent].kind, OpKind::Remat { .. }) {
+                        let entry = remat_cots.entry(parent).or_default();
                         let merged = match entry.remove(&k) {
                             Some(prev) => self.ewise("add", prev, g)?,
                             None => g,
@@ -401,7 +421,7 @@ impl Graph {
             OpKind::While { .. } => Err(Error::msg(
                 "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",
             )),
-            OpKind::TopK { .. } => Ok(vec![]),
+            OpKind::TopK { .. } | OpKind::Remat { .. } => Ok(vec![]),
             OpKind::Cholesky { lower } => {
                 if !*lower {
                     return Err(Error::msg("Cholesky VJP currently expects lower=true"));
@@ -1308,7 +1328,7 @@ impl Graph {
                 );
                 Ok(vec![(ins[0].id, da)])
             }
-            OpKind::Barrier => Ok(vec![(ins[0].id, g.clone())]),
+            OpKind::Barrier | OpKind::OptBarrier => Ok(vec![(ins[0].id, g.clone())]),
             OpKind::Concat(dim) => {
                 let mut contribs = Vec::new();
                 let mut offset = 0;
@@ -1522,6 +1542,203 @@ impl Graph {
         let mut shape = v.shape.clone();
         shape.swap(rank - 2, rank - 1);
         self.emit(OpKind::Transpose(perm), vec![v.id], shape, v.dtype)
+    }
+
+    fn vjp_remat(
+        &mut self,
+        remat_id: usize,
+        cots: &HashMap<usize, Val>,
+    ) -> Result<Vec<(usize, Val)>> {
+        let (inputs, body, results) = match &self.nodes[remat_id].kind {
+            OpKind::Remat {
+                inputs,
+                body,
+                results,
+            } => (inputs.clone(), body.clone(), results.clone()),
+            _ => unreachable!(),
+        };
+        let body_set: HashSet<usize> = body.iter().copied().collect();
+
+        // Collect all external tensor dependencies (explicit inputs + captured outer weights/tensors).
+        let mut ext_seen = HashSet::new();
+        let mut ext_ids: Vec<usize> = Vec::new();
+        for &id in &inputs {
+            if !body_set.contains(&id) && ext_seen.insert(id) {
+                ext_ids.push(id);
+            }
+        }
+        for &nid in &body {
+            for &inp in &self.nodes[nid].inputs {
+                if !body_set.contains(&inp) && ext_seen.insert(inp) {
+                    ext_ids.push(inp);
+                }
+            }
+        }
+
+        // Fence every external input through stablehlo.optimization_barrier so XLA CSE cannot
+        // merge rematerialized activations back into the forward pass.
+        self.push_scope();
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        let mut barrier_to_ext: HashMap<usize, usize> = HashMap::new();
+        for &ext_id in &ext_ids {
+            let ext_val = self.val(ext_id);
+            if ext_val.dtype.is_float() {
+                let fenced = self.emit(
+                    OpKind::OptBarrier,
+                    vec![ext_id],
+                    ext_val.shape,
+                    ext_val.dtype,
+                );
+                remap.insert(ext_id, fenced.id);
+                barrier_to_ext.insert(fenced.id, ext_id);
+            }
+        }
+
+        // Rematerialize the checkpointed forward body.
+        let mut remat_ids: Vec<usize> = Vec::with_capacity(body.len());
+        for &old_id in &body {
+            let old_node = self.nodes[old_id].clone();
+            let new_kind = match old_node.kind {
+                OpKind::Remat {
+                    inputs: r_in,
+                    body: r_body,
+                    results: r_res,
+                } => OpKind::Remat {
+                    inputs: r_in.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+                    body: r_body.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+                    results: r_res.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+                },
+                other => other,
+            };
+            let new_inputs: Vec<usize> = old_node
+                .inputs
+                .iter()
+                .map(|inp| *remap.get(inp).unwrap_or(inp))
+                .collect();
+            let new_val = self.emit(new_kind, new_inputs, old_node.shape, old_node.dtype);
+            remap.insert(old_id, new_val.id);
+            remat_ids.push(new_val.id);
+        }
+
+        // Reverse-mode VJP over the rematerialized nodes.
+        let mut local_cot: HashMap<usize, Val> = HashMap::new();
+        let mut inner_remat_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
+        let mut inner_while_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
+        let mut inner_fft_cots: HashMap<usize, (Option<Val>, Option<Val>)> = HashMap::new();
+        for (&slot, g) in cots {
+            let old_res = results[slot];
+            let new_res = *remap.get(&old_res).unwrap_or(&old_res);
+            let merged = match local_cot.remove(&new_res) {
+                Some(prev) => self.ewise("add", prev, g.clone())?,
+                None => g.clone(),
+            };
+            local_cot.insert(new_res, merged);
+        }
+
+        for &nid in remat_ids.iter().rev() {
+            if let Some(rc) = inner_remat_cots.remove(&nid) {
+                for (inp, contrib) in self.vjp_remat(nid, &rc)? {
+                    let merged = match local_cot.remove(&inp) {
+                        Some(prev) => self.ewise("add", prev, contrib)?,
+                        None => contrib,
+                    };
+                    local_cot.insert(inp, merged);
+                }
+                continue;
+            }
+            if let Some(wc) = inner_while_cots.remove(&nid) {
+                for (inp, contrib) in self.vjp_checkpointed_while(nid, &wc)? {
+                    let merged = match local_cot.remove(&inp) {
+                        Some(prev) => self.ewise("add", prev, contrib)?,
+                        None => contrib,
+                    };
+                    local_cot.insert(inp, merged);
+                }
+                continue;
+            }
+            if let Some((gre, gim)) = inner_fft_cots.remove(&nid) {
+                for (inp, contrib) in self.vjp_fft(nid, gre, gim)? {
+                    let merged = match local_cot.remove(&inp) {
+                        Some(prev) => self.ewise("add", prev, contrib)?,
+                        None => contrib,
+                    };
+                    local_cot.insert(inp, merged);
+                }
+                continue;
+            }
+            let Some(g) = local_cot.get(&nid).cloned() else {
+                continue;
+            };
+            if let OpKind::Proj(k) = self.nodes[nid].kind {
+                let parent = self.nodes[nid].inputs[0];
+                if matches!(self.nodes[parent].kind, OpKind::Remat { .. }) {
+                    let entry = inner_remat_cots.entry(parent).or_default();
+                    let merged = match entry.remove(&k) {
+                        Some(prev) => self.ewise("add", prev, g)?,
+                        None => g,
+                    };
+                    entry.insert(k, merged);
+                    continue;
+                }
+                if matches!(
+                    self.nodes[parent].kind,
+                    OpKind::While {
+                        checkpoint: Some(_),
+                        ..
+                    }
+                ) {
+                    let entry = inner_while_cots.entry(parent).or_default();
+                    let merged = match entry.remove(&k) {
+                        Some(prev) => self.ewise("add", prev, g)?,
+                        None => g,
+                    };
+                    entry.insert(k, merged);
+                    continue;
+                }
+                if matches!(
+                    self.nodes[parent].kind,
+                    OpKind::Fft {
+                        kind: FftKind::Fft | FftKind::Ifft | FftKind::Rfft,
+                        ..
+                    }
+                ) {
+                    let entry = inner_fft_cots.entry(parent).or_insert((None, None));
+                    if k == 0 {
+                        entry.0 = Some(match entry.0.take() {
+                            Some(prev) => self.ewise("add", prev, g)?,
+                            None => g,
+                        });
+                    } else {
+                        entry.1 = Some(match entry.1.take() {
+                            Some(prev) => self.ewise("add", prev, g)?,
+                            None => g,
+                        });
+                    }
+                    continue;
+                }
+            }
+            for (inp, contrib) in self.vjp(nid, &g)? {
+                let merged = match local_cot.remove(&inp) {
+                    Some(prev) => self.ewise("add", prev, contrib)?,
+                    None => contrib,
+                };
+                local_cot.insert(inp, merged);
+            }
+        }
+        self.pop_scope();
+
+        let mut contribs = Vec::new();
+        for (fenced_id, ext_id) in barrier_to_ext {
+            if let Some(g) = local_cot.remove(&fenced_id) {
+                contribs.push((ext_id, g));
+            }
+        }
+        for &ext_id in &ext_ids {
+            if let Some(g) = local_cot.remove(&ext_id) {
+                contribs.push((ext_id, g));
+            }
+        }
+        Ok(contribs)
     }
 
     fn vjp_fft(
