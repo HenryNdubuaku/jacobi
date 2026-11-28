@@ -1,136 +1,123 @@
-# Jacobi Framework Guide
+# Guide
 
-## 1. Backends & Configuration
+A short tour of Jacobi's building blocks. Everything works the same way eagerly and inside `jit`.
 
-Jacobi initializes a thread-local default PJRT backend lazily on first use and automatically downloads the right plugin into `~/.jacobi/` if not yet cached.
+## Tensors
 
-```rust
-use jacobi::prelude::*;
+Create tensors on the active device and combine them with standard Rust operators (`+`, `-`, `*`, `/`, `-x`) and NumPy/PyTorch broadcasting.
 
-// Optional overrides:
-use_backend(Backend::Cpu)?;
-manual_seed(42);
-println!("backend: {}", backend_name()?);
-```
+| Category | Common operations |
+| --- | --- |
+| **Create** | `from_f32`, `from_i32`, `scalar`, `zeros`, `ones`, `full`, `arange`, `linspace` |
+| **Random** | `rand`, `randn`, `randint`, `randperm` |
+| **Math** | `exp`, `log`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `relu`, `gelu`, `silu`, `clamp` |
+| **Reduce** | `sum`, `mean`, `max`, `min`, `var`, `std`, `softmax`, `logsumexp` (and `*_axis` / `*_axes`) |
+| **Shape** | `matmul`, `matmul_in`, `reshape`, `unsqueeze`, `squeeze`, `transpose`, `permute`, `concat`, `stack`, `slice_axis`, `pad` |
+| **Index & Sort** | `take`, `index` (supports `-1`), `dynamic_slice`, `sort`, `argsort`, `argmax`, `argmin`, `one_hot`, `cumsum` |
+| **Vision** | `conv2d`, `max_pool2d`, `avg_pool2d`, `resize_bilinear`, `crop` |
+| **Control & Read** | `detach`, `item`, `to_vec_f32`, `to_host`, `shape`, `dtype`, `numel` |
 
-Environment variables:
-- `JACOBI_BACKEND=cpu|cuda|metal|tpu|rocm|oneapi`
-- `PJRT_PLUGIN_PATH=/path/to/libpjrt_*.so`
-- `JACOBI_OFFLINE=1` (disable automatic plugin downloads)
-- `JACOBI_SEED=<u64>` (sets the initial default RNG seed)
-- `JACOBI_LOGS=1` (shows XLA C++ logs)
-- `XLA_FLAGS=...`
+## Transforms
 
-## 2. Tensors & Operations
+Jacobi compiles plain Rust functions into fused XLA programs, and all transforms compose freely.
 
-`Tensor` supports both eager execution and whole-graph tracing inside `jit` / `grad` / `vmap` / `for_loop` / `while_loop`.
+- **`jit(|x| ...)`** traces once per `(shape, dtype)` signature and caches the compiled executable in memory and on disk.
+- **`eval(|| ...)`** compiles and runs a block in one shot.
+- **`grad(|p| loss, &p)`** and **`value_and_grad(...)`** compute reverse-mode gradients over any `#[module]`. Higher-order derivatives work out of the box, and `x.detach()` stops gradients.
+- **`jacobian(|x| f(x), &x)`** computes the full Jacobian for a 1D vector function.
+- **`vmap(|x| f(x), &batch)`** vectorizes a function over axis 0. Composing `vmap(grad(...))` gives per-example gradients.
+- **`for_loop(n, state, |step, s| ...)`** compiles an entire training or generation loop into one `stablehlo.while` op on device, and unrolls automatically inside `grad`.
+- **`while_loop(state, |s| cond, |s| body)`** runs a condition-driven compiled loop on device.
 
-- **Constructors:** `Tensor::from_f32`, `from_f64`, `from_i32`, `from_i64`, `from_u32`, `scalar`, `zeros`, `ones`, `full`, `arange`, `linspace`, `rand`, `randn`, `randint`, `randperm`.
-- **Elementwise & operators:** `+`, `-`, `*`, `/`, unary `-`, `pow`, `powf`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`, `tanh`, `sigmoid`, `relu`, `gelu`, `silu`, `sin`, `cos`, `floor`, `ceil`, `round`, `maximum`, `minimum`, `clamp`, `modulo`.
-- **Comparisons & select:** `eq_tensor`, `ne_tensor`, `lt`, `le`, `gt`, `ge`, `*_scalar`, `Tensor::where_select`, `where_scalars`.
-- **Reductions:** `sum`, `sum_axis`, `sum_axes`, `mean`, `mean_axis`, `mean_axes`, `max`, `max_axis`, `min`, `min_axis`, `var`, `std`, `norm`, `logsumexp`, `logsumexp_axis`, `softmax`, `softmax_axis`.
-- **Shape & linear algebra:** `matmul` (1D/2D/batched N-D with broadcasting), `reshape`, `flatten`, `unsqueeze`, `squeeze`, `broadcast_to`, `transpose`, `permute`, `concat`, `stack`, `slice_axis`, `dynamic_slice`, `pad`, `reverse`.
-- **Indexing, sampling & autodiff control:** `take`, `index` (supports negative indices like `-1`), `sort`, `argsort`, `argmax`, `argmin`, `one_hot`, `bincount`, `cumsum`, `dropout`, `sample`, `sample_temperature`, `random_windows`, `detach`, `item`, `numel`.
-- **Vision:** `conv2d`, `max_pool2d`, `avg_pool2d`, `resize_bilinear`, `crop`.
+## Randomness
 
-Errors propagate lazily on `Tensor` (never panicking inside arithmetic expressions) and surface cleanly as `Err(jacobi::Error)` from `jit(...).call(...)`, `eval(...)`, `to_host()`, `item()`, or `check()`.
-
-## 3. Randomness (PyTorch-Style, XLA-Compiled)
-
-Unlike JAX, you never need to split or pass PRNG keys manually:
+Set a seed once with `manual_seed(42)` and sample anywhere without manual key splitting.
 
 ```rust
 manual_seed(42);
 
-let x = Tensor::randn(&[32, 64]);
+let noise = Tensor::randn(&[32, 64]);
 let perm = Tensor::randperm(32);
 let idx = Tensor::randint(0, 100, &[8]);
-let dropped = nn::dropout(&x, 0.1);
-let tok = logits.sample();
+let dropped = nn::dropout(&noise, 0.1);
+let token = logits.sample();
 ```
 
-Under the hood, Jacobi keeps a Threefry PRNG state on device and automatically threads it as a hidden input/output through `jit`, `eval`, `for_loop`, `while_loop`, and `vmap`—so repeated `jit` calls and loop iterations always produce fresh, statistically independent draws with zero host sync and full determinism under `manual_seed`. (Explicit functional `jacobi::rng::Key` remains available if you ever want manual key control.)
+Jacobi keeps a Threefry PRNG state on device and threads it automatically through `jit`, `for_loop`, `while_loop`, and `vmap`, so every call and loop step gets fresh, reproducible draws.
 
-## 4. Composable Transforms
+## Modules, Layers, and Optimizers
 
-- **`jit(|input| ...)`** — Traces and compiles once per unique `(shape, dtype)` signature. Cached in memory and on disk (`~/.jacobi/cache`).
-- **`eval(|| ...)`** — One-shot compile & execute helper.
-- **`grad(|params| loss, &params)`** & **`value_and_grad(...)`** — Reverse-mode autodiff over any `Module`. Supports higher-order derivatives and `x.detach()` to stop gradients.
-- **`jacobian(|x| f(x), &x)`** — Full Jacobian for 1D vector functions.
-- **`vmap(|x| f(x), &batch)`** — Vectorizes over axis 0. Nestable and composable with `grad` (`vmap(grad(...))` for per-example gradients, `grad(vmap(...))` for batched loss gradients).
-- **`for_loop(steps, init, |step, state| ...)`** — Fused `stablehlo.while` loop; automatically unrolls inside `grad` and automatically carries RNG state when random ops are used.
-- **`while_loop(init, |state| cond, |state| ...)`** — Condition-driven `stablehlo.while` loop.
-
-## 5. `#[module]`, Layers, Low-Precision Training & Optimizers
+Put `#[module]` on any model struct. Config fields like `usize`, `f64`, `bool`, and `String` pass through automatically with no skip attributes needed.
 
 ```rust
 #[module]
-struct MyModel {
-    conv: Conv2d,
+struct Block {
     norm: LayerNorm,
-    head: Linear,
-    dropout_rate: f64, // primitives pass through automatically
+    fc1: Linear,
+    fc2: Linear,
+    dropout: f64,
 }
+```
 
-let mut model = MyModel {
-    conv: Conv2d::new(3, 16, 3).stride(2),
-    norm: LayerNorm::new(16),
-    head: Linear::new(16, 10),
-    dropout_rate: 0.1,
-};
+In `jacobi::nn`, you get `Linear`, `Conv2d::new(in_ch, out_ch, kernel).stride(2)`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `scaled_dot_product_attention`, `causal_mask`, `mse_loss`, and `cross_entropy`.
+
+In `jacobi::optim`, you get `Sgd`, `Adam`, `AdamW`, `clip_grad_norm`, `clip_grad_value`, `cosine_decay`, and `warmup_cosine`.
+
+```rust
 let mut opt = AdamW::new(&model, 1e-3).weight_decay(1e-2);
-
-// Works eagerly OR inside jit / for_loop:
 let (loss, mut grads) = value_and_grad(|m| m.loss(&x, &y), &model);
 optim::clip_grad_norm(&mut grads, 1.0);
 opt.step(&mut model, &grads);
-opt.set_lr(optim::cosine_decay(1e-3, step, total_steps)); // no XLA recompile
+opt.set_lr(optim::cosine_decay(1e-3, step, total_steps)); // no recompile
 ```
 
-### BF16, FP16, FP8 & FP4 Training
+Every `#[module]` also gives you `.num_params()`, `.save("model.safetensors")`, `.load("model.safetensors")`, and `.export(...)`.
 
-Jacobi supports native XLA/StableHLO low-precision dtypes (`Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, `Dtype::F4E2M1FN`) with explicit accumulation (`matmul_in`) and FP32-safe `LayerNorm`, `RmsNorm`, `cross_entropy`, and `scaled_dot_product_attention`:
+## Mixed Precision (BF16, FP16, FP8, FP4)
+
+Keep master weights and optimizer moments in `f32`, and run forward and backward passes in low precision.
 
 ```rust
-// BF16 mixed-precision training with FP32 master weights & AdamW:
-let (loss, grads) = value_and_grad(|m| {
-    nn::mse_loss(&m.to_bf16().forward(&x.to_bf16()).to_f32(), &y)
-}, &model);
+// BF16 mixed-precision step
+let (loss, grads) = value_and_grad(
+    |m| nn::mse_loss(&m.to_bf16().forward(&x.to_bf16()).to_f32(), &y),
+    &model,
+);
 opt.step(&mut model, &grads);
 
-// Dynamically scaled FP8 (f8E4M3FN) & Blackwell FP4 (f4E2M1FN) matmuls with f32 accumulation:
+// Dynamically scaled FP8 (f8E4M3FN) and Blackwell FP4 (f4E2M1FN)
 let y_fp8 = nn::fp8_linear(&layer, &x);
 let y_fp4 = nn::fp4_linear(&layer, &x);
 ```
 
-Every `#[module]` automatically derives `Clone` and gains `num_params`, `to_bf16`, `to_f16`, `to_f32`, `to_dtype`, `map`, `zip_map`, `update`, `update_in_place`, `zeros_like`, `save`, `load`, and `export`.
+`LayerNorm`, `RmsNorm`, `cross_entropy`, and `scaled_dot_product_attention` automatically upcast reductions and softmax to `f32` when given low-precision inputs.
 
-## 6. Hugging Face Ecosystem & I/O (`jacobi::hub`, `jacobi::io`)
+## Hugging Face and I/O
 
-Jacobi integrates directly with the official Rust [`tokenizers`](https://crates.io/crates/tokenizers), [`safetensors`](https://crates.io/crates/safetensors), and [`hf-hub`](https://crates.io/crates/hf-hub) crates (enabled by default via the `hf` feature; disable with `default-features = false` for a minimal core):
+Jacobi integrates directly with official `tokenizers`, `safetensors`, and `hf-hub` crates (enabled by default; disable with `default-features = false`).
 
 ```rust
-// Load any Hugging Face tokenizer (BPE, Unigram/SentencePiece, WordPiece)
+// Load any HF tokenizer (BPE, SentencePiece/Unigram, WordPiece)
 let tok = Tokenizer::from_pretrained("gpt2")?;
 let ids = tok.encode_tensor("Hello from Jacobi!")?;
 
-// Download single or sharded safetensors weights from HF Hub
+// Load single or sharded safetensors checkpoints from HF Hub
 let weights = hub::load_safetensors("Qwen/Qwen2.5-0.5B")?;
 
-// Stream rows or tokenized text from any Hugging Face dataset
+// Stream rows or tokenized text from any HF dataset
 let ds = hub::load_dataset("roneneldan/TinyStories", "default", "train");
-let train_tokens = ds.tokenize_column(&tok, "text", 0, 100)?;
+let tokens = ds.tokenize_column(&tok, "text", 0, 100)?;
 ```
 
-All I/O modules:
-- `hub::{download, dataset_file, load_tokenizer, load_config, load_safetensors, load_into, load_dataset}`
-- `io::text::{Tokenizer, load_bytes, decode_bytes}`
-- `io::safetensors::{save, load_map, load_sharded, load_into, load_from_map}`
-- `io::npy::{load_npy, save_npy, load_idx_gz}`
-- `io::image::{load_png, save_png}`
-- `io::audio::{load_wav, save_wav}`
-- `io::table::{load_csv, save_csv}`
-- `io::plot::Figure` (renders `.svg` line, scatter, and `imshow` plots)
-- `io::export::{export_mlir, trace_export_mlir}`
-- `io::serve::serve_mlir`
-- `io::net::fetch`
+Built-in I/O in `jacobi::io` also covers `.npy` and gzipped IDX (`io::npy`), `.png` (`io::image`), `.wav` (`io::audio`), `.csv` (`io::table`), SVG plots (`io::plot`), StableHLO export (`io::export`), and HTTP serving (`io::serve`).
+
+## Backends and Environment Variables
+
+| Variable | Effect |
+| --- | --- |
+| `JACOBI_BACKEND` | Force `cpu`, `cuda`, `metal`, `tpu`, `rocm`, or `oneapi` |
+| `PJRT_PLUGIN_PATH` | Use a specific PJRT `.so` / `.dylib` file |
+| `JACOBI_OFFLINE=1` | Disable automatic PJRT plugin downloads |
+| `JACOBI_SEED` | Set the initial default RNG seed |
+| `JACOBI_LOGS=1` | Show verbose XLA C++ logs |
+| `HF_TOKEN` | Authenticate with gated Hugging Face repos and datasets |

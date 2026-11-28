@@ -4,11 +4,11 @@
 
 # Jacobi
 
-A minimalist ML framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
+A minimalist machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 
-- **Zero runtime setup** — `cargo add jacobi` and run; PJRT plugins download automatically on first use (no `protoc` or `libclang`).
-- **PyTorch ergonomics, XLA speed** — `jit`, `grad`, `vmap`, `for_loop`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), implicit RNG, and native `BF16` / `FP16` / `FP8` / `FP4` mixed-precision training.
-- **Hugging Face ecosystem native** — Official `tokenizers`, `safetensors` (including sharded checkpoints), `hf-hub` model/file downloads, and HF Datasets (`hub::load_dataset`), plus `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
+- **Zero runtime setup.** Run `cargo add jacobi` and go. PJRT plugins download automatically on first use, with no `protoc` or `libclang` needed.
+- **PyTorch ergonomics with XLA speed.** Get `jit`, `grad`, `vmap`, `for_loop`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), implicit RNG, and native `BF16` / `FP16` / `FP8` / `FP4` mixed-precision training.
+- **Hugging Face ecosystem native.** Built on official `tokenizers`, `safetensors` (including sharded checkpoints), `hf-hub`, and HF Datasets, plus `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
 
 ## Quick Start
 
@@ -72,7 +72,7 @@ fn main() -> Result<()> {
     for epoch in 0..20 {
         let loss;
         (model, opt, loss) = train_epoch.call((model, opt))?;
-        println!("epoch {epoch:2}: loss = {:.6}", loss.item()?);
+        println!("epoch {epoch:2} loss = {:.6}", loss.item()?);
     }
 
     // Save PyTorch-compatible safetensors (l1.w, l1.b, l2.w, l2.b)
@@ -85,7 +85,7 @@ fn main() -> Result<()> {
 }
 ```
 
-Primitive config fields (`usize`, `f64`, `bool`, `String`, arrays, tuples) inside `#[module]` structs pass through automatically—no skip attributes needed:
+Primitive config fields (`usize`, `f64`, `bool`, `String`, arrays, tuples) inside `#[module]` structs pass through automatically, with no skip attributes needed.
 
 ```rust
 #[module]
@@ -100,7 +100,7 @@ struct Block {
 
 ## Examples
 
-Run any included example (set `JACOBI_BACKEND=cpu` to force CPU):
+Run any included example (set `JACOBI_BACKEND=cpu` to force CPU).
 
 ```sh
 cargo run --release --example mlp
@@ -116,4 +116,4 @@ cargo run --release --example benchmark
 cargo test --workspace -- --test-threads=1
 ```
 
-See the [documentation](https://henryndubuaku.github.io/jacobi/), [API guide](docs/guide.md), and [roadmap](todo.md).
+Read the [documentation](https://henryndubuaku.github.io/jacobi/), browse the [examples](https://henryndubuaku.github.io/jacobi/examples/), or check the [roadmap](todo.md).

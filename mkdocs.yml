@@ -1,5 +1,5 @@
 site_name: Jacobi
-site_description: Minimalist, zero-dependency ML framework for Rust compiled via XLA/PJRT
+site_description: A friendly, fast ML framework for Rust compiled via XLA/PJRT
 site_url: https://henryndubuaku.github.io/jacobi/
 repo_name: HenryNdubuaku/jacobi
 repo_url: https://github.com/HenryNdubuaku/jacobi
@@ -43,6 +43,7 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - Getting Started: getting-started.md
   - Guide: guide.md
   - Examples: examples.md
   - API Reference: https://henryndubuaku.github.io/jacobi/api/jacobi/
