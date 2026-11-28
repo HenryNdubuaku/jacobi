@@ -2,6 +2,12 @@
 
 Jacobi compiles plain Rust closures into fused XLA programs. Every transform composes freely with the others.
 
+## Lazy Eager Fusion (`sync` and `Tensor::eval`)
+
+Outside `jit`, eager operations automatically batch into a pending XLA graph and flush together as one fused XLA execution the moment you read a value (`.item()`, `.to_host()`, `.to_vec_f32()`, `.save()`, `debug_print`), pass a tensor into `jit` or `pmap`, or reach the internal batch threshold. You never need to manage it manually, and you can call `sync()` or `tensor.eval()?` whenever you want an explicit timing barrier.
+
+Shape and dtype errors record caller source locations via `#[track_caller]`, reporting the exact Rust file and line in both eager mode and inside `jit`.
+
 ## Compilation (`jit`, `call_async`, `eval`, and `eval_shape`)
 
 `jit` traces your function once per unique `(shape, dtype)` signature and caches the compiled executable in memory and on disk (`~/.jacobi/cache`). Matching uniquely-owned input and output buffers are donated in place via `tf.aliasing_output` automatically (toggle with `.donate(false)`).

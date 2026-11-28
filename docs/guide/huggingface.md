@@ -16,6 +16,32 @@ let text = tok.decode_tensor(&ids)?;
 
 To load from disk instead of the Hub, call `Tokenizer::from_file("tokenizer.json")?`.
 
+## Scoped Weight Loader and Candle Export (`hub::weights`, `LoraLinear`, `HfExporter`)
+
+For post-training (SFT, LoRA, DPO, or GRPO) and direct handoff to Candle, vLLM, SGLang, or Hugging Face Transformers, open checkpoints lazily with `hub::weights` (memory-mapped on demand with `.pp(...)` prefix scoping). Wrap frozen linear layers in `LoraLinear` so `AdamW` and `Muon` only optimize the low-rank adapters, then merge and write a ready-to-serve Hugging Face and Candle model folder with `HfExporter`.
+
+```rust
+// 1. Open single or sharded HF safetensors lazily on demand
+let w = hub::weights("Qwen/Qwen2.5-0.5B")?.dtype(Dtype::BF16);
+let embed = w.embedding("model.embed_tokens")?;
+let blk0 = w.pp("model.layers").pp(0);
+let norm = blk0.rms_norm("input_layernorm", 1e-6)?;
+let q_base = blk0.linear("self_attn.q_proj")?; // transposes [out, in] -> [in, out]
+
+// 2. Post-train with LoRA (base_w stays frozen with zero optimizer state)
+let q_lora = LoraLinear::from_linear(q_base, 16, 32.0);
+// ... run jit + value_and_grad + AdamW ...
+
+// 3. Merge LoRA and export directly to a Candle / HF directory
+let mut out = HfExporter::new().dtype(Dtype::BF16);
+out.add_embedding("model.embed_tokens", &embed);
+out.add_rms_norm("model.layers.0.input_layernorm", &norm);
+out.add_lora_merged("model.layers.0.self_attn.q_proj", &q_lora, true);
+out.save_dir("out/qwen-posttrained", Some("Qwen/Qwen2.5-0.5B"))?;
+```
+
+`save_dir` writes `model.safetensors` with PyTorch `[out, in]` linear weight orientation and `format = "pt"` metadata, and copies `config.json`, `tokenizer.json`, and related config files from the base repo cache so Candle loads `"out/qwen-posttrained"` out of the box.
+
 ## Pretrained Weights and Configs
 
 Download single or sharded `.safetensors` checkpoints directly from a Hub repository.

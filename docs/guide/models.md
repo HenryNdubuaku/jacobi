@@ -26,11 +26,33 @@ Every `#[module]` gains helper methods out of the box.
 - `model.to_bf16()`, `model.to_f16()`, `model.to_f32()`, and `model.to_dtype(dtype)` cast all floating-point parameters.
 - `ravel_module(&model)` packs all leaves into a single flat 1D `Tensor` alongside an `Unravel<M>` handle for L-BFGS, Hessian analysis, or evolutionary algorithms.
 
+## Sequential Pipelines (`Sequential` and `Layer`)
+
+For fast prototyping without boilerplate structs, compose any built-in or custom `Layer` and stateless closures in `Sequential`. It implements `Module` and `Layer` directly with no nested generic tuple types, so it works with `jit`, `grad`, `AdamW`, `.save()`, and `.load()`.
+
+```rust
+let net = Sequential::new()
+    .add(Linear::new(784, 256))
+    .add_fn(|x| x.gelu())
+    .add(LayerNorm::new(256))
+    .add_residual(
+        Sequential::new()
+            .add(Linear::new(256, 256))
+            .add_fn(|x| x.silu())
+            .add(Linear::new(256, 256)),
+    )
+    .add(Linear::new(256, 10));
+
+let y = net.forward(&x);
+```
+
 ## Built-in Layers (`jacobi::nn`)
 
 | Layer or function | Usage |
 | --- | --- |
 | `Linear` | `Linear::new(in_features, out_features)` |
+| `LoraLinear` | `LoraLinear::from_linear(linear, rank, alpha)` with frozen base weights and `.merge()` |
+| `Sequential` | `Sequential::new().add(layer).add_fn(\|x\| x.gelu()).add_residual(block)` |
 | `Conv1d` / `Conv2d` / `Conv3d` | `Conv2d::new(in_ch, out_ch, k).stride(2)`, `Conv2d::grouped(...)`, `Conv2d::depthwise(ch, k)` |
 | `ConvTranspose1d` / `ConvTranspose2d` | `ConvTranspose2d::new(in_ch, out_ch, k).stride(2).padding(1).output_padding(1)` |
 | `BatchNorm2d` | `BatchNorm2d::new(channels)` with functional `forward_train`, `apply_stats`, and `forward_eval` |
