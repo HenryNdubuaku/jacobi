@@ -369,3 +369,158 @@ fn errors_return_result_without_panicking() -> Result<()> {
     assert!(err.to_string().contains("shape mismatch"));
     Ok(())
 }
+
+#[test]
+fn low_precision_bf16_f16_fp8_and_fp4_training() -> Result<()> {
+    init_cpu();
+    manual_seed(77);
+
+    // 1. Direct casts & host decoding for BF16, F16, FP8 (E4M3FN & E5M2), and packed 4-bit FP4 (E2M1FN)
+    let base = Tensor::from_f32(&[-2.0, -0.5, 0.0, 0.5, 1.5, 3.0], &[2, 3]);
+    let bf16 = base.to_bf16();
+    assert_eq!(bf16.dtype(), Dtype::BF16);
+    assert_eq!(bf16.to_vec_f32()?, vec![-2.0, -0.5, 0.0, 0.5, 1.5, 3.0]);
+
+    let f16 = base.to_f16();
+    assert_eq!(f16.dtype(), Dtype::F16);
+    assert_eq!(f16.to_vec_f32()?, vec![-2.0, -0.5, 0.0, 0.5, 1.5, 3.0]);
+
+    let fp8_e4m3 = base.to_fp8_e4m3();
+    assert_eq!(fp8_e4m3.dtype(), Dtype::F8E4M3FN);
+    assert_eq!(fp8_e4m3.to_vec_f32()?, vec![-2.0, -0.5, 0.0, 0.5, 1.5, 3.0]);
+
+    let fp8_e5m2 = base.to_fp8_e5m2();
+    assert_eq!(fp8_e5m2.dtype(), Dtype::F8E5M2);
+    assert_eq!(fp8_e5m2.to_vec_f32()?, vec![-2.0, -0.5, 0.0, 0.5, 1.5, 3.0]);
+
+    let fp4 = base.to_fp4();
+    assert_eq!(fp4.dtype(), Dtype::F4E2M1FN);
+    assert_eq!(fp4.to_vec_f32()?, vec![-2.0, -0.5, 0.0, 0.5, 1.5, 3.0]);
+
+    // 2. BF16 mixed-precision training (FP32 master weights + AdamW, BF16 forward/backward)
+    #[module]
+    struct TinyMlp {
+        l1: Linear,
+        ln: LayerNorm,
+        l2: Linear,
+    }
+    impl TinyMlp {
+        fn forward(&self, x: &Tensor) -> Tensor {
+            self.l2.forward(&self.ln.forward(&self.l1.forward(x)).relu())
+        }
+    }
+
+    let x = Tensor::from_f32(&[0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], &[4, 2]);
+    let y = Tensor::from_f32(&[0.0, 1.0, 1.0, 0.0], &[4, 1]);
+
+    let model = TinyMlp {
+        l1: Linear::new(2, 16),
+        ln: LayerNorm::new(16),
+        l2: Linear::new(16, 1),
+    };
+    let opt = AdamW::new(&model, 0.05).weight_decay(1e-4);
+    let bf16_step = jit({
+        let x = x.clone();
+        let y = y.clone();
+        move |(mut m, mut o): (TinyMlp, AdamW<TinyMlp>)| {
+            let (loss, grads) = value_and_grad(
+                |p| nn::mse_loss(&p.to_bf16().forward(&x.to_bf16()).to_f32(), &y),
+                &m,
+            );
+            o.step(&mut m, &grads);
+            (m, o, loss)
+        }
+    });
+    let mlir = bf16_step.mlir(&(model.clone(), opt.clone()))?;
+    assert!(mlir.contains("bf16"), "expected bf16 ops in MLIR");
+    let (mut m, mut o) = (model.clone(), opt.clone());
+    let mut first_loss = 0.0;
+    let mut last_loss = 0.0;
+    for step in 0..40 {
+        let loss;
+        (m, o, loss) = bf16_step.call((m, o))?;
+        if step == 0 {
+            first_loss = loss.item()?;
+        }
+        last_loss = loss.item()?;
+    }
+    assert!(
+        last_loss < first_loss * 0.25,
+        "BF16 mixed-precision loss should drop sharply: {} -> {}",
+        first_loss,
+        last_loss
+    );
+
+    // 3. FP8 (f8E4M3FN) training via dynamically scaled nn::fp8_linear + FP32 master weights
+    let fp8_step = jit({
+        let x = x.clone();
+        let y = y.clone();
+        move |(mut m, mut o): (TinyMlp, AdamW<TinyMlp>)| {
+            let (loss, grads) = value_and_grad(
+                |p| {
+                    let h = p.ln.forward(&nn::fp8_linear(&p.l1, &x)).relu();
+                    nn::mse_loss(&nn::fp8_linear(&p.l2, &h), &y)
+                },
+                &m,
+            );
+            o.step(&mut m, &grads);
+            (m, o, loss)
+        }
+    });
+    let fp8_mlir = fp8_step.mlir(&(model.clone(), opt.clone()))?;
+    assert!(fp8_mlir.contains("f8E4M3FN"), "expected f8E4M3FN dot_general in MLIR");
+    let (mut m8, mut o8) = (model.clone(), opt.clone());
+    let mut fp8_first = 0.0;
+    let mut fp8_last = 0.0;
+    for step in 0..40 {
+        let loss;
+        (m8, o8, loss) = fp8_step.call((m8, o8))?;
+        if step == 0 {
+            fp8_first = loss.item()?;
+        }
+        fp8_last = loss.item()?;
+    }
+    assert!(
+        fp8_last < fp8_first * 0.25,
+        "FP8 training loss should drop sharply: {} -> {}",
+        fp8_first,
+        fp8_last
+    );
+
+    // 4. FP4 (f4E2M1FN) training via dynamically scaled nn::fp4_linear + FP32 master weights
+    let fp4_step = jit({
+        let x = x.clone();
+        let y = y.clone();
+        move |(mut m, mut o): (TinyMlp, AdamW<TinyMlp>)| {
+            let (loss, grads) = value_and_grad(
+                |p| {
+                    let h = p.ln.forward(&nn::fp4_linear(&p.l1, &x)).relu();
+                    nn::mse_loss(&nn::fp4_linear(&p.l2, &h), &y)
+                },
+                &m,
+            );
+            o.step(&mut m, &grads);
+            (m, o, loss)
+        }
+    });
+    let fp4_mlir = fp4_step.mlir(&(model.clone(), opt.clone()))?;
+    assert!(fp4_mlir.contains("f4E2M1FN"), "expected f4E2M1FN dot_general in MLIR");
+    let (mut m4, mut o4) = (model, opt);
+    let mut fp4_first = 0.0;
+    let mut fp4_last = 0.0;
+    for step in 0..40 {
+        let loss;
+        (m4, o4, loss) = fp4_step.call((m4, o4))?;
+        if step == 0 {
+            fp4_first = loss.item()?;
+        }
+        fp4_last = loss.item()?;
+    }
+    assert!(
+        fp4_last < fp4_first * 0.4,
+        "FP4 training loss should drop: {} -> {}",
+        fp4_first,
+        fp4_last
+    );
+    Ok(())
+}

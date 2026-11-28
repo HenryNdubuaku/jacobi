@@ -28,7 +28,13 @@ impl Graph {
         Ok(targets
             .iter()
             .map(|t| match cot.get(&t.id) {
-                Some(v) => v.clone(),
+                Some(v) => {
+                    if v.dtype != t.dtype && t.dtype.is_float() && !t.dtype.is_fp8_or_fp4() {
+                        self.convert(v, t.dtype)
+                    } else {
+                        v.clone()
+                    }
+                }
                 None => self.zeros_like(t),
             })
             .collect())
@@ -449,7 +455,18 @@ impl Graph {
         // g has axes: [batch (0..nb), a_free (nb..nb+a_free.len()), b_free (nb+a_free.len()..)]
         let g_batch: Vec<usize> = (0..nb).collect();
         let g_contract: Vec<usize> = (nb + a_free.len()..nb + a_free.len() + b_free.len()).collect();
-        let raw = self.dot(g, b, g_batch, rb.to_vec(), g_contract, b_free);
+        let (gl, br, out_dtype) = if b.dtype.is_fp8_or_fp4() {
+            // Compute FP8/FP4 backward in accumulator precision (g.dtype, typically f32) to prevent underflow.
+            let b_hi = self.convert(b, g.dtype);
+            (g.clone(), b_hi, g.dtype)
+        } else if g.dtype != b.dtype {
+            // Mixed-precision BF16/F16 forward with F32 accumulator: run backward dot in b.dtype -> g.dtype.
+            let g_lo = self.convert(g, b.dtype);
+            (g_lo, b.clone(), g.dtype)
+        } else {
+            (g.clone(), b.clone(), g.dtype)
+        };
+        let raw = self.dot_with_dtype(&gl, &br, g_batch, rb.to_vec(), g_contract, b_free, out_dtype);
         // raw axes are in order: [lb..., a_free..., lc...]
         let mut raw_to_a: Vec<usize> = Vec::with_capacity(a.shape.len());
         raw_to_a.extend_from_slice(lb);
@@ -478,7 +495,16 @@ impl Graph {
             .collect();
         let g_batch: Vec<usize> = (0..nb).collect();
         let g_contract: Vec<usize> = (nb..nb + a_free.len()).collect();
-        let raw = self.dot(a, g, lb.to_vec(), g_batch, a_free, g_contract);
+        let (al, gr, out_dtype) = if a.dtype.is_fp8_or_fp4() {
+            let a_hi = self.convert(a, g.dtype);
+            (a_hi, g.clone(), g.dtype)
+        } else if g.dtype != a.dtype {
+            let g_lo = self.convert(g, a.dtype);
+            (a.clone(), g_lo, g.dtype)
+        } else {
+            (a.clone(), g.clone(), g.dtype)
+        };
+        let raw = self.dot_with_dtype(&al, &gr, lb.to_vec(), g_batch, a_free, g_contract, out_dtype);
         // raw axes are in order: [rb..., rc..., b_free...]
         let mut raw_to_b: Vec<usize> = Vec::with_capacity(b.shape.len());
         raw_to_b.extend_from_slice(rb);

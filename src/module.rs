@@ -58,6 +58,26 @@ pub trait Module: Sized {
         self.map(|t| t.zeros_like())
     }
 
+    /// Cast all floating-point tensors in this module to `dtype` (leaves integer/bool tensors untouched).
+    fn to_dtype(&self, dtype: crate::graph::Dtype) -> Self {
+        self.map(|t| if t.dtype().is_float() { t.to_dtype(dtype) } else { t.clone() })
+    }
+
+    /// Cast all floating-point tensors in this module to `bf16` (for BF16 mixed-precision training/inference).
+    fn to_bf16(&self) -> Self {
+        self.to_dtype(crate::graph::Dtype::BF16)
+    }
+
+    /// Cast all floating-point tensors in this module to `f16`.
+    fn to_f16(&self) -> Self {
+        self.to_dtype(crate::graph::Dtype::F16)
+    }
+
+    /// Cast all floating-point tensors in this module to `f32`.
+    fn to_f32(&self) -> Self {
+        self.to_dtype(crate::graph::Dtype::F32)
+    }
+
     /// Save all named parameters to a `.safetensors` file.
     fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         crate::io::safetensors::save(self, path)

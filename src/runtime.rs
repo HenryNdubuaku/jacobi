@@ -461,6 +461,35 @@ impl Engine {
                     .collect();
                 HostTensor::from_f32(vals, shape)
             }
+            BufferType::F8E4M3FN => {
+                let vals: Vec<f32> = raw.into_iter().map(f8e4m3fn_to_f32).collect();
+                HostTensor::from_f32(vals, shape)
+            }
+            BufferType::F8E5M2 => {
+                let vals: Vec<f32> = raw
+                    .into_iter()
+                    .map(|b| f16_to_f32((b as u16) << 8))
+                    .collect();
+                HostTensor::from_f32(vals, shape)
+            }
+            BufferType::F4E2M1FN => {
+                let count: usize = shape.iter().product();
+                let vals: Vec<f32> = if raw.len() >= count {
+                    raw.into_iter().take(count).map(f4e2m1fn_to_f32).collect()
+                } else {
+                    let mut out = Vec::with_capacity(count);
+                    for b in raw {
+                        if out.len() < count {
+                            out.push(f4e2m1fn_to_f32(b & 0x0f));
+                        }
+                        if out.len() < count {
+                            out.push(f4e2m1fn_to_f32(b >> 4));
+                        }
+                    }
+                    out
+                };
+                HostTensor::from_f32(vals, shape)
+            }
         }
     }
 
@@ -513,6 +542,27 @@ fn f16_to_f32(bits: u16) -> f32 {
     } else {
         f32::from_bits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
     }
+}
+
+fn f8e4m3fn_to_f32(bits: u8) -> f32 {
+    let sign = if (bits & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (bits >> 3) & 0x0f;
+    let mant = bits & 0x07;
+    if exp == 0x0f && mant == 0x07 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        sign * (mant as f32) * 2.0f32.powi(-9)
+    } else {
+        sign * (1.0 + (mant as f32) / 8.0) * 2.0f32.powi(exp as i32 - 7)
+    }
+}
+
+fn f4e2m1fn_to_f32(nibble: u8) -> f32 {
+    const LUT: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    LUT[(nibble & 0x0f) as usize]
 }
 
 pub fn fnv64(bytes: &[u8]) -> u64 {

@@ -61,7 +61,7 @@ Under the hood, Jacobi keeps a Threefry PRNG state on device and automatically t
 - **`for_loop(steps, init, |step, state| ...)`** — Fused `stablehlo.while` loop; automatically unrolls inside `grad` and automatically carries RNG state when random ops are used.
 - **`while_loop(init, |state| cond, |state| ...)`** — Condition-driven `stablehlo.while` loop.
 
-## 5. `#[module]`, Layers & Optimizers
+## 5. `#[module]`, Layers, Low-Precision Training & Optimizers
 
 ```rust
 #[module]
@@ -87,7 +87,23 @@ opt.step(&mut model, &grads);
 opt.set_lr(optim::cosine_decay(1e-3, step, total_steps)); // no XLA recompile
 ```
 
-Every `#[module]` automatically derives `Clone` and gains `num_params`, `map`, `zip_map`, `update`, `update_in_place`, `zeros_like`, `save`, `load`, and `export`.
+### BF16, FP16, FP8 & FP4 Training
+
+Jacobi supports native XLA/StableHLO low-precision dtypes (`Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, `Dtype::F4E2M1FN`) with explicit accumulation (`matmul_in`) and FP32-safe `LayerNorm`, `RmsNorm`, `cross_entropy`, and `scaled_dot_product_attention`:
+
+```rust
+// BF16 mixed-precision training with FP32 master weights & AdamW:
+let (loss, grads) = value_and_grad(|m| {
+    nn::mse_loss(&m.to_bf16().forward(&x.to_bf16()).to_f32(), &y)
+}, &model);
+opt.step(&mut model, &grads);
+
+// Dynamically scaled FP8 (f8E4M3FN) & Blackwell FP4 (f4E2M1FN) matmuls with f32 accumulation:
+let y_fp8 = nn::fp8_linear(&layer, &x);
+let y_fp4 = nn::fp4_linear(&layer, &x);
+```
+
+Every `#[module]` automatically derives `Clone` and gains `num_params`, `to_bf16`, `to_f16`, `to_f32`, `to_dtype`, `map`, `zip_map`, `update`, `update_in_place`, `zeros_like`, `save`, `load`, and `export`.
 
 ## 6. Hugging Face Ecosystem & I/O (`jacobi::hub`, `jacobi::io`)
 

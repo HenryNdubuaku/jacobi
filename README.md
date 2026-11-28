@@ -7,7 +7,7 @@
 A minimalist ML framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 
 - **Zero runtime setup** — `cargo add jacobi` and run; PJRT plugins download automatically on first use (no `protoc` or `libclang`).
-- **PyTorch ergonomics, XLA speed** — `jit`, `grad`, `vmap`, `for_loop`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), and implicit RNG with no backend generics or manual key splitting.
+- **PyTorch ergonomics, XLA speed** — `jit`, `grad`, `vmap`, `for_loop`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), implicit RNG, and native `BF16` / `FP16` / `FP8` / `FP4` mixed-precision training.
 - **Hugging Face ecosystem native** — Official `tokenizers`, `safetensors` (including sharded checkpoints), `hf-hub` model/file downloads, and HF Datasets (`hub::load_dataset`), plus `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
 
 ## Quick Start

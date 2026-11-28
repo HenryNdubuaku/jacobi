@@ -655,10 +655,14 @@ impl Tensor {
         })
     }
 
+    pub fn to_dtype(&self, dtype: Dtype) -> Self { self.cast(dtype) }
     pub fn to_f32(&self) -> Self { self.cast(Dtype::F32) }
     pub fn to_f64(&self) -> Self { self.cast(Dtype::F64) }
     pub fn to_bf16(&self) -> Self { self.cast(Dtype::BF16) }
     pub fn to_f16(&self) -> Self { self.cast(Dtype::F16) }
+    pub fn to_fp8_e4m3(&self) -> Self { self.cast(Dtype::F8E4M3FN) }
+    pub fn to_fp8_e5m2(&self) -> Self { self.cast(Dtype::F8E5M2) }
+    pub fn to_fp4(&self) -> Self { self.cast(Dtype::F4E2M1FN) }
     pub fn to_i32(&self) -> Self { self.cast(Dtype::I32) }
     pub fn to_i64(&self) -> Self { self.cast(Dtype::I64) }
     pub fn to_u32(&self) -> Self { self.cast(Dtype::U32) }
@@ -832,6 +836,20 @@ impl Tensor {
             let a = tr.lift(self)?;
             let b = tr.lift(other)?;
             tr.graph.bmatmul(a, b)
+        })
+    }
+
+    /// Matrix multiplication with an explicit accumulation / output [`Dtype`]
+    /// (e.g. `bf16 x bf16 -> f32`, `f8E4M3FN x f8E4M3FN -> f32`, `f4E2M1FN x f4E2M1FN -> f32`).
+    pub fn matmul_in(&self, other: &Tensor, out_dtype: Dtype) -> Self {
+        let eng = match find_engine(&[self, other]) {
+            Ok(e) => e,
+            Err(e) => return Self::from_error(e),
+        };
+        trace_or_eager(eng.as_ref(), |tr| {
+            let a = tr.lift(self)?;
+            let b = tr.lift(other)?;
+            tr.graph.bmatmul_in(a, b, out_dtype)
         })
     }
 

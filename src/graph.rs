@@ -8,6 +8,9 @@ pub enum Dtype {
     F64,
     BF16,
     F16,
+    F8E4M3FN,
+    F8E5M2,
+    F4E2M1FN,
     I1,
     I32,
     I64,
@@ -21,6 +24,9 @@ impl Dtype {
             Dtype::F64 => "f64",
             Dtype::BF16 => "bf16",
             Dtype::F16 => "f16",
+            Dtype::F8E4M3FN => "f8E4M3FN",
+            Dtype::F8E5M2 => "f8E5M2",
+            Dtype::F4E2M1FN => "f4E2M1FN",
             Dtype::I1 => "i1",
             Dtype::I32 => "i32",
             Dtype::I64 => "i64",
@@ -29,7 +35,27 @@ impl Dtype {
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Dtype::F32 | Dtype::F64 | Dtype::BF16 | Dtype::F16)
+        matches!(
+            self,
+            Dtype::F32
+                | Dtype::F64
+                | Dtype::BF16
+                | Dtype::F16
+                | Dtype::F8E4M3FN
+                | Dtype::F8E5M2
+                | Dtype::F4E2M1FN
+        )
+    }
+
+    pub fn is_low_precision(self) -> bool {
+        matches!(
+            self,
+            Dtype::BF16 | Dtype::F16 | Dtype::F8E4M3FN | Dtype::F8E5M2 | Dtype::F4E2M1FN
+        )
+    }
+
+    pub fn is_fp8_or_fp4(self) -> bool {
+        matches!(self, Dtype::F8E4M3FN | Dtype::F8E5M2 | Dtype::F4E2M1FN)
     }
 
     pub fn is_int(self) -> bool {
@@ -38,10 +64,24 @@ impl Dtype {
 
     pub fn byte_size(self) -> usize {
         match self {
-            Dtype::I1 => 1,
+            Dtype::I1 | Dtype::F8E4M3FN | Dtype::F8E5M2 | Dtype::F4E2M1FN => 1,
             Dtype::BF16 | Dtype::F16 => 2,
             Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
             Dtype::F64 | Dtype::I64 => 8,
+        }
+    }
+
+    /// Maximum finite representable magnitude for floating-point dtypes.
+    pub fn max_finite(self) -> f64 {
+        match self {
+            Dtype::F4E2M1FN => 6.0,
+            Dtype::F8E4M3FN => 448.0,
+            Dtype::F8E5M2 => 57344.0,
+            Dtype::F16 => 65504.0,
+            Dtype::BF16 => 3.389_531_39e38,
+            Dtype::F32 => f32::MAX as f64,
+            Dtype::F64 => f64::MAX,
+            _ => 0.0,
         }
     }
 }
@@ -323,6 +363,24 @@ impl Graph {
         lc: Vec<usize>,
         rc: Vec<usize>,
     ) -> Val {
+        let out_dtype = if a.dtype.is_fp8_or_fp4() || b.dtype.is_fp8_or_fp4() {
+            Dtype::F32
+        } else {
+            a.dtype
+        };
+        self.dot_with_dtype(a, b, lb, rb, lc, rc, out_dtype)
+    }
+
+    pub fn dot_with_dtype(
+        &mut self,
+        a: &Val,
+        b: &Val,
+        lb: Vec<usize>,
+        rb: Vec<usize>,
+        lc: Vec<usize>,
+        rc: Vec<usize>,
+        out_dtype: Dtype,
+    ) -> Val {
         let mut shape: Vec<usize> = lb.iter().map(|&i| a.shape[i]).collect();
         shape.extend(
             a.shape
@@ -338,7 +396,7 @@ impl Graph {
                 .filter(|(i, _)| !rb.contains(i) && !rc.contains(i))
                 .map(|(_, &d)| d),
         );
-        self.emit(OpKind::Dot(lb, rb, lc, rc), vec![a.id, b.id], shape, a.dtype)
+        self.emit(OpKind::Dot(lb, rb, lc, rc), vec![a.id, b.id], shape, out_dtype)
     }
 
     pub fn reduce(&mut self, reducer: &str, init: f64, v: &Val, axes: &[usize]) -> Val {
@@ -487,7 +545,17 @@ impl Graph {
     }
 
     pub fn bmatmul(&mut self, a: BVal, b: BVal) -> Result<BVal> {
-        if a.val.dtype != b.val.dtype {
+        let default_out = if a.val.dtype.is_fp8_or_fp4() || b.val.dtype.is_fp8_or_fp4() {
+            Dtype::F32
+        } else {
+            a.val.dtype
+        };
+        self.bmatmul_in(a, b, default_out)
+    }
+
+    pub fn bmatmul_in(&mut self, a: BVal, b: BVal, out_dtype: Dtype) -> Result<BVal> {
+        let mixed_fp8 = a.val.dtype.is_fp8_or_fp4() && b.val.dtype.is_fp8_or_fp4();
+        if a.val.dtype != b.val.dtype && !mixed_fp8 {
             return Err(Error::msg(format!(
                 "matmul dtype mismatch: {} vs {}",
                 a.val.dtype, b.val.dtype
@@ -502,7 +570,7 @@ impl Graph {
             )));
         }
         if pa.len() > 2 || pb.len() > 2 {
-            return self.batched_matmul(a, b, pa, pb);
+            return self.batched_matmul(a, b, pa, pb, out_dtype);
         }
         if pa[pa.len() - 1] != pb[0] {
             return Err(Error::msg(format!(
@@ -511,7 +579,15 @@ impl Graph {
             )));
         }
         if a.bdims == 0 && b.bdims == 0 {
-            let val = self.dot(&a.val, &b.val, vec![], vec![], vec![pa.len() - 1], vec![0]);
+            let val = self.dot_with_dtype(
+                &a.val,
+                &b.val,
+                vec![],
+                vec![],
+                vec![pa.len() - 1],
+                vec![0],
+                out_dtype,
+            );
             return Ok(BVal { val, bdims: 0 });
         }
         let prefix = Self::batch_prefix(&a, &b);
@@ -519,11 +595,26 @@ impl Graph {
         let av = self.align(&a, &prefix, &pa);
         let bv = self.align(&b, &prefix, &pb);
         let batch: Vec<usize> = (0..k).collect();
-        let val = self.dot(&av, &bv, batch.clone(), batch, vec![k + pa.len() - 1], vec![k]);
+        let val = self.dot_with_dtype(
+            &av,
+            &bv,
+            batch.clone(),
+            batch,
+            vec![k + pa.len() - 1],
+            vec![k],
+            out_dtype,
+        );
         Ok(BVal { val, bdims: k })
     }
 
-    fn batched_matmul(&mut self, a: BVal, b: BVal, pa: Vec<usize>, pb: Vec<usize>) -> Result<BVal> {
+    fn batched_matmul(
+        &mut self,
+        a: BVal,
+        b: BVal,
+        pa: Vec<usize>,
+        pb: Vec<usize>,
+        out_dtype: Dtype,
+    ) -> Result<BVal> {
         if pa.len() == 1 || pb.len() == 1 {
             return Err(Error::msg(format!(
                 "matmul with batch dimensions expects matrices, got {:?} vs {:?}",
@@ -557,7 +648,15 @@ impl Graph {
         let av = lift(self, &a, ba, core_a);
         let bv = lift(self, &b, bb, core_b);
         let batch: Vec<usize> = (0..nb).collect();
-        let val = self.dot(&av, &bv, batch.clone(), batch, vec![nb + 1], vec![nb]);
+        let val = self.dot_with_dtype(
+            &av,
+            &bv,
+            batch.clone(),
+            batch,
+            vec![nb + 1],
+            vec![nb],
+            out_dtype,
+        );
         Ok(BVal {
             val,
             bdims: a.bdims.max(b.bdims),
