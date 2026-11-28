@@ -7,6 +7,12 @@
 A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 Jacobi feels like PyTorch and runs fast like JAX, and integrates well with the ML ecosystem (HuggingFace, ONNX, Safetensors, Numpy, etc.).
 
+## History
+
+This project started as Nanodl early 2023, a JAX framework for ML, but over time, I maintained an internal fork I used privately and
+ended up replacing all Python interface with Rust directly on XLA for performance. These were merged into NanoDL and renamed to Jacobi.
+The git history is preserved for old users of NanoDL. 
+
 ## Quick Start
 
 ```sh
