@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod dlpack;
 pub mod export;
 pub mod image;
 pub mod mmap;

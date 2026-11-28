@@ -503,6 +503,25 @@ impl Tensor {
         }
     }
 
+    /// Export this concrete tensor as a DLPack [`crate::io::dlpack::DlPackCapsule`]
+    /// (zero-copy when supported by the active PJRT backend).
+    pub fn to_dlpack(&self) -> Result<crate::io::dlpack::DlPackCapsule> {
+        crate::io::dlpack::to_dlpack(self)
+    }
+
+    /// Import a [`crate::io::dlpack::DlPackCapsule`] into a Jacobi `Tensor`.
+    pub fn from_dlpack(capsule: crate::io::dlpack::DlPackCapsule) -> Result<Self> {
+        crate::io::dlpack::from_dlpack(capsule)
+    }
+
+    /// Import a raw `DLManagedTensor*` from an external runtime (PyTorch, NumPy, JAX, C/C++).
+    ///
+    /// # Safety
+    /// `ptr` must be a valid, owned `DLManagedTensor*` following the DLPack specification.
+    pub unsafe fn from_dlpack_ptr(ptr: *mut crate::io::dlpack::DLManagedTensor) -> Result<Self> {
+        unsafe { crate::io::dlpack::from_dlpack_ptr(ptr) }
+    }
+
     pub fn to_vec_f32(&self) -> Result<Vec<f32>> {
         Ok(self.to_host()?.to_vec_f32())
     }

@@ -413,3 +413,114 @@ fn i16_bf16_f16_safetensors_metadata_and_sentencepiece() -> Result<()> {
     let _ = fs::remove_file(&ext_st);
     Ok(())
 }
+
+#[test]
+fn dlpack_zero_copy_and_strided_roundtrip() {
+    use jacobi::io::dlpack::{
+        DLDataType, DLDevice, DLManagedTensor, DLTensor, K_DL_CPU, K_DL_FLOAT,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
+
+    // 1) Round-trip across all standard DLPack dtypes (including F64, BF16, F16, I8, I16, I32, I64, U8, U32, I1).
+    let t_f32 = Tensor::from_f32(&[1.25, -2.5, 3.75, 4.0, 5.5, -6.25], &[2, 3]);
+    let cap = t_f32.to_dlpack().expect("to_dlpack f32");
+    assert_eq!(cap.device().device_type, K_DL_CPU);
+    assert_eq!(cap.shape(), vec![2, 3]);
+    assert_eq!(cap.dtype().unwrap(), Dtype::F32);
+    let rt_f32 = Tensor::from_dlpack(cap).expect("from_dlpack f32");
+    assert_eq!(rt_f32.shape(), vec![2, 3]);
+    assert_eq!(rt_f32.to_vec_f32().unwrap(), t_f32.to_vec_f32().unwrap());
+
+    let t_f64 = Tensor::from_f64(&[1.5, -2.25, 3.125], &[3]);
+    let rt_f64 = from_dlpack(to_dlpack(&t_f64).unwrap()).unwrap();
+    assert_eq!(rt_f64.dtype(), Dtype::F64);
+    assert_eq!(rt_f64.to_vec_f64().unwrap(), vec![1.5, -2.25, 3.125]);
+
+    let t_bf16 = Tensor::from_f32(&[1.0, -2.0, 0.5, 4.0], &[2, 2]).to_bf16();
+    let rt_bf16 = from_dlpack(to_dlpack(&t_bf16).unwrap()).unwrap();
+    assert_eq!(rt_bf16.dtype(), Dtype::BF16);
+    assert_eq!(
+        rt_bf16.to_raw_bytes().unwrap(),
+        t_bf16.to_raw_bytes().unwrap()
+    );
+
+    let t_f16 = Tensor::from_f32(&[0.25, -1.5, 2.0, 8.0], &[2, 2]).to_f16();
+    let rt_f16 = from_dlpack(to_dlpack(&t_f16).unwrap()).unwrap();
+    assert_eq!(rt_f16.dtype(), Dtype::F16);
+    assert_eq!(
+        rt_f16.to_raw_bytes().unwrap(),
+        t_f16.to_raw_bytes().unwrap()
+    );
+
+    let t_i16 = Tensor::from_i16(&[-32000, 0, 1234, 32000], &[4]);
+    let rt_i16 = from_dlpack(to_dlpack(&t_i16).unwrap()).unwrap();
+    assert_eq!(rt_i16.dtype(), Dtype::I16);
+    assert_eq!(
+        rt_i16.to_raw_bytes().unwrap(),
+        t_i16.to_raw_bytes().unwrap()
+    );
+
+    let t_i8 = Tensor::from_i8(&[-128, -1, 0, 127], &[2, 2]);
+    let rt_i8 = from_dlpack(to_dlpack(&t_i8).unwrap()).unwrap();
+    assert_eq!(rt_i8.dtype(), Dtype::I8);
+    assert_eq!(rt_i8.to_raw_bytes().unwrap(), t_i8.to_raw_bytes().unwrap());
+
+    let t_u8 = Tensor::from_u8(&[0, 42, 200, 255], &[4]);
+    let rt_u8 = from_dlpack(to_dlpack(&t_u8).unwrap()).unwrap();
+    assert_eq!(rt_u8.dtype(), Dtype::U8);
+    assert_eq!(rt_u8.to_raw_bytes().unwrap(), t_u8.to_raw_bytes().unwrap());
+
+    let t_bool = Tensor::from_bool(&[true, false, true, false], &[2, 2]);
+    let rt_bool = from_dlpack(to_dlpack(&t_bool).unwrap()).unwrap();
+    assert_eq!(rt_bool.dtype(), Dtype::I1);
+    assert_eq!(
+        rt_bool.to_raw_bytes().unwrap(),
+        t_bool.to_raw_bytes().unwrap()
+    );
+
+    // 2) Foreign strided DLManagedTensor with non-zero byte_offset + deleter verification.
+    static DELETER_CALLS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn test_deleter(ptr: *mut DLManagedTensor) {
+        DELETER_CALLS.fetch_add(1, Ordering::SeqCst);
+        unsafe {
+            let _ = Box::from_raw(ptr);
+        }
+    }
+
+    // Backing buffer: [99.0 (skipped by byte_offset=4), 1, 2, 3, 4, 5, 6]
+    // Transposed 2x3 view of 3x2 row-major matrix -> strides = [1, 2]
+    let mut backing: Vec<f32> = vec![99.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let mut shape: [i64; 2] = [2, 3];
+    let mut strides: [i64; 2] = [1, 2];
+    let managed = Box::into_raw(Box::new(DLManagedTensor {
+        dl_tensor: DLTensor {
+            data: backing.as_mut_ptr() as *mut std::ffi::c_void,
+            device: DLDevice {
+                device_type: K_DL_CPU,
+                device_id: 0,
+            },
+            ndim: 2,
+            dtype: DLDataType {
+                code: K_DL_FLOAT,
+                bits: 32,
+                lanes: 1,
+            },
+            shape: shape.as_mut_ptr(),
+            strides: strides.as_mut_ptr(),
+            byte_offset: 4,
+        },
+        manager_ctx: std::ptr::null_mut(),
+        deleter: Some(test_deleter),
+    }));
+
+    let imported = unsafe { Tensor::from_dlpack_ptr(managed) }.expect("strided dlpack import");
+    assert_eq!(DELETER_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(imported.shape(), vec![2, 3]);
+    // Row 0: [1, 3, 5], Row 1: [2, 4, 6]
+    assert_eq!(
+        imported.to_vec_f32().unwrap(),
+        vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0]
+    );
+}

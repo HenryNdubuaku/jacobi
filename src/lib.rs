@@ -35,6 +35,10 @@ pub use ffi::{
     XlaFfiArgs, XlaFfiAttrs, XlaFfiBuffer, XlaFfiCallFrame, XlaFfiHandler, XlaFfiRets, custom_call,
     ffi_call, ffi_call_one, ffi_call_with_vjp, register_ffi_handler,
 };
+pub use io::dlpack::{
+    DLDataType, DLDevice, DLManagedTensor, DLTensor, DlPackCapsule, from_dlpack, from_dlpack_ptr,
+    to_dlpack,
+};
 pub use io::text::SentencePiece;
 #[cfg(feature = "hf")]
 pub use io::text::Tokenizer;
@@ -71,6 +75,7 @@ pub mod prelude {
     };
     #[cfg(feature = "hf")]
     pub use crate::hub;
+    pub use crate::io::dlpack::{DlPackCapsule, from_dlpack, to_dlpack};
     pub use crate::io::text::SentencePiece;
     #[cfg(feature = "hf")]
     pub use crate::io::text::Tokenizer;

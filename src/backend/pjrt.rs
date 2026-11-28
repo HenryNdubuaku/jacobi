@@ -531,6 +531,28 @@ struct PJRT_Buffer_ReadyEvent_Args {
     event: *mut PJRT_Event,
 }
 
+#[repr(C)]
+struct PJRT_Buffer_IncreaseExternalReferenceCount_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    buffer: *mut PJRT_Buffer,
+}
+
+#[repr(C)]
+struct PJRT_Buffer_DecreaseExternalReferenceCount_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    buffer: *mut PJRT_Buffer,
+}
+
+#[repr(C)]
+struct PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    buffer: *mut PJRT_Buffer,
+    device_memory_ptr: *mut c_void,
+}
+
 /// Prefix of `PJRT_Api` up through `PJRT_Buffer_ReadyEvent` (stable across all PJRT 0.x versions).
 /// Never copied by value — accessed only via `*const PJRT_Api` returned by `GetPjrtApi()`.
 #[repr(C)]
@@ -643,6 +665,22 @@ struct PJRT_Api {
     _buffer_is_on_cpu: *const c_void,
     PJRT_Buffer_ReadyEvent:
         Option<unsafe extern "C" fn(*mut PJRT_Buffer_ReadyEvent_Args) -> *mut PJRT_Error>,
+    _buffer_unsafe_pointer: *const c_void,
+    PJRT_Buffer_IncreaseExternalReferenceCount: Option<
+        unsafe extern "C" fn(
+            *mut PJRT_Buffer_IncreaseExternalReferenceCount_Args,
+        ) -> *mut PJRT_Error,
+    >,
+    PJRT_Buffer_DecreaseExternalReferenceCount: Option<
+        unsafe extern "C" fn(
+            *mut PJRT_Buffer_DecreaseExternalReferenceCount_Args,
+        ) -> *mut PJRT_Error,
+    >,
+    PJRT_Buffer_OpaqueDeviceMemoryDataPointer: Option<
+        unsafe extern "C" fn(
+            *mut PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args,
+        ) -> *mut PJRT_Error,
+    >,
 }
 
 /// Exact PJRT `STRUCT_SIZE` without trailing padding (`offset_of!(T, last) + size_of(last)`).
@@ -1786,6 +1824,81 @@ impl Buffer {
     pub fn duplicate(&self) -> Result<Buffer> {
         let idx = self.device_index().unwrap_or(0);
         self.copy_to_device(idx)
+    }
+
+    /// Acquire an external reference count and return the raw opaque device memory pointer
+    /// (zero-copy DLPack export). Must be paired with [`Buffer::release_external_ref`].
+    pub fn acquire_external_data_ptr(&self) -> Result<*mut c_void> {
+        self.await_ready()?;
+        unsafe {
+            let api = self.client.api();
+            let raw_api = api.raw();
+            let min_size =
+                std::mem::offset_of!(PJRT_Api, PJRT_Buffer_OpaqueDeviceMemoryDataPointer)
+                    + std::mem::size_of::<*const c_void>();
+            if raw_api.struct_size < min_size {
+                return Err(Error::msg(
+                    "PJRT plugin does not expose OpaqueDeviceMemoryDataPointer",
+                ));
+            }
+            let inc_fn = raw_api
+                .PJRT_Buffer_IncreaseExternalReferenceCount
+                .ok_or_else(|| {
+                    Error::msg("PJRT plugin missing PJRT_Buffer_IncreaseExternalReferenceCount")
+                })?;
+            let ptr_fn = raw_api
+                .PJRT_Buffer_OpaqueDeviceMemoryDataPointer
+                .ok_or_else(|| {
+                    Error::msg("PJRT plugin missing PJRT_Buffer_OpaqueDeviceMemoryDataPointer")
+                })?;
+            let mut inc_args = PJRT_Buffer_IncreaseExternalReferenceCount_Args {
+                struct_size: std::mem::size_of::<PJRT_Buffer_IncreaseExternalReferenceCount_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: self.ptr,
+            };
+            self.client.api().check_err(inc_fn(&mut inc_args))?;
+            let mut ptr_args = PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args {
+                struct_size: std::mem::size_of::<PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: self.ptr,
+                device_memory_ptr: ptr::null_mut(),
+            };
+            if let Err(e) = self.client.api().check_err(ptr_fn(&mut ptr_args)) {
+                let _ = self.release_external_ref();
+                return Err(e);
+            }
+            if ptr_args.device_memory_ptr.is_null() {
+                let _ = self.release_external_ref();
+                return Err(Error::msg(
+                    "PJRT_Buffer_OpaqueDeviceMemoryDataPointer returned null",
+                ));
+            }
+            Ok(ptr_args.device_memory_ptr)
+        }
+    }
+
+    /// Release an external reference previously acquired by [`Buffer::acquire_external_data_ptr`].
+    pub fn release_external_ref(&self) -> Result<()> {
+        unsafe {
+            let api = self.client.api();
+            let raw_api = api.raw();
+            let min_size =
+                std::mem::offset_of!(PJRT_Api, PJRT_Buffer_DecreaseExternalReferenceCount)
+                    + std::mem::size_of::<*const c_void>();
+            if raw_api.struct_size < min_size {
+                return Ok(());
+            }
+            if let Some(dec_fn) = raw_api.PJRT_Buffer_DecreaseExternalReferenceCount {
+                let mut args = PJRT_Buffer_DecreaseExternalReferenceCount_Args {
+                    struct_size: std::mem::size_of::<PJRT_Buffer_DecreaseExternalReferenceCount_Args>(
+                    ),
+                    extension_start: ptr::null_mut(),
+                    buffer: self.ptr,
+                };
+                self.client.api().check_err(dec_fn(&mut args))?;
+            }
+            Ok(())
+        }
     }
 
     pub fn to_host_bytes(&self) -> Result<(BufferType, Vec<usize>, Vec<u8>)> {
