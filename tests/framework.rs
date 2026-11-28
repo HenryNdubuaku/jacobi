@@ -2678,3 +2678,44 @@ fn precision_controls_einsum_in_adamw_mask_and_wsd() -> Result<()> {
     assert!((optim::wsd_schedule(1.0, 20, 4, 20, 4, 0.1) - 0.1).abs() < 1e-9);
     Ok(())
 }
+
+#[test]
+fn dynamic_kv_cache_fixed_shape_jit_donation_and_gqa() -> Result<()> {
+    init_cpu();
+    manual_seed(99);
+    let attn = MultiheadAttention::gqa(16, 4, 2);
+    let rope = RoPE::new(4, 32);
+    let x = Tensor::randn(&[1, 5, 16]);
+    let full = attn.forward_with_rope(&x, &rope, 0, Some(&nn::causal_mask(5)));
+
+    let attn_c = attn.clone();
+    let rope_c = rope.clone();
+    let decode_step = jit(move |(mut cache, tok, pos): (KvCache, Tensor, Tensor)| {
+        let out = attn_c.forward_with_dynamic_cache(&tok, Some(&rope_c), &mut cache, &pos, None);
+        (cache, out)
+    });
+
+    let mut cache = KvCache::new(1, 2, 16, 4);
+    let tok0 = x.slice_axis(1, 0, 1);
+    let pos0 = Tensor::scalar_i64(0);
+    let mlir = decode_step.mlir(&(cache.clone(), tok0, pos0))?;
+    assert!(
+        mlir.contains("tf.aliasing_output = 0 : i32")
+            && mlir.contains("tf.aliasing_output = 1 : i32")
+            && mlir.contains("stablehlo.dynamic_update_slice"),
+        "expected donated KV cache with dynamic_update_slice:\n{}",
+        mlir
+    );
+
+    let mut outs = Vec::new();
+    for t in 0..5 {
+        let tok = x.slice_axis(1, t, t + 1);
+        let out;
+        (cache, out) = decode_step.call((cache, tok, Tensor::scalar_i64(t as i64)))?;
+        outs.push(out);
+    }
+    let refs: Vec<&Tensor> = outs.iter().collect();
+    let streamed = Tensor::concat(&refs, 1);
+    assert_close(&streamed.to_vec_f32()?, &full.to_vec_f32()?, 1e-4);
+    Ok(())
+}

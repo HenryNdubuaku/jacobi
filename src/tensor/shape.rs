@@ -441,6 +441,96 @@ impl Tensor {
         })
     }
 
+    /// Update a slice of `self` in place (functionally) with `update` at dynamic scalar start indices
+    /// `starts` (one scalar per axis of `self`). Lowers to `stablehlo.dynamic_update_slice` so XLA
+    /// can donate `self`'s buffer in place across `jit` calls (ideal for fixed-shape KV caches).
+    pub fn dynamic_update_slice(&self, update: &Tensor, starts: &[&Tensor]) -> Self {
+        let mut all = Vec::with_capacity(2 + starts.len());
+        all.push(self);
+        all.push(update);
+        all.extend_from_slice(starts);
+        let eng = match find_engine(&all) {
+            Ok(e) => e,
+            Err(e) => return Self::from_error(e),
+        };
+        trace_or_eager(eng.as_ref(), |tr| {
+            let base = tr.lift(self)?;
+            let upd = tr.lift(update)?;
+            let bper = per_shape(&base);
+            let uper = per_shape(&upd);
+            if uper.len() != bper.len() {
+                return Err(Error::msg(format!(
+                    "dynamic_update_slice rank mismatch: base {:?} vs update {:?}",
+                    bper, uper
+                )));
+            }
+            if starts.len() != bper.len() {
+                return Err(Error::msg(format!(
+                    "dynamic_update_slice expects {} start indices for shape {:?}, got {}",
+                    bper.len(),
+                    bper,
+                    starts.len()
+                )));
+            }
+            for (d, (&bs, &us)) in bper.iter().zip(&uper).enumerate() {
+                if us > bs {
+                    return Err(Error::msg(format!(
+                        "dynamic_update_slice update dim {} ({}) exceeds base dim ({})",
+                        d, us, bs
+                    )));
+                }
+            }
+            if base.bdims != 0 || upd.bdims != 0 {
+                return Err(Error::msg(
+                    "dynamic_update_slice inside vmap isn't supported yet",
+                ));
+            }
+            let upd_val = if upd.val.dtype != base.val.dtype {
+                tr.graph.convert(&upd.val, base.val.dtype)
+            } else {
+                upd.val.clone()
+            };
+            let mut ins = Vec::with_capacity(2 + starts.len());
+            ins.push(base.val.id);
+            ins.push(upd_val.id);
+            for s in starts {
+                let sv = tr.lift(s)?;
+                if !per_shape(&sv).is_empty() || sv.bdims != 0 {
+                    return Err(Error::msg(format!(
+                        "dynamic_update_slice start index must be scalar, got shape {:?}",
+                        per_shape(&sv)
+                    )));
+                }
+                let s_i64 = tr.graph.convert(&sv.val, Dtype::I64);
+                ins.push(s_i64.id);
+            }
+            let val = tr.graph.emit(
+                OpKind::DynUpdateSlice,
+                ins,
+                base.val.shape.clone(),
+                base.val.dtype,
+            );
+            Ok(BVal { val, bdims: 0 })
+        })
+    }
+
+    /// Update a slice of `self` along a single `axis` at dynamic scalar offset `start` (zeros on all other axes).
+    pub fn dynamic_update_slice_axis(&self, update: &Tensor, axis: usize, start: &Tensor) -> Self {
+        let rank = self.ndim();
+        if axis >= rank {
+            return Self::from_error(Error::msg(format!(
+                "dynamic_update_slice_axis {} out of range for shape {:?}",
+                axis,
+                self.shape()
+            )));
+        }
+        let zero = Self::constant(0.0, Dtype::I64);
+        let starts: Vec<&Tensor> = (0..rank)
+            .map(|d| if d == axis { start } else { &zero })
+            .collect();
+        self.dynamic_update_slice(update, &starts)
+    }
+
     /// Create an `n x n` `f32` identity matrix.
     pub fn eye(n: usize) -> Self {
         if n == 0 {

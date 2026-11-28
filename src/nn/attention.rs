@@ -1,10 +1,10 @@
 use jacobi_macros::module;
 
-use super::{Linear, scaled_dot_product_attention};
+use super::{Linear, kv_cache_mask, scaled_dot_product_attention};
 use crate::error::Error;
 use crate::ir::graph::Dtype;
 use crate::rng::{InitRng, with_default_rng};
-use crate::tensor::Tensor;
+use crate::tensor::{Tensor, einsum_in};
 
 /// Rotary Position Embeddings (RoPE, NeoX / Llama half-split convention).
 ///
@@ -193,6 +193,31 @@ impl KvCache {
         )
     }
 
+    /// Write `k_new` and `v_new` (`[batch, num_kv_heads, step_len, head_dim]`) at dynamic scalar
+    /// sequence position `pos` using `stablehlo.dynamic_update_slice`, returning the full
+    /// fixed-shape `(self.k, self.v)` buffers (`[batch, num_kv_heads, max_seq_len, head_dim]`).
+    ///
+    /// Keeps shapes static across every decode step so `jit` compiles one executable and donates
+    /// `self.k` and `self.v` in place via `tf.aliasing_output`.
+    pub fn update_dynamic(
+        &mut self,
+        k_new: &Tensor,
+        v_new: &Tensor,
+        pos: &Tensor,
+    ) -> (Tensor, Tensor) {
+        let kshape = k_new.shape();
+        if kshape.len() != 4 {
+            let err = Error::msg(format!(
+                "KvCache::update_dynamic expects 4D [B, H_kv, T, D], got {:?}",
+                kshape
+            ));
+            return (Tensor::from_error(err.clone()), Tensor::from_error(err));
+        }
+        self.k = self.k.dynamic_update_slice_axis(k_new, 2, pos);
+        self.v = self.v.dynamic_update_slice_axis(v_new, 2, pos);
+        (self.k.clone(), self.v.clone())
+    }
+
     /// Clear cached keys and values and reset sequence position to `0`.
     pub fn reset(&mut self) {
         self.k = self.k.zeros_like();
@@ -307,6 +332,60 @@ impl MultiheadAttention {
         self.attend(x, rope, offset, Some(cache), mask)
     }
 
+    /// Fixed-shape dynamic-position self-attention for single-graph `jit` decoding with in-place
+    /// [`KvCache`] buffer donation. When `mask` is `None`, applies [`kv_cache_mask`] automatically.
+    pub fn forward_with_dynamic_cache(
+        &self,
+        x: &Tensor,
+        rope: Option<&RoPE>,
+        cache: &mut KvCache,
+        pos: &Tensor,
+        mask: Option<&Tensor>,
+    ) -> Tensor {
+        let shape = x.shape();
+        if shape.len() != 3 {
+            return Tensor::from_error(Error::msg(format!(
+                "MultiheadAttention expects 3D [batch, seq_len, embed_dim], got {:?}",
+                shape
+            )));
+        }
+        let (batch, seq_len, embed_dim) = (shape[0], shape[1], shape[2]);
+        let mut q = self
+            .q_proj
+            .forward(x)
+            .reshape(&[batch, seq_len, self.num_heads, self.head_dim])
+            .permute(&[0, 2, 1, 3]);
+        let mut k = self
+            .k_proj
+            .forward(x)
+            .reshape(&[batch, seq_len, self.num_kv_heads, self.head_dim])
+            .permute(&[0, 2, 1, 3]);
+        let v = self
+            .v_proj
+            .forward(x)
+            .reshape(&[batch, seq_len, self.num_kv_heads, self.head_dim])
+            .permute(&[0, 2, 1, 3]);
+
+        if let Some(r) = rope {
+            q = r.apply_dynamic(&q, pos);
+            k = r.apply_dynamic(&k, pos);
+        }
+
+        let (kc, vc) = cache.update_dynamic(&k, &v, pos);
+        let auto_mask;
+        let eff_mask = match mask {
+            Some(m) => Some(m),
+            None => {
+                auto_mask = kv_cache_mask(cache.max_seq_len, seq_len, pos);
+                Some(&auto_mask)
+            }
+        };
+        let ctx = gqa_sdpa(&q, &kc, &vc, self.num_heads, self.num_kv_heads, eff_mask)
+            .permute(&[0, 2, 1, 3])
+            .reshape(&[batch, seq_len, embed_dim]);
+        self.out_proj.forward(&ctx)
+    }
+
     fn attend(
         &self,
         x: &Tensor,
@@ -350,24 +429,63 @@ impl MultiheadAttention {
             v = vc;
         }
 
-        let n_rep = self.num_heads / self.num_kv_heads;
-        let k = repeat_kv(&k, n_rep);
-        let v = repeat_kv(&v, n_rep);
-
-        let ctx = scaled_dot_product_attention(&q, &k, &v, mask)
+        let ctx = gqa_sdpa(&q, &k, &v, self.num_heads, self.num_kv_heads, mask)
             .permute(&[0, 2, 1, 3])
             .reshape(&[batch, seq_len, embed_dim]);
         self.out_proj.forward(&ctx)
     }
 }
 
-fn repeat_kv(x: &Tensor, n_rep: usize) -> Tensor {
-    if n_rep == 1 {
-        return x.clone();
+/// Zero-copy GQA/MQA scaled dot-product attention avoiding `n_rep`-fold KV cache duplication.
+fn gqa_sdpa(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    num_heads: usize,
+    num_kv_heads: usize,
+    mask: Option<&Tensor>,
+) -> Tensor {
+    if num_heads == num_kv_heads {
+        return scaled_dot_product_attention(q, k, v, mask);
     }
-    let s = x.shape();
-    let (b, h_kv, t, d) = (s[0], s[1], s[2], s[3]);
-    x.reshape(&[b, h_kv, 1, t, d])
-        .broadcast_to(&[b, h_kv, n_rep, t, d])
-        .reshape(&[b, h_kv * n_rep, t, d])
+    let orig_dtype = q.dtype();
+    let qs = q.shape();
+    let (b, _, t_q, d) = (qs[0], qs[1], qs[2], qs[3]);
+    let n_rep = num_heads / num_kv_heads;
+    let q5 = q.reshape(&[b, num_kv_heads, n_rep, t_q, d]);
+    let scale = 1.0 / (d as f64).sqrt();
+    let mut scores = if orig_dtype.is_low_precision() {
+        einsum_in("bhgqd,bhkd->bhgqk", &[&q5, k], Dtype::F32) * scale
+    } else {
+        einsum_in("bhgqd,bhkd->bhgqk", &[&q5, k], orig_dtype) * scale
+    };
+    if let Some(m) = mask {
+        let m_adj = if m.ndim() == 4 {
+            let ms = m.shape();
+            if ms[1] == num_heads {
+                m.reshape(&[ms[0], num_kv_heads, n_rep, ms[2], ms[3]])
+            } else {
+                m.unsqueeze(2)
+            }
+        } else {
+            m.clone()
+        };
+        let m_cast = if m_adj.dtype() != scores.dtype() {
+            m_adj.to_dtype(scores.dtype())
+        } else {
+            m_adj
+        };
+        scores = scores + m_cast;
+    }
+    let probs = scores.softmax();
+    let out5 = if orig_dtype.is_low_precision() {
+        einsum_in(
+            "bhgqk,bhkd->bhgqd",
+            &[&probs.to_dtype(orig_dtype), v],
+            orig_dtype,
+        )
+    } else {
+        einsum_in("bhgqk,bhkd->bhgqd", &[&probs, v], orig_dtype)
+    };
+    out5.reshape(&[b, num_heads, t_q, d])
 }

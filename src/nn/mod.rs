@@ -346,6 +346,18 @@ pub fn causal_mask(seq_len: usize) -> Tensor {
     rows.ge(&cols).where_scalars(0.0, -1e9)
 }
 
+/// Dynamic additive causal attention mask `[1, 1, step_len, max_seq_len]` for fixed-shape
+/// [`KvCache`] prefill or 1-token decode starting at runtime scalar position `pos`.
+///
+/// Query position `q` (`0..step_len`) attends to cached key positions `k <= pos + q` (`0.0`)
+/// and masks future/unfilled positions `k > pos + q` (`-1e9`).
+pub fn kv_cache_mask(max_seq_len: usize, step_len: usize, pos: &Tensor) -> Tensor {
+    let q_pos =
+        Tensor::arange(0.0, step_len as f64, 1.0).reshape(&[1, 1, step_len, 1]) + &pos.to_f32();
+    let k_pos = Tensor::arange(0.0, max_seq_len as f64, 1.0).reshape(&[1, 1, 1, max_seq_len]);
+    k_pos.le(&q_pos).where_scalars(0.0, -1e9)
+}
+
 /// Per-tensor dynamically scaled FP8 (`f8E4M3FN`) matrix multiplication with `f32` accumulation.
 ///
 /// Scales `x` and `w` into the full `f8E4M3FN` dynamic range (`±448`), executes a native
