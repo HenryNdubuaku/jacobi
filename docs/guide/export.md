@@ -42,7 +42,7 @@ Serve any exported `.mlir` model over HTTP JSON with `io::serve::serve_mlir`.
 ```rust
 use jacobi::io::serve;
 
-serve::serve_mlir("model.mlir", "127.0.0.1:8080")?;
+serve::serve_mlir("model.mlir", 8080)?;
 ```
 
 Send inference requests to `POST /predict` with a JSON body containing `"inputs"` arrays and shapes, or check readiness at `GET /health`.

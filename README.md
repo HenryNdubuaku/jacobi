@@ -121,4 +121,4 @@ Interactive Jupyter notebooks for VS Code and JupyterLab are in [`notebooks/`](n
 cargo test --workspace -- --test-threads=1
 ```
 
-Read the [documentation](https://henryndubuaku.github.io/jacobi/) or browse the [examples](https://henryndubuaku.github.io/jacobi/examples/).
+Read the [documentation](https://henryndubuaku.github.io/jacobi/), browse the [examples](https://henryndubuaku.github.io/jacobi/examples/), or point coding agents at [llms.txt](https://henryndubuaku.github.io/jacobi/llms.txt) and [llms-full.txt](https://henryndubuaku.github.io/jacobi/llms-full.txt).

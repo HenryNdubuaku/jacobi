@@ -23,6 +23,13 @@ Jacobi publishes complete generated Rustdoc alongside this guide. Use the module
 | `jacobi::io` | `safetensors`, `onnx`, `export`, `serve`, `text`, `npy`, `image`, `audio`, `table`, `plot` | [`jacobi::io`](https://henryndubuaku.github.io/jacobi/api/jacobi/io/index.html) |
 | `jacobi::error` | `Error` and `Result<T>` | [`jacobi::error`](https://henryndubuaku.github.io/jacobi/api/jacobi/error/index.html) |
 
+## LLM and Coding Agent Reference
+
+Point coding agents directly to the plain-text references below so they use exact Jacobi signatures.
+
+- [`llms.txt`](https://henryndubuaku.github.io/jacobi/llms.txt) is a compact index and pitfall checklist.
+- [`llms-full.txt`](https://henryndubuaku.github.io/jacobi/llms-full.txt) contains every public signature and canonical pattern in one file.
+
 ## Building Rustdoc Locally
 
 ```sh

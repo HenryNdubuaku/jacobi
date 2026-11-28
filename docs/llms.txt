@@ -1,0 +1,38 @@
+# Jacobi
+
+> A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs. Zero C++ build tools, `protoc`, or `libclang` required.
+
+Full single-file API reference for LLMs and coding agents:
+- [llms-full.txt](https://henryndubuaku.github.io/jacobi/llms-full.txt)
+
+## Critical Rules (Avoid PyTorch / Burn / Candle Hallucinations)
+
+1. Always import `use jacobi::prelude::*;`.
+2. Mark model structs with `#[module]`. It derives `Clone` and `Module` automatically. Primitive config fields (`usize`, `f64`, `bool`, `String`, arrays, tuples) pass through automatically with no skip attributes needed.
+3. Convolutions (`Conv1d`, `Conv2d`, `Conv3d`) use channels-last layout (`NLC`, `NHWC`, `NDHWC`) and PyTorch constructor argument order (`Conv2d::new(in_channels, out_channels, kernel_size)`).
+4. Optimizers are stateful and separate from the model (`let mut opt = AdamW::new(&model, 1e-3); opt.step(&mut model, &grads);`). Do NOT call `loss.backward()` or `opt.zero_grad()`.
+5. `jit` takes a single `Module` argument (pass tuples for multiple inputs like `jit(move |(mut m, mut o): (Net, AdamW<Net>)| { ... (m, o, loss) })`) and runs with `.call((model, opt))?` or `.call_async(...)?.wait()?`.
+6. Math ops on `Tensor` never panic mid-expression. Errors propagate lazily and return `jacobi::Result` when calling `.item()?`, `.to_vec_f32()?`, `.to_host()?`, or `jit.call(...)?`.
+7. RNG is implicit on device (`manual_seed(42)`, `Tensor::rand`, `Tensor::randn`, `Tensor::randint`, `Tensor::randperm`, `nn::dropout`, `logits.sample()`). Do NOT pass manual RNG keys unless using `jacobi::rng::Key`.
+8. `t.pow(&other)` takes `&Tensor`. Use `t.powf(2.0)` for scalar exponents. Scalar arithmetic uses `f64` (`&x * 2.0 + 1.0`).
+9. Slicing and indexing methods are `t.index(-1)` (static axis-0 row), `t.slice_axis(axis, start, end)` (NOT `.slice(...)`), `t.dynamic_slice(&start, size)`, `t.take(&ids)`, `t.gather(axis, &indices)`, and `t.scatter_add(axis, &indices, &updates)`.
+10. `for_loop` and `scan` inside `grad(...)` automatically use compiled checkpointed reverse-mode `stablehlo.while` loops without unrolling.
+11. `BatchNorm2d` is functional (`forward_train` returns `(y, BatchNormStats)`, `apply_stats(stats)`, `forward_eval`, or mutable convenience `forward_mut(&mut self, x, training)`).
+12. `io::serve::serve_mlir(path, port)` takes a `u16` port (for example `8080`), not a `"host:port"` string.
+
+## Documentation Pages
+
+- [Home](https://henryndubuaku.github.io/jacobi/)
+- [Getting Started](https://henryndubuaku.github.io/jacobi/getting-started/)
+- [Notebooks](https://henryndubuaku.github.io/jacobi/guide/notebooks/)
+- [Hardware Backends](https://henryndubuaku.github.io/jacobi/guide/backends/)
+- [Tensors and Randomness](https://henryndubuaku.github.io/jacobi/guide/tensors/)
+- [Transforms](https://henryndubuaku.github.io/jacobi/guide/transforms/)
+- [Models and Optimizers](https://henryndubuaku.github.io/jacobi/guide/models/)
+- [Mixed Precision](https://henryndubuaku.github.io/jacobi/guide/precision/)
+- [Hugging Face](https://henryndubuaku.github.io/jacobi/guide/huggingface/)
+- [Export and Serving](https://henryndubuaku.github.io/jacobi/guide/export/)
+- [Data Formats and Plotting](https://henryndubuaku.github.io/jacobi/guide/io/)
+- [Examples](https://henryndubuaku.github.io/jacobi/examples/)
+- [API Reference](https://henryndubuaku.github.io/jacobi/api-reference/)
+- [Rustdoc](https://henryndubuaku.github.io/jacobi/api/jacobi/)
