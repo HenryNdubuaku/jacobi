@@ -44,14 +44,16 @@ pub use rng::{
     randperm, sample_top_k, sample_top_p, set_seed, truncated_normal,
 };
 pub use runtime::{
-    Backend, DataLoader, Dataset, Engine, EngineConfig, HostData, HostTensor, Prefetcher,
-    backend_name, default_engine, installed_accelerator, set_engine, use_backend,
+    Backend, DataLoader, Dataset, DeviceInfo, Engine, EngineConfig, HostData, HostTensor,
+    Prefetcher, backend_name, default_engine, devices, installed_accelerator, num_devices,
+    set_engine, use_backend,
 };
 pub use tensor::{Tensor, einsum, einsum_in};
 pub use transform::{
-    JitFn, PendingCall, TensorSpec, checkpoint, cond, custom_vjp, eval, eval_shape, for_loop, grad,
-    hvp, jacfwd, jacobian, jit, jit_autocast, jit_on, jvp, remat, scan, switch, value_and_grad,
-    vmap, while_loop,
+    JitFn, PendingCall, PmapFn, TensorSpec, all_gather, checkpoint, cond, custom_vjp, eval,
+    eval_shape, for_loop, gather_shards, grad, hvp, jacfwd, jacobian, jit, jit_autocast, jit_on,
+    jvp, pmap, pmap_on, pmax, pmean, pmin, psum, remat, replica_id, replicate, replicate_n, scan,
+    shard_batch, shard_batch_n, switch, unreplicate, value_and_grad, vmap, while_loop,
 };
 
 pub mod prelude {
@@ -75,13 +77,16 @@ pub mod prelude {
         randn, randperm, sample_top_k, sample_top_p, set_seed, truncated_normal,
     };
     pub use crate::runtime::{
-        Backend, DataLoader, Dataset, HostTensor, Prefetcher, backend_name, use_backend,
+        Backend, DataLoader, Dataset, DeviceInfo, HostTensor, Prefetcher, backend_name, devices,
+        num_devices, use_backend,
     };
     pub use crate::tensor::{Tensor, einsum, einsum_in};
     pub use crate::transform::{
-        JitFn, PendingCall, TensorSpec, checkpoint, cond, custom_vjp, eval, eval_shape, for_loop,
-        grad, hvp, jacfwd, jacobian, jit, jit_autocast, jvp, remat, scan, switch, value_and_grad,
-        vmap, while_loop,
+        JitFn, PendingCall, PmapFn, TensorSpec, all_gather, checkpoint, cond, custom_vjp, eval,
+        eval_shape, for_loop, gather_shards, grad, hvp, jacfwd, jacobian, jit, jit_autocast,
+        jit_on, jvp, pmap, pmap_on, pmax, pmean, pmin, psum, remat, replica_id, replicate,
+        replicate_n, scan, shard_batch, shard_batch_n, switch, unreplicate, value_and_grad, vmap,
+        while_loop,
     };
     pub use jacobi_macros::module;
 }

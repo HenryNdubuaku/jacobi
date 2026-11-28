@@ -457,7 +457,123 @@ impl Graph {
             | OpKind::StopGrad
             | OpKind::Constant(_)
             | OpKind::DenseConst(_)
-            | OpKind::Compare(_) => Ok(vec![]),
+            | OpKind::Compare(_)
+            | OpKind::ReplicaId { .. } => Ok(vec![]),
+            OpKind::AllReduce {
+                reducer,
+                replica_groups,
+                channel_id,
+            } => {
+                if reducer != "add" {
+                    return Err(Error::msg(format!(
+                        "VJP through all_reduce({}) isn't supported yet",
+                        reducer
+                    )));
+                }
+                let next_ch = channel_id.map(|c| c + 100_000);
+                let dx = self.emit(
+                    OpKind::AllReduce {
+                        reducer: "add".to_string(),
+                        replica_groups: replica_groups.clone(),
+                        channel_id: next_ch,
+                    },
+                    vec![g.id],
+                    ins[0].shape.clone(),
+                    g.dtype,
+                );
+                Ok(vec![(ins[0].id, dx)])
+            }
+            OpKind::AllGather {
+                dim,
+                replica_groups,
+                channel_id,
+            } => {
+                // VJP of all_gather(x, dim): all_reduce_sum(g) then slice own shard along `dim`.
+                let group_size = replica_groups.first().map(|r| r.len()).unwrap_or(1);
+                if group_size <= 1 {
+                    return Ok(vec![(ins[0].id, g.clone())]);
+                }
+                let next_ch = channel_id.map(|c| c + 100_000);
+                let g_sum = self.emit(
+                    OpKind::AllReduce {
+                        reducer: "add".to_string(),
+                        replica_groups: replica_groups.clone(),
+                        channel_id: next_ch,
+                    },
+                    vec![g.id],
+                    g.shape.clone(),
+                    g.dtype,
+                );
+                // Map device replica/partition id to its local index within its replica_group.
+                let total_devs =
+                    replica_groups.iter().flatten().copied().max().unwrap_or(0) as usize + 1;
+                let mut rank_map = vec![0.0f64; total_devs];
+                for grp in replica_groups {
+                    for (local_pos, &dev_id) in grp.iter().enumerate() {
+                        if (dev_id as usize) < total_devs {
+                            rank_map[dev_id as usize] = local_pos as f64;
+                        }
+                    }
+                }
+                let rid = self.emit(
+                    OpKind::ReplicaId {
+                        is_partition: channel_id.is_some(),
+                    },
+                    vec![],
+                    vec![],
+                    Dtype::U32,
+                );
+                let rid_i64 = self.convert(&rid, Dtype::I64);
+                let rid_1d = self.reshape(&rid_i64, vec![1]);
+                let table = self.emit(
+                    OpKind::DenseConst(rank_map),
+                    vec![],
+                    vec![total_devs],
+                    Dtype::I64,
+                );
+                let local_pos = self.emit(
+                    OpKind::Gather(1),
+                    vec![table.id, rid_1d.id],
+                    vec![1],
+                    Dtype::I64,
+                );
+                // Reshape dim into [group_size, local_dim], move group_size to axis 0, gather local_pos.
+                let local_dim = ins[0].shape[*dim];
+                let mut split_shape = Vec::with_capacity(g.shape.len() + 1);
+                split_shape.extend_from_slice(&g.shape[..*dim]);
+                split_shape.push(group_size);
+                split_shape.push(local_dim);
+                split_shape.extend_from_slice(&g.shape[*dim + 1..]);
+                let split = self.reshape(&g_sum, split_shape.clone());
+
+                let mut perm = vec![*dim];
+                for d in 0..split_shape.len() {
+                    if d != *dim {
+                        perm.push(d);
+                    }
+                }
+                let tr_shape: Vec<usize> = perm.iter().map(|&d| split_shape[d]).collect();
+                let transposed = if *dim == 0 {
+                    split
+                } else {
+                    self.emit(
+                        OpKind::Transpose(perm),
+                        vec![split.id],
+                        tr_shape.clone(),
+                        g.dtype,
+                    )
+                };
+                let mut gathered_shape = vec![1];
+                gathered_shape.extend_from_slice(&ins[0].shape);
+                let gathered = self.emit(
+                    OpKind::Gather(1),
+                    vec![transposed.id, local_pos.id],
+                    gathered_shape,
+                    g.dtype,
+                );
+                let dx = self.reshape(&gathered, ins[0].shape.clone());
+                Ok(vec![(ins[0].id, dx)])
+            }
             OpKind::While { .. } => Err(Error::msg(
                 "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",
             )),

@@ -60,9 +60,56 @@ impl Graph {
             | OpKind::DenseConst(_)
             | OpKind::StopGrad
             | OpKind::Compare(_)
+            | OpKind::ReplicaId { .. }
             | OpKind::TopK { .. }
             | OpKind::Remat { .. }
             | OpKind::CustomVjp { .. } => Ok(None),
+
+            OpKind::AllReduce {
+                reducer,
+                replica_groups,
+                channel_id,
+            } => {
+                let Some(da) = tan.get(&node.inputs[0]).cloned() else {
+                    return Ok(None);
+                };
+                if reducer != "add" {
+                    return Err(Error::msg(format!(
+                        "jvp does not support all_reduce({}) yet",
+                        reducer
+                    )));
+                }
+                Ok(Some(self.emit(
+                    OpKind::AllReduce {
+                        reducer: "add".to_string(),
+                        replica_groups: replica_groups.clone(),
+                        channel_id: channel_id.map(|c| c + 200_000),
+                    },
+                    vec![da.id],
+                    out.shape,
+                    out.dtype,
+                )))
+            }
+
+            OpKind::AllGather {
+                dim,
+                replica_groups,
+                channel_id,
+            } => {
+                let Some(da) = tan.get(&node.inputs[0]).cloned() else {
+                    return Ok(None);
+                };
+                Ok(Some(self.emit(
+                    OpKind::AllGather {
+                        dim: *dim,
+                        replica_groups: replica_groups.clone(),
+                        channel_id: channel_id.map(|c| c + 200_000),
+                    },
+                    vec![da.id],
+                    out.shape,
+                    out.dtype,
+                )))
+            }
 
             OpKind::Barrier | OpKind::OptBarrier => Ok(tan.get(&node.inputs[0]).cloned()),
 

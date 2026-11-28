@@ -16,6 +16,51 @@ pub struct LoopRngFrame {
     pub iter_arg: Option<Val>,
 }
 
+/// Active multi-device collective topology attached to a traced `pmap` or `shard_map` scope.
+#[derive(Debug, Clone)]
+pub struct CollectiveContext {
+    pub num_devices: usize,
+    pub is_spmd: bool,
+    pub default_groups: Vec<Vec<i64>>,
+    pub axis_groups: HashMap<String, Vec<Vec<i64>>>,
+    pub next_channel_id: i64,
+}
+
+impl CollectiveContext {
+    pub fn pmap(num_devices: usize) -> Self {
+        let group: Vec<i64> = (0..num_devices as i64).collect();
+        Self {
+            num_devices,
+            is_spmd: false,
+            default_groups: vec![group],
+            axis_groups: HashMap::new(),
+            next_channel_id: 1,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn spmd(num_devices: usize, axis_groups: HashMap<String, Vec<Vec<i64>>>) -> Self {
+        let group: Vec<i64> = (0..num_devices as i64).collect();
+        Self {
+            num_devices,
+            is_spmd: true,
+            default_groups: vec![group],
+            axis_groups,
+            next_channel_id: 1,
+        }
+    }
+
+    pub fn alloc_channel_id(&mut self) -> Option<i64> {
+        if self.is_spmd {
+            let cid = self.next_channel_id;
+            self.next_channel_id += 1;
+            Some(cid)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct ActiveTrace {
     pub trace_id: u64,
     pub graph: Graph,
@@ -28,6 +73,7 @@ pub struct ActiveTrace {
     pub rng_param_id: Option<usize>,
     pub rng_current: Option<Val>,
     pub loop_rng_stack: Vec<LoopRngFrame>,
+    pub collective: Option<CollectiveContext>,
     pub error: Option<Error>,
 }
 
@@ -45,6 +91,7 @@ impl ActiveTrace {
             rng_param_id: None,
             rng_current: None,
             loop_rng_stack: Vec::new(),
+            collective: None,
             error: None,
         }
     }

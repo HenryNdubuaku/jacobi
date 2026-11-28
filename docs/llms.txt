@@ -107,6 +107,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `while_loop(init, |state| cond, |state| next_state) -> S`
 - `cond(&pred, &operand, |x| on_true, |x| on_false) -> O` (`stablehlo.if`, differentiable, `vmap`-safe)
 - `switch(&index, &operand, &[&b0, &b1, ...]) -> O` (`stablehlo.case`, differentiable)
+- Multi-device `pmap(func) -> PmapFn<I, O, F>` (`.num_devices(n)`, `.donate(bool)`, `.autocast(dt)`, `.call(per_device_inputs: Vec<I>)?`, `.mlir(&example)?`), `pmap_on(&engine, func)`, `devices()`, `num_devices()`, `Tensor::device_index()`, `Tensor::to_device(idx)`, `replicate(&m)`, `replicate_n(&m, n)`, `unreplicate(&replicas)`, `shard_batch(&x)`, `shard_batch_n(&x, n)`, `gather_shards(&shards)`, collectives `psum(&x)`, `pmean(&x)`, `pmax(&x)`, `pmin(&x)`, `all_gather(&t, axis)`, `replica_id()`
 
 ## 6. Modules, Layers (`jacobi::nn`), and Optimizers (`jacobi::optim`)
 

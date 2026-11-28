@@ -107,6 +107,36 @@ impl Tensor {
         }
     }
 
+    /// Return the addressable PJRT device index on which this concrete tensor currently resides.
+    pub fn device_index(&self) -> Result<usize> {
+        match &self.inner {
+            TensorInner::Concrete(c) => c.buffer.device_index(),
+            TensorInner::Traced(_) => Err(Error::msg(
+                "device_index() is only available on concrete tensors outside jit/pmap",
+            )),
+            TensorInner::Error(e) => Err(e.clone()),
+        }
+    }
+
+    /// Copy this concrete tensor onto addressable PJRT device `device_idx`.
+    pub fn to_device(&self, device_idx: usize) -> Result<Tensor> {
+        match &self.inner {
+            TensorInner::Concrete(c) => {
+                let buf = c.engine.copy_to_device(&c.buffer, device_idx)?;
+                Ok(Self::from_device_buffer(
+                    c.engine.clone(),
+                    buf,
+                    c.shape.clone(),
+                    c.dtype,
+                ))
+            }
+            TensorInner::Traced(_) => Err(Error::msg(
+                "to_device() cannot be called on a traced tensor inside jit/pmap",
+            )),
+            TensorInner::Error(e) => Err(e.clone()),
+        }
+    }
+
     pub(crate) fn take_or_duplicate_buffer(self, engine: &Engine) -> Result<Buffer> {
         match self.inner {
             TensorInner::Concrete(c) => {

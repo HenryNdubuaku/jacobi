@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
+pub use crate::backend::pjrt::DeviceInfo;
 pub use crate::backend::setup::installed_accelerator;
 use crate::error::{Error, Result};
 use crate::ir::graph::Dtype;
@@ -125,6 +126,16 @@ pub fn set_engine(engine: Engine) {
 /// Return the name of the active default backend (initializing it if needed).
 pub fn backend_name() -> Result<String> {
     Ok(default_engine()?.backend_name().to_string())
+}
+
+/// List all addressable PJRT devices on the active default backend.
+pub fn devices() -> Result<Vec<DeviceInfo>> {
+    default_engine()?.devices()
+}
+
+/// Return the number of addressable PJRT devices on the active default backend.
+pub fn num_devices() -> Result<usize> {
+    default_engine()?.num_devices()
 }
 
 struct EngineInner {
@@ -324,13 +335,37 @@ impl Engine {
         self.inner.plugin_path.contains("metal")
     }
 
+    /// List all addressable PJRT devices managed by this engine.
+    pub fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        self.inner.client.borrow().devices()
+    }
+
+    /// Return the number of addressable PJRT devices managed by this engine.
+    pub fn num_devices(&self) -> Result<usize> {
+        self.inner.client.borrow().num_devices()
+    }
+
     pub fn compile(&self, mlir: &str) -> Result<Rc<LoadedExecutable>> {
+        self.compile_with_options(mlir, 1, 1, false)
+    }
+
+    /// Compile a StableHLO MLIR module with explicit replica, partition, and SPMD options.
+    pub fn compile_with_options(
+        &self,
+        mlir: &str,
+        num_replicas: usize,
+        num_partitions: usize,
+        use_spmd: bool,
+    ) -> Result<Rc<LoadedExecutable>> {
         let flags = std::env::var("XLA_FLAGS").unwrap_or_default();
         let keyed = format!(
-            "{}\n{:?}\n{}\n{}",
+            "{}\n{:?}\n{}\nr={}p={}s={}\n{}",
             self.inner.plugin_path,
             self.inner.api.version(),
             flags,
+            num_replicas,
+            num_partitions,
+            use_spmd as u8,
             mlir
         );
         let hash = fnv64(keyed.as_bytes());
@@ -366,16 +401,31 @@ impl Engine {
             let _ = fs::remove_file(&path);
 
             let client = self.inner.client.borrow().clone();
-            let mut built = client.compile_mlir(owned.as_bytes());
+            let mut built = client.compile_mlir_with_options(
+                owned.as_bytes(),
+                num_replicas,
+                num_partitions,
+                use_spmd,
+            );
             for _ in 0..2 {
                 if built.is_ok() {
                     break;
                 }
-                built = client.compile_mlir(owned.as_bytes());
+                built = client.compile_mlir_with_options(
+                    owned.as_bytes(),
+                    num_replicas,
+                    num_partitions,
+                    use_spmd,
+                );
             }
             if built.is_err() {
                 if let Ok(fresh) = self.inner.api.create_client() {
-                    let retry = fresh.compile_mlir(owned.as_bytes());
+                    let retry = fresh.compile_mlir_with_options(
+                        owned.as_bytes(),
+                        num_replicas,
+                        num_partitions,
+                        use_spmd,
+                    );
                     if retry.is_ok() {
                         self.inner.exec_cache.borrow_mut().clear();
                         *self.inner.client.borrow_mut() = fresh;
@@ -387,7 +437,7 @@ impl Engine {
         } else {
             let client = self.inner.client.borrow().clone();
             client
-                .compile_mlir(mlir.as_bytes())
+                .compile_mlir_with_options(mlir.as_bytes(), num_replicas, num_partitions, use_spmd)
                 .map_err(|e| Error::msg(format!("XLA compilation failed: {}", e)))?
         };
 
@@ -401,6 +451,10 @@ impl Engine {
     }
 
     pub fn upload(&self, host: &HostTensor) -> Result<Buffer> {
+        self.upload_on_device(host, 0)
+    }
+
+    pub fn upload_on_device(&self, host: &HostTensor, device_idx: usize) -> Result<Buffer> {
         let dims: Vec<i64> = host.shape().iter().map(|&d| d as i64).collect();
         let client = self.inner.client.borrow().clone();
         let (ty, bytes) = match host.data() {
@@ -415,18 +469,28 @@ impl Engine {
             HostData::Bool(v) => {
                 let raw: Vec<u8> = v.iter().map(|&b| b as u8).collect();
                 return client
-                    .buffer_from_host(&raw, BufferType::Pred, &dims)
+                    .buffer_from_host_on_device(&raw, BufferType::Pred, &dims, device_idx)
                     .map_err(|e| Error::msg(format!("host-to-device transfer failed: {}", e)));
             }
         };
         client
-            .buffer_from_host(bytes, ty, &dims)
+            .buffer_from_host_on_device(bytes, ty, &dims, device_idx)
             .map_err(|e| Error::msg(format!("host-to-device transfer failed: {}", e)))
     }
 
     /// Upload raw native-endian bytes (for example from a memory-mapped `.safetensors` or `.npy`
     /// file) directly into a PJRT device buffer with zero intermediate heap allocation.
     pub fn upload_raw(&self, bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Buffer> {
+        self.upload_raw_on_device(bytes, shape, dtype, 0)
+    }
+
+    pub fn upload_raw_on_device(
+        &self,
+        bytes: &[u8],
+        shape: &[usize],
+        dtype: Dtype,
+        device_idx: usize,
+    ) -> Result<Buffer> {
         let count: usize = shape.iter().product();
         let expected = count * dtype.byte_size();
         if bytes.len() != expected {
@@ -457,8 +521,17 @@ impl Engine {
         let dims: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
         let client = self.inner.client.borrow().clone();
         client
-            .buffer_from_host(bytes, ty, &dims)
+            .buffer_from_host_on_device(bytes, ty, &dims, device_idx)
             .map_err(|e| Error::msg(format!("raw host-to-device transfer failed: {}", e)))
+    }
+
+    pub fn copy_to_device(&self, buffer: &Buffer, device_idx: usize) -> Result<Buffer> {
+        buffer.copy_to_device(device_idx).map_err(|e| {
+            Error::msg(format!(
+                "cannot copy device buffer to device {}: {}",
+                device_idx, e
+            ))
+        })
     }
 
     pub fn duplicate(&self, buffer: &Buffer) -> Result<Buffer> {
@@ -617,6 +690,16 @@ impl Engine {
         executable
             .execute(inputs)
             .map_err(|e| Error::msg(format!("XLA execution failed: {}", e)))
+    }
+
+    pub(crate) fn run_multi(
+        &self,
+        executable: &LoadedExecutable,
+        per_device_inputs: &[Vec<&Buffer>],
+    ) -> Result<Vec<Vec<Buffer>>> {
+        executable
+            .execute_multi(per_device_inputs)
+            .map_err(|e| Error::msg(format!("XLA multi-device execution failed: {}", e)))
     }
 
     pub fn run_buffers(

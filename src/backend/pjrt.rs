@@ -260,6 +260,61 @@ struct PJRT_Client_Destroy_Args {
 }
 
 #[repr(C)]
+struct PJRT_DeviceDescription {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_Device_GetDescription_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    device: *mut PJRT_Device,
+    device_description: *mut PJRT_DeviceDescription,
+}
+
+#[repr(C)]
+struct PJRT_DeviceDescription_Id_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    device_description: *mut PJRT_DeviceDescription,
+    id: c_int,
+}
+
+#[repr(C)]
+struct PJRT_DeviceDescription_ProcessIndex_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    device_description: *mut PJRT_DeviceDescription,
+    process_index: c_int,
+}
+
+#[repr(C)]
+struct PJRT_DeviceDescription_Kind_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    device_description: *mut PJRT_DeviceDescription,
+    device_kind: *const c_char,
+    device_kind_size: usize,
+}
+
+#[repr(C)]
+struct PJRT_DeviceDescription_DebugString_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    device_description: *mut PJRT_DeviceDescription,
+    debug_string: *const c_char,
+    debug_string_size: usize,
+}
+
+#[repr(C)]
+struct PJRT_Device_LocalHardwareId_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    device: *mut PJRT_Device,
+    local_hardware_id: c_int,
+}
+
+#[repr(C)]
 struct PJRT_Client_AddressableDevices_Args {
     struct_size: usize,
     extension_start: *mut PJRT_Extension_Base,
@@ -491,15 +546,23 @@ struct PJRT_Api {
     _client_default_device_assignment: *const c_void,
     PJRT_Client_BufferFromHostBuffer:
         Option<unsafe extern "C" fn(*mut PJRT_Client_BufferFromHostBuffer_Args) -> *mut PJRT_Error>,
-    _device_description_id: *const c_void,
-    _device_description_process_index: *const c_void,
+    PJRT_DeviceDescription_Id:
+        Option<unsafe extern "C" fn(*mut PJRT_DeviceDescription_Id_Args) -> *mut PJRT_Error>,
+    PJRT_DeviceDescription_ProcessIndex: Option<
+        unsafe extern "C" fn(*mut PJRT_DeviceDescription_ProcessIndex_Args) -> *mut PJRT_Error,
+    >,
     _device_description_attributes: *const c_void,
-    _device_description_kind: *const c_void,
-    _device_description_debug_string: *const c_void,
+    PJRT_DeviceDescription_Kind:
+        Option<unsafe extern "C" fn(*mut PJRT_DeviceDescription_Kind_Args) -> *mut PJRT_Error>,
+    PJRT_DeviceDescription_DebugString: Option<
+        unsafe extern "C" fn(*mut PJRT_DeviceDescription_DebugString_Args) -> *mut PJRT_Error,
+    >,
     _device_description_to_string: *const c_void,
-    _device_get_description: *const c_void,
+    PJRT_Device_GetDescription:
+        Option<unsafe extern "C" fn(*mut PJRT_Device_GetDescription_Args) -> *mut PJRT_Error>,
     _device_is_addressable: *const c_void,
-    _device_local_hardware_id: *const c_void,
+    PJRT_Device_LocalHardwareId:
+        Option<unsafe extern "C" fn(*mut PJRT_Device_LocalHardwareId_Args) -> *mut PJRT_Error>,
     _device_addressable_memories: *const c_void,
     _device_default_memory: *const c_void,
     _device_memory_stats: *const c_void,
@@ -564,18 +627,68 @@ const PJRT_BUFFER_ELEMENT_TYPE_ARGS_STRUCT_SIZE: usize =
     std::mem::offset_of!(PJRT_Buffer_ElementType_Args, type_) + std::mem::size_of::<c_uint>();
 const PJRT_EVENT_IS_READY_ARGS_STRUCT_SIZE: usize =
     std::mem::offset_of!(PJRT_Event_IsReady_Args, is_ready) + std::mem::size_of::<bool>();
+const PJRT_DEVICE_DESC_ID_ARGS_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_DeviceDescription_Id_Args, id) + std::mem::size_of::<c_int>();
+const PJRT_DEVICE_DESC_PROC_ARGS_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_DeviceDescription_ProcessIndex_Args, process_index)
+        + std::mem::size_of::<c_int>();
+const PJRT_DEVICE_LOCAL_HW_ARGS_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_Device_LocalHardwareId_Args, local_hardware_id)
+        + std::mem::size_of::<c_int>();
 
 /// `PJRT_HostBufferSemantics::kImmutableUntilTransferCompletes`
 const HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES: c_uint = 1;
 
-/// Pre-encoded `xla.CompileOptionsProto` with `executable_build_options`:
-/// `device_ordinal = -1`, `num_replicas = 1`, `num_partitions = 1`.
-const DEFAULT_COMPILE_OPTIONS: &[u8] = &[
-    0x1a, 0x0f, // field 3 (executable_build_options), length 15
-    0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, // device_ordinal = -1
-    0x20, 0x01, // num_replicas = 1
-    0x28, 0x01, // num_partitions = 1
-];
+fn pb_write_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// Encode `xla.CompileOptionsProto` with `executable_build_options` (`num_replicas`,
+/// `num_partitions`, `use_spmd_partitioning`).
+fn encode_compile_options(num_replicas: usize, num_partitions: usize, use_spmd: bool) -> Vec<u8> {
+    let mut ebo = Vec::new();
+    // field 1: device_ordinal = -1 (automatic device assignment)
+    ebo.push(0x08);
+    pb_write_varint(&mut ebo, (-1i64) as u64);
+    // field 4: num_replicas
+    ebo.push(0x20);
+    pb_write_varint(&mut ebo, num_replicas.max(1) as u64);
+    // field 5: num_partitions
+    ebo.push(0x28);
+    pb_write_varint(&mut ebo, num_partitions.max(1) as u64);
+    // field 6: use_spmd_partitioning
+    if use_spmd {
+        ebo.push(0x30);
+        ebo.push(1);
+    }
+    let mut out = Vec::with_capacity(ebo.len() + 4);
+    // field 3 (wire type 2): executable_build_options
+    out.push(0x1a);
+    pb_write_varint(&mut out, ebo.len() as u64);
+    out.extend_from_slice(&ebo);
+    out
+}
+
+/// Metadata describing an addressable PJRT hardware device (CPU core group, GPU, or TPU chip).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub index: usize,
+    pub id: i32,
+    pub process_index: i32,
+    pub local_hardware_id: i32,
+    pub kind: String,
+    pub debug_string: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferType {
@@ -819,7 +932,7 @@ impl Client {
         self.raw.api
     }
 
-    fn default_device(&self) -> Result<*mut PJRT_Device> {
+    fn addressable_devices(&self) -> Result<Vec<*mut PJRT_Device>> {
         unsafe {
             let devs_fn = self
                 .raw
@@ -838,11 +951,143 @@ impl Client {
             if args.num_addressable_devices == 0 || args.addressable_devices.is_null() {
                 return Err(Error::msg("PJRT client has no addressable devices"));
             }
-            Ok(*args.addressable_devices)
+            let devs =
+                slice::from_raw_parts(args.addressable_devices, args.num_addressable_devices);
+            Ok(devs.to_vec())
         }
     }
 
+    pub fn num_devices(&self) -> Result<usize> {
+        Ok(self.addressable_devices()?.len())
+    }
+
+    pub fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        let devs = self.addressable_devices()?;
+        let mut out = Vec::with_capacity(devs.len());
+        for (index, dev) in devs.into_iter().enumerate() {
+            let mut id = index as i32;
+            let mut process_index = 0i32;
+            let mut local_hardware_id = index as i32;
+            let mut kind = String::new();
+            let mut debug_string = String::new();
+            unsafe {
+                let raw_api = self.raw.api.raw();
+                if let Some(hw_fn) = raw_api.PJRT_Device_LocalHardwareId {
+                    let mut a = PJRT_Device_LocalHardwareId_Args {
+                        struct_size: PJRT_DEVICE_LOCAL_HW_ARGS_STRUCT_SIZE,
+                        extension_start: ptr::null_mut(),
+                        device: dev,
+                        local_hardware_id: 0,
+                    };
+                    if self.raw.api.check_err(hw_fn(&mut a)).is_ok() {
+                        local_hardware_id = a.local_hardware_id;
+                    }
+                }
+                if let Some(desc_fn) = raw_api.PJRT_Device_GetDescription {
+                    let mut da = PJRT_Device_GetDescription_Args {
+                        struct_size: std::mem::size_of::<PJRT_Device_GetDescription_Args>(),
+                        extension_start: ptr::null_mut(),
+                        device: dev,
+                        device_description: ptr::null_mut(),
+                    };
+                    if self.raw.api.check_err(desc_fn(&mut da)).is_ok()
+                        && !da.device_description.is_null()
+                    {
+                        let desc = da.device_description;
+                        if let Some(f) = raw_api.PJRT_DeviceDescription_Id {
+                            let mut a = PJRT_DeviceDescription_Id_Args {
+                                struct_size: PJRT_DEVICE_DESC_ID_ARGS_STRUCT_SIZE,
+                                extension_start: ptr::null_mut(),
+                                device_description: desc,
+                                id: 0,
+                            };
+                            if self.raw.api.check_err(f(&mut a)).is_ok() {
+                                id = a.id;
+                            }
+                        }
+                        if let Some(f) = raw_api.PJRT_DeviceDescription_ProcessIndex {
+                            let mut a = PJRT_DeviceDescription_ProcessIndex_Args {
+                                struct_size: PJRT_DEVICE_DESC_PROC_ARGS_STRUCT_SIZE,
+                                extension_start: ptr::null_mut(),
+                                device_description: desc,
+                                process_index: 0,
+                            };
+                            if self.raw.api.check_err(f(&mut a)).is_ok() {
+                                process_index = a.process_index;
+                            }
+                        }
+                        if let Some(f) = raw_api.PJRT_DeviceDescription_Kind {
+                            let mut a = PJRT_DeviceDescription_Kind_Args {
+                                struct_size: std::mem::size_of::<PJRT_DeviceDescription_Kind_Args>(
+                                ),
+                                extension_start: ptr::null_mut(),
+                                device_description: desc,
+                                device_kind: ptr::null(),
+                                device_kind_size: 0,
+                            };
+                            if self.raw.api.check_err(f(&mut a)).is_ok()
+                                && !a.device_kind.is_null()
+                                && a.device_kind_size > 0
+                            {
+                                let bs = slice::from_raw_parts(
+                                    a.device_kind as *const u8,
+                                    a.device_kind_size,
+                                );
+                                kind = String::from_utf8_lossy(bs).into_owned();
+                            }
+                        }
+                        if let Some(f) = raw_api.PJRT_DeviceDescription_DebugString {
+                            let mut a = PJRT_DeviceDescription_DebugString_Args {
+                                struct_size: std::mem::size_of::<
+                                    PJRT_DeviceDescription_DebugString_Args,
+                                >(),
+                                extension_start: ptr::null_mut(),
+                                device_description: desc,
+                                debug_string: ptr::null(),
+                                debug_string_size: 0,
+                            };
+                            if self.raw.api.check_err(f(&mut a)).is_ok()
+                                && !a.debug_string.is_null()
+                                && a.debug_string_size > 0
+                            {
+                                let bs = slice::from_raw_parts(
+                                    a.debug_string as *const u8,
+                                    a.debug_string_size,
+                                );
+                                debug_string = String::from_utf8_lossy(bs).into_owned();
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(DeviceInfo {
+                index,
+                id,
+                process_index,
+                local_hardware_id,
+                kind,
+                debug_string,
+            });
+        }
+        Ok(out)
+    }
+
+    fn default_device(&self) -> Result<*mut PJRT_Device> {
+        Ok(self.addressable_devices()?[0])
+    }
+
     pub fn compile_mlir(&self, mlir: &[u8]) -> Result<LoadedExecutable> {
+        self.compile_mlir_with_options(mlir, 1, 1, false)
+    }
+
+    pub fn compile_mlir_with_options(
+        &self,
+        mlir: &[u8],
+        num_replicas: usize,
+        num_partitions: usize,
+        use_spmd: bool,
+    ) -> Result<LoadedExecutable> {
+        let compile_opts = encode_compile_options(num_replicas, num_partitions, use_spmd);
         unsafe {
             let compile_fn = self
                 .raw
@@ -869,8 +1114,8 @@ impl Client {
                 extension_start: ptr::null_mut(),
                 client: self.raw.ptr,
                 program: &program,
-                compile_options: DEFAULT_COMPILE_OPTIONS.as_ptr() as *const c_char,
-                compile_options_size: DEFAULT_COMPILE_OPTIONS.len(),
+                compile_options: compile_opts.as_ptr() as *const c_char,
+                compile_options_size: compile_opts.len(),
                 executable: ptr::null_mut(),
             };
             self.raw.api.check_err(compile_fn(&mut args))?;
@@ -912,7 +1157,24 @@ impl Client {
     }
 
     pub fn buffer_from_host(&self, data: &[u8], ty: BufferType, dims: &[i64]) -> Result<Buffer> {
-        let device = self.default_device()?;
+        self.buffer_from_host_on_device(data, ty, dims, 0)
+    }
+
+    pub fn buffer_from_host_on_device(
+        &self,
+        data: &[u8],
+        ty: BufferType,
+        dims: &[i64],
+        device_idx: usize,
+    ) -> Result<Buffer> {
+        let devs = self.addressable_devices()?;
+        let device = *devs.get(device_idx).ok_or_else(|| {
+            Error::msg(format!(
+                "device index {} out of range ({} addressable devices)",
+                device_idx,
+                devs.len()
+            ))
+        })?;
         unsafe {
             let transfer_fn = self
                 .raw
@@ -1208,6 +1470,72 @@ impl LoadedExecutable {
         }
         Ok(buffers)
     }
+
+    /// Execute a multi-replica or SPMD executable across `per_device_inputs.len()` addressable
+    /// devices simultaneously, returning one output buffer vector per device.
+    pub fn execute_multi(&self, per_device_inputs: &[Vec<&Buffer>]) -> Result<Vec<Vec<Buffer>>> {
+        let num_devices = per_device_inputs.len();
+        if num_devices == 0 {
+            return Ok(Vec::new());
+        }
+        let num_args = per_device_inputs[0].len();
+        let num_outputs = self.num_outputs;
+        let arg_vecs: Vec<Vec<*mut PJRT_Buffer>> = per_device_inputs
+            .iter()
+            .map(|dev_in| dev_in.iter().map(|b| b.ptr).collect())
+            .collect();
+        let arg_lists: Vec<*const *mut PJRT_Buffer> = arg_vecs.iter().map(|v| v.as_ptr()).collect();
+        let mut out_vecs: Vec<Vec<*mut PJRT_Buffer>> =
+            vec![vec![ptr::null_mut(); num_outputs]; num_devices];
+        let out_lists: Vec<*mut *mut PJRT_Buffer> =
+            out_vecs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        let mut complete_events: Vec<*mut PJRT_Event> = vec![ptr::null_mut(); num_devices];
+
+        unsafe {
+            let exec_fn = self
+                .client
+                .api()
+                .raw()
+                .PJRT_LoadedExecutable_Execute
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_LoadedExecutable_Execute"))?;
+            let mut options: PJRT_ExecuteOptions = std::mem::zeroed();
+            options.struct_size = std::mem::size_of::<PJRT_ExecuteOptions>();
+
+            let mut args = PJRT_LoadedExecutable_Execute_Args {
+                struct_size: std::mem::size_of::<PJRT_LoadedExecutable_Execute_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: self.ptr,
+                options: &mut options,
+                argument_lists: arg_lists.as_ptr(),
+                num_devices,
+                num_args,
+                output_lists: out_lists.as_ptr(),
+                device_complete_events: complete_events.as_mut_ptr(),
+                execute_device: ptr::null_mut(),
+            };
+            self.client.api().check_err(exec_fn(&mut args))?;
+
+            for ev in complete_events {
+                if !ev.is_null() {
+                    self.client.api().await_event(ev)?;
+                }
+            }
+            let mut all_out = Vec::with_capacity(num_devices);
+            for dev_ptrs in out_vecs {
+                let mut dev_bufs = Vec::with_capacity(num_outputs);
+                for p in dev_ptrs {
+                    if !p.is_null() {
+                        dev_bufs.push(Buffer {
+                            client: self.client.clone(),
+                            ptr: p,
+                        });
+                    }
+                }
+                all_out.push(dev_bufs);
+            }
+            Ok(all_out)
+        }
+    }
 }
 
 pub struct Buffer {
@@ -1316,8 +1644,23 @@ impl Buffer {
         }
     }
 
-    pub fn duplicate(&self) -> Result<Buffer> {
+    pub fn device_index(&self) -> Result<usize> {
         let dev = self.device()?;
+        let devs = self.client.addressable_devices()?;
+        devs.iter()
+            .position(|&d| d == dev)
+            .ok_or_else(|| Error::msg("buffer device not found in addressable devices"))
+    }
+
+    pub fn copy_to_device(&self, device_idx: usize) -> Result<Buffer> {
+        let devs = self.client.addressable_devices()?;
+        let dst_dev = *devs.get(device_idx).ok_or_else(|| {
+            Error::msg(format!(
+                "device index {} out of range ({} addressable devices)",
+                device_idx,
+                devs.len()
+            ))
+        })?;
         let copy_res = unsafe {
             let f = self
                 .client
@@ -1329,7 +1672,7 @@ impl Buffer {
                 struct_size: std::mem::size_of::<PJRT_Buffer_CopyToDevice_Args>(),
                 extension_start: ptr::null_mut(),
                 buffer: self.ptr,
-                dst_device: dev,
+                dst_device: dst_dev,
                 dst_buffer: ptr::null_mut(),
             };
             self.client.api().check_err(f(&mut args)).and_then(|()| {
@@ -1347,12 +1690,18 @@ impl Buffer {
         match copy_res {
             Ok(buf) => Ok(buf),
             Err(_) => {
-                // Some backends disallow same-device CopyToDevice; bounce through host.
+                // Some backends disallow same-device CopyToDevice; bounce through host onto dst_dev.
                 let (ty, dims, bytes) = self.to_host_bytes()?;
                 let i64_dims: Vec<i64> = dims.iter().map(|&d| d as i64).collect();
-                self.client.buffer_from_host(&bytes, ty, &i64_dims)
+                self.client
+                    .buffer_from_host_on_device(&bytes, ty, &i64_dims, device_idx)
             }
         }
+    }
+
+    pub fn duplicate(&self) -> Result<Buffer> {
+        let idx = self.device_index().unwrap_or(0);
+        self.copy_to_device(idx)
     }
 
     pub fn to_host_bytes(&self) -> Result<(BufferType, Vec<usize>, Vec<u8>)> {

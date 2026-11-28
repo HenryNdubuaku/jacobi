@@ -141,7 +141,44 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
         | OpKind::Scatter
         | OpKind::ScatterSet
         | OpKind::ReduceWindow { .. }
-        | OpKind::SelectAndScatter { .. } => unreachable!("handled by region writer"),
+        | OpKind::SelectAndScatter { .. }
+        | OpKind::AllReduce { .. } => unreachable!("handled by region writer"),
+        OpKind::AllGather {
+            dim,
+            replica_groups,
+            channel_id,
+        } => {
+            let rg = format_replica_groups(replica_groups);
+            let ch = match channel_id {
+                Some(cid) => format!(
+                    "channel_handle = #stablehlo.channel_handle<handle = {}, type = 1>, ",
+                    cid
+                ),
+                None => String::new(),
+            };
+            let global = if channel_id.is_some() {
+                ", use_global_device_ids"
+            } else {
+                ""
+            };
+            format!(
+                "\"stablehlo.all_gather\"({}) {{all_gather_dim = {} : i64, {}replica_groups = {}{}}} : ({}) -> {}",
+                arg(0),
+                dim,
+                ch,
+                rg,
+                global,
+                t(0),
+                out
+            )
+        }
+        OpKind::ReplicaId { is_partition } => {
+            if *is_partition {
+                "\"stablehlo.partition_id\"() : () -> tensor<ui32>".to_string()
+            } else {
+                "\"stablehlo.replica_id\"() : () -> tensor<ui32>".to_string()
+            }
+        }
         OpKind::Gather(window) => {
             let operand = &nodes[node.inputs[0]].shape;
             let mut sizes = vec![*window];
@@ -861,6 +898,61 @@ fn write_logistic(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     ));
 }
 
+fn format_replica_groups(groups: &[Vec<i64>]) -> String {
+    let rows = groups.len();
+    let cols = groups.first().map(|g| g.len()).unwrap_or(0);
+    let inner: Vec<String> = groups
+        .iter()
+        .map(|g| format!("[{}]", join_i64(g)))
+        .collect();
+    format!(
+        "dense<[{}]> : tensor<{}x{}xi64>",
+        inner.join(", "),
+        rows,
+        cols
+    )
+}
+
+fn write_all_reduce(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
+    let OpKind::AllReduce {
+        reducer,
+        replica_groups,
+        channel_id,
+    } = &nodes[id].kind
+    else {
+        unreachable!()
+    };
+    let ind = " ".repeat(indent);
+    let node = &nodes[id];
+    let x = val_name(node.inputs[0], nodes);
+    let ty = tensor_type(&node.shape, node.dtype);
+    let scalar = tensor_type(&[], node.dtype);
+    let rg = format_replica_groups(replica_groups);
+    let ch = match channel_id {
+        Some(cid) => format!(
+            "channel_handle = #stablehlo.channel_handle<handle = {}, type = 1>, ",
+            cid
+        ),
+        None => String::new(),
+    };
+    let global = if channel_id.is_some() {
+        ", use_global_device_ids"
+    } else {
+        ""
+    };
+    s.push_str(&format!("{ind}%{id} = \"stablehlo.all_reduce\"({x}) ({{\n"));
+    s.push_str(&format!(
+        "{ind}^bb0(%ar{id}_0: {scalar}, %ar{id}_1: {scalar}):\n"
+    ));
+    s.push_str(&format!(
+        "{ind}  %aro{id} = stablehlo.{reducer} %ar{id}_0, %ar{id}_1 : {scalar}\n"
+    ));
+    s.push_str(&format!("{ind}  stablehlo.return %aro{id} : {scalar}\n"));
+    s.push_str(&format!(
+        "{ind}}}) {{{ch}replica_groups = {rg}{global}}} : ({ty}) -> {ty}\n"
+    ));
+}
+
 fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
     for &id in ids {
         match &nodes[id].kind {
@@ -892,6 +984,7 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
             OpKind::ScatterSet => write_scatter(s, id, nodes, indent, false),
             OpKind::ReduceWindow { .. } => write_reduce_window(s, id, nodes, indent),
             OpKind::SelectAndScatter { .. } => write_select_and_scatter(s, id, nodes, indent),
+            OpKind::AllReduce { .. } => write_all_reduce(s, id, nodes, indent),
             _ => {
                 s.push_str(&" ".repeat(indent));
                 s.push_str(&format!("%{} = {}\n", id, node_text(&nodes[id], nodes)));

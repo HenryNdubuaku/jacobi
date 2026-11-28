@@ -52,7 +52,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
 
 ## Tier 4 (Multi-Device and Hardware Interop)
 
-- [ ] **Multi-GPU data parallelism (`devices`, `pmap`, collectives)**
+- [x] **Multi-GPU data parallelism (`devices`, `pmap`, collectives)**
   Expose all addressable PJRT devices and add `psum`, `pmean`, and `all_gather` over PJRT without external NCCL bindings.
 - [ ] **SPMD sharding (`Mesh`, `NamedSharding`, `shard_map`, AOT compile)**
   Enable FSDP, data-parallel `shard_map` with `axis_index` / `all_gather` / `pmean` / `psum`, multi-host barrier, and shape-spec pre-compilation (`JitFn::compile_for`).

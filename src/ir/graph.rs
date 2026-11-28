@@ -292,6 +292,22 @@ pub enum OpKind {
         branches: Vec<(Vec<usize>, Vec<usize>)>,
         result_types: Vec<(Vec<usize>, Dtype)>,
     },
+    /// Cross-replica / cross-partition collective reduction (`stablehlo.all_reduce`).
+    AllReduce {
+        reducer: String,
+        replica_groups: Vec<Vec<i64>>,
+        channel_id: Option<i64>,
+    },
+    /// Cross-replica / cross-partition collective gather (`stablehlo.all_gather`).
+    AllGather {
+        dim: usize,
+        replica_groups: Vec<Vec<i64>>,
+        channel_id: Option<i64>,
+    },
+    /// Current device replica or SPMD partition ID (`stablehlo.replica_id` / `stablehlo.partition_id`).
+    ReplicaId {
+        is_partition: bool,
+    },
     While {
         iter_args: Vec<usize>,
         results: Vec<usize>,
@@ -368,6 +384,9 @@ impl Graph {
                 | OpKind::Remat { .. }
                 | OpKind::CustomVjp { .. }
                 | OpKind::Case { .. }
+                | OpKind::AllReduce { .. }
+                | OpKind::AllGather { .. }
+                | OpKind::ReplicaId { .. }
                 | OpKind::While { .. }
                 | OpKind::Sort { .. }
                 | OpKind::TopK { .. }

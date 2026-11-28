@@ -1,12 +1,17 @@
 mod autodiff;
 mod jit;
 mod loops;
+mod parallel;
 
 pub use autodiff::{
     checkpoint, custom_vjp, grad, hvp, jacfwd, jacobian, jvp, remat, value_and_grad, vmap,
 };
 pub use jit::{JitFn, PendingCall, TensorSpec, eval, eval_shape, jit, jit_autocast, jit_on};
 pub use loops::{cond, for_loop, scan, switch, while_loop};
+pub use parallel::{
+    PmapFn, all_gather, gather_shards, pmap, pmap_on, pmax, pmean, pmin, psum, replica_id,
+    replicate, replicate_n, shard_batch, shard_batch_n, unreplicate,
+};
 
 use crate::error::Error;
 use crate::module::{Module, leaves, unflatten};
