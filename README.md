@@ -2,6 +2,12 @@
   <img src="assets/banner.png" alt="Jacobi" width="100%">
 </p>
 
+<p align="center">
+  <a href="https://henryndubuaku.github.io/jacobi/">
+    <img src="https://img.shields.io/badge/Documentation-2563eb?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Documentation">
+  </a>
+</p>
+
 # Jacobi
 
 A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
