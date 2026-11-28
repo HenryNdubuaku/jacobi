@@ -455,7 +455,7 @@ fn gqa_sdpa(
     let q5 = q.reshape(&[b, num_kv_heads, n_rep, t_q, d]);
     let scale = 1.0 / (d as f64).sqrt();
     let mut scores = if orig_dtype.is_low_precision() {
-        einsum_in("bhgqd,bhkd->bhgqk", &[&q5, k], Dtype::F32) * scale
+        einsum_in("bhgqd,bhkd->bhgqk", &[&q5, k], orig_dtype).to_f32() * scale
     } else {
         einsum_in("bhgqd,bhkd->bhgqk", &[&q5, k], orig_dtype) * scale
     };
