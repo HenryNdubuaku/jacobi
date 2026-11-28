@@ -2,10 +2,11 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::rc::Rc;
 
 use serde_json::Value;
 
-use crate::backend::pjrt::LoadedExecutable;
+use crate::backend::pjrt::{Buffer, LoadedExecutable};
 use crate::error::{Error, Result};
 use crate::ir::graph::Dtype;
 use crate::runtime::{Engine, HostTensor};
@@ -16,17 +17,28 @@ struct Port {
 }
 
 fn parse_tensor_type(s: &str, path: &str) -> Result<Port> {
-    let inner = s
-        .trim()
-        .strip_prefix("tensor<")
-        .and_then(|t| t.strip_suffix('>'))
+    let trimmed = s.trim();
+    let start = trimmed
+        .find("tensor<")
         .ok_or_else(|| Error::msg(format!("{} has unrecognized type {}", path, s)))?;
+    let rest = &trimmed[start + 7..];
+    let end = rest
+        .find('>')
+        .ok_or_else(|| Error::msg(format!("{} has unrecognized type {}", path, s)))?;
+    let inner = &rest[..end];
     let mut parts: Vec<&str> = inner.split('x').collect();
     let dtype = match parts.pop() {
         Some("f32") => Dtype::F32,
         Some("f64") => Dtype::F64,
+        Some("bf16") => Dtype::BF16,
+        Some("f16") => Dtype::F16,
+        Some("i1") => Dtype::I1,
+        Some("i8") => Dtype::I8,
+        Some("i16") => Dtype::I16,
         Some("i32") => Dtype::I32,
         Some("i64") => Dtype::I64,
+        Some("ui8") => Dtype::U8,
+        Some("ui32") => Dtype::U32,
         t => return Err(Error::msg(format!("{} has unservable dtype {:?}", path, t))),
     };
     let mut shape = Vec::new();
@@ -37,6 +49,20 @@ fn parse_tensor_type(s: &str, path: &str) -> Result<Port> {
         shape.push(n);
     }
     Ok(Port { shape, dtype })
+}
+
+fn parse_weight_names(mlir: &str) -> Vec<String> {
+    for line in mlir.lines().take(4) {
+        if let Some(rest) = line.trim().strip_prefix("// jacobi.weights:") {
+            return rest
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+        }
+    }
+    Vec::new()
 }
 
 fn parse_signature(mlir: &str, path: &str) -> Result<(Vec<Port>, Vec<Port>)> {
@@ -120,8 +146,13 @@ fn feed(v: &Value, port: &Port) -> Result<HostTensor> {
     let shape = port.shape.clone();
     match port.dtype {
         Dtype::F64 => HostTensor::from_f64(vals, shape),
+        Dtype::I8 => HostTensor::from_i8(vals.iter().map(|&x| x as i8).collect(), shape),
+        Dtype::I16 => HostTensor::from_i16(vals.iter().map(|&x| x as i16).collect(), shape),
         Dtype::I32 => HostTensor::from_i32(vals.iter().map(|&x| x as i32).collect(), shape),
         Dtype::I64 => HostTensor::from_i64(vals.iter().map(|&x| x as i64).collect(), shape),
+        Dtype::U8 => HostTensor::from_u8(vals.iter().map(|&x| x as u8).collect(), shape),
+        Dtype::U32 => HostTensor::from_u32(vals.iter().map(|&x| x as u32).collect(), shape),
+        Dtype::I1 => HostTensor::from_bool(vals.iter().map(|&x| x != 0.0).collect(), shape),
         _ => HostTensor::from_f32(vals.iter().map(|&x| x as f32).collect(), shape),
     }
 }
@@ -151,33 +182,139 @@ fn tensor_json(t: &HostTensor) -> String {
     rec(&t.to_vec_f64(), t.shape(), t.dtype() == Dtype::F32)
 }
 
-fn infer(
-    body: &[u8],
-    inputs: &[Port],
-    engine: &Engine,
-    executable: &LoadedExecutable,
-) -> Result<String> {
-    let root: Value = serde_json::from_slice(body)
-        .map_err(|e| Error::msg(format!("invalid JSON request: {}", e)))?;
-    let Some(given) = root.get("inputs").and_then(|v| v.as_array()) else {
-        return Err(Error::msg(
-            "request body must be a json object like {\"inputs\": [...]}",
-        ));
-    };
-    if given.len() != inputs.len() {
-        return Err(Error::msg(format!(
-            "model takes {} inputs, request has {}",
-            inputs.len(),
-            given.len()
-        )));
+/// Pre-compiled StableHLO `.mlir` runner holding device-resident weights with zero per-call copies.
+pub struct MlirRunner {
+    engine: Engine,
+    executable: Rc<LoadedExecutable>,
+    user_inputs: Vec<Port>,
+    outputs: Vec<Port>,
+    weight_buffers: Vec<Rc<Buffer>>,
+}
+
+impl MlirRunner {
+    /// Compile a standalone `.mlir` file (with baked weights) onto the active PJRT backend.
+    pub fn load_standalone(mlir_path: impl AsRef<Path>) -> Result<Self> {
+        let engine = crate::runtime::default_engine()?;
+        let path_str = mlir_path.as_ref().to_string_lossy();
+        let mlir = fs::read_to_string(mlir_path.as_ref())?;
+        let (inputs, outputs) = parse_signature(&mlir, &path_str)?;
+        let executable = engine.compile(&mlir)?;
+        Ok(Self {
+            engine,
+            executable,
+            user_inputs: inputs,
+            outputs,
+            weight_buffers: Vec::new(),
+        })
     }
-    let mut feeds = Vec::with_capacity(inputs.len());
-    for (v, p) in given.iter().zip(inputs) {
-        feeds.push(feed(v, p)?);
+
+    /// Compile a graph-only `.mlir` file (exported via [`crate::io::export::export_mlir_with_weights`])
+    /// and upload its `.safetensors` weights onto device memory once.
+    pub fn load_with_weights(
+        mlir_path: impl AsRef<Path>,
+        safetensors_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let engine = crate::runtime::default_engine()?;
+        let path_str = mlir_path.as_ref().to_string_lossy();
+        let mlir = fs::read_to_string(mlir_path.as_ref())?;
+        let (all_inputs, outputs) = parse_signature(&mlir, &path_str)?;
+        let weight_names = parse_weight_names(&mlir);
+        if weight_names.len() > all_inputs.len() {
+            return Err(Error::msg(format!(
+                "{} lists {} external weights but @main has only {} parameters",
+                path_str,
+                weight_names.len(),
+                all_inputs.len()
+            )));
+        }
+        let user_count = all_inputs.len() - weight_names.len();
+        let weight_map = crate::io::safetensors::load_map(safetensors_path)?;
+        let mut weight_buffers = Vec::with_capacity(weight_names.len());
+        for name in &weight_names {
+            let t = weight_map.get(name).ok_or_else(|| {
+                Error::msg(format!(
+                    "safetensors file is missing weight '{}' referenced by {}",
+                    name, path_str
+                ))
+            })?;
+            weight_buffers.push(t.share_buffer(&engine)?);
+        }
+        let executable = engine.compile(&mlir)?;
+        Ok(Self {
+            engine,
+            executable,
+            user_inputs: all_inputs.into_iter().take(user_count).collect(),
+            outputs,
+            weight_buffers,
+        })
     }
-    let results = engine.run_host(executable, &feeds)?;
-    let outs: Vec<String> = results.iter().map(tensor_json).collect();
-    Ok(format!("{{\"outputs\":[{}]}}", outs.join(",")))
+
+    /// Run one inference pass on `feeds`, reusing GPU/CPU-resident weights with zero copies.
+    pub fn run(&self, feeds: &[HostTensor]) -> Result<Vec<HostTensor>> {
+        if feeds.len() != self.user_inputs.len() {
+            return Err(Error::msg(format!(
+                "model takes {} user inputs, got {}",
+                self.user_inputs.len(),
+                feeds.len()
+            )));
+        }
+        let mut user_bufs = Vec::with_capacity(feeds.len());
+        for f in feeds {
+            user_bufs.push(self.engine.upload(f)?);
+        }
+        let mut refs: Vec<&Buffer> =
+            Vec::with_capacity(user_bufs.len() + self.weight_buffers.len());
+        for b in &user_bufs {
+            refs.push(b);
+        }
+        for w in &self.weight_buffers {
+            refs.push(w);
+        }
+        let out_bufs = self.engine.run_buffer_refs(&self.executable, &refs)?;
+        out_bufs.iter().map(|b| self.engine.download(b)).collect()
+    }
+
+    fn signature_json(&self) -> String {
+        let in_texts: Vec<String> = self
+            .user_inputs
+            .iter()
+            .map(|p| format!("\"{}\"", port_text(p)))
+            .collect();
+        let out_texts: Vec<String> = self
+            .outputs
+            .iter()
+            .map(|p| format!("\"{}\"", port_text(p)))
+            .collect();
+        format!(
+            "{{\"inputs\":[{}],\"outputs\":[{}]}}",
+            in_texts.join(","),
+            out_texts.join(",")
+        )
+    }
+
+    fn infer_json(&self, body: &[u8]) -> Result<String> {
+        let root: Value = serde_json::from_slice(body)
+            .map_err(|e| Error::msg(format!("invalid JSON request: {}", e)))?;
+        let Some(given) = root.get("inputs").and_then(|v| v.as_array()) else {
+            return Err(Error::msg(
+                "request body must be a json object like {\"inputs\": [...]}",
+            ));
+        };
+        if given.len() != self.user_inputs.len() {
+            return Err(Error::msg(format!(
+                "model takes {} inputs, request has {}",
+                self.user_inputs.len(),
+                given.len()
+            )));
+        }
+        let mut feeds = Vec::with_capacity(self.user_inputs.len());
+        for (v, p) in given.iter().zip(&self.user_inputs) {
+            feeds.push(feed(v, p)?);
+        }
+        let results = self.run(&feeds)?;
+        let outs: Vec<String> = results.iter().map(tensor_json).collect();
+        Ok(format!("{{\"outputs\":[{}]}}", outs.join(",")))
+    }
 }
 
 fn respond(stream: &mut TcpStream, status: &str, body: &str) {
@@ -190,13 +327,7 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) {
     );
 }
 
-fn handle(
-    stream: &mut TcpStream,
-    signature: &str,
-    inputs: &[Port],
-    engine: &Engine,
-    executable: &LoadedExecutable,
-) {
+fn handle(stream: &mut TcpStream, signature: &str, runner: &MlirRunner) {
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
@@ -205,11 +336,9 @@ fn handle(
     if reader.read_line(&mut request_line).is_err() {
         return;
     }
-    let method = request_line
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
@@ -221,14 +350,18 @@ fn handle(
         }
     }
     if method == "GET" {
-        respond(stream, "200 OK", signature);
+        if target == "/health" {
+            respond(stream, "200 OK", "{\"status\":\"ok\"}");
+        } else {
+            respond(stream, "200 OK", signature);
+        }
         return;
     }
-    if method != "POST" {
+    if method != "POST" || (target != "/" && target != "/predict") {
         respond(
             stream,
             "405 Method Not Allowed",
-            "{\"error\":\"use GET / for the signature or POST / for inference\"}",
+            "{\"error\":\"use GET /, GET /health, or POST /predict for inference\"}",
         );
         return;
     }
@@ -241,7 +374,7 @@ fn handle(
         );
         return;
     }
-    match infer(&body, inputs, engine, executable) {
+    match runner.infer_json(&body) {
         Ok(response) => respond(stream, "200 OK", &response),
         Err(e) => {
             let escaped = e.0.replace('\\', "\\\\").replace('"', "\\\"");
@@ -254,31 +387,32 @@ fn handle(
     }
 }
 
-/// Serve an exported `.mlir` StableHLO model over HTTP JSON (`GET /` signature, `POST /` inference).
-pub fn serve_mlir(path: impl AsRef<Path>, port: u16) -> Result<()> {
-    let engine = crate::runtime::default_engine()?;
-    let path_str = path.as_ref().to_string_lossy();
-    let mlir = fs::read_to_string(path.as_ref())?;
-    let (inputs, outputs) = parse_signature(&mlir, &path_str)?;
-    let executable = engine.compile(&mlir)?;
-    let in_texts: Vec<String> = inputs
-        .iter()
-        .map(|p| format!("\"{}\"", port_text(p)))
-        .collect();
-    let out_texts: Vec<String> = outputs
-        .iter()
-        .map(|p| format!("\"{}\"", port_text(p)))
-        .collect();
-    let signature = format!(
-        "{{\"inputs\":[{}],\"outputs\":[{}]}}",
-        in_texts.join(","),
-        out_texts.join(",")
-    );
+fn serve_runner(label: &str, runner: MlirRunner, port: u16) -> Result<()> {
+    let signature = runner.signature_json();
     let listener = TcpListener::bind(("0.0.0.0", port))?;
-    println!("serving {} on http://0.0.0.0:{}", path_str, port);
+    println!("serving {} on http://0.0.0.0:{}", label, port);
     println!("  signature: {}", signature);
     for mut stream in listener.incoming().flatten() {
-        handle(&mut stream, &signature, &inputs, &engine, &executable);
+        handle(&mut stream, &signature, &runner);
     }
     Ok(())
+}
+
+/// Serve a standalone `.mlir` StableHLO model over HTTP JSON (`GET /`, `GET /health`, `POST /predict`).
+pub fn serve_mlir(path: impl AsRef<Path>, port: u16) -> Result<()> {
+    let path_str = path.as_ref().to_string_lossy().into_owned();
+    let runner = MlirRunner::load_standalone(path.as_ref())?;
+    serve_runner(&path_str, runner, port)
+}
+
+/// Serve a graph-only `.mlir` model paired with binary `.safetensors` weights loaded once onto
+/// device memory (`GET /`, `GET /health`, `POST /predict`).
+pub fn serve_mlir_with_weights(
+    mlir_path: impl AsRef<Path>,
+    safetensors_path: impl AsRef<Path>,
+    port: u16,
+) -> Result<()> {
+    let path_str = mlir_path.as_ref().to_string_lossy().into_owned();
+    let runner = MlirRunner::load_with_weights(mlir_path.as_ref(), safetensors_path.as_ref())?;
+    serve_runner(&path_str, runner, port)
 }

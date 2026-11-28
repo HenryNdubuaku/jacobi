@@ -390,5 +390,26 @@ fn i16_bf16_f16_safetensors_metadata_and_sentencepiece() -> Result<()> {
     assert_eq!(sp.decode(&ids), "hello world!");
     let sp_tensor = sp.encode_tensor(text)?;
     assert_eq!(sp.decode_tensor(&sp_tensor)?, "hello world!");
+
+    // 4. External-weight MLIR export + zero-copy MlirRunner serving roundtrip (BF16 weights)
+    let lin = Linear::new(4, 3).to_bf16();
+    let sample = Tensor::from_f32(&[1.0, -2.0, 0.5, 3.0], &[1, 4]);
+    let expected = eval(|| lin.forward(&sample.to_bf16()).to_f32())?.to_vec_f32()?;
+    let ext_mlir = std::env::temp_dir().join("jacobi_ext_test.mlir");
+    let ext_st = std::env::temp_dir().join("jacobi_ext_test.safetensors");
+    io::export::export_mlir_with_weights(
+        &lin,
+        &sample,
+        |m, x| m.forward(&x.to_bf16()).to_f32(),
+        &ext_mlir,
+        &ext_st,
+    )?;
+    let runner = io::serve::MlirRunner::load_with_weights(&ext_mlir, &ext_st)?;
+    let out = runner.run(&[sample.to_host()?])?;
+    for (a, b) in expected.iter().zip(out[0].to_vec_f32()) {
+        assert!((a - b).abs() < 1e-4, "{} vs {}", a, b);
+    }
+    let _ = fs::remove_file(&ext_mlir);
+    let _ = fs::remove_file(&ext_st);
     Ok(())
 }
