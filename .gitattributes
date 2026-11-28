@@ -1,0 +1,3 @@
+docs/** linguist-documentation
+assets/** linguist-vendored
+benchmark.sh linguist-documentation
