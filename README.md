@@ -1,10 +1,10 @@
 # Jacobi
 
-A minimalist, zero-dependency machine learning framework for Rust with PyTorch-style ergonomics, compiled to CPUs, GPUs (NVIDIA CUDA, Apple Metal, AMD ROCm), and TPUs via [XLA/PJRT](https://openxla.org/xla).
+A minimalist, zero-dependency ML framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 
-- **Zero external dependencies & zero setup:** Direct PJRT C ABI bindings (`dlopen`/`dlsym`), hand-written StableHLO emitter, reverse-mode autodiff, `vmap`, neural network layers, optimizers, zero-dependency `#[module]` macro, and ML I/O (`.safetensors`, `.npy`, `.png`, `.wav`, `.csv`, byte-level BPE, SVG plots, StableHLO export, HTTP serving). No `protoc`, `libclang`, or manual setup—just `cargo add jacobi` and run.
-- **PyTorch-style ergonomics, XLA speed:** No `&engine` arguments, no `<B: Backend>` generics, and no manual JAX RNG key splitting. Call `manual_seed(42)`, `Tensor::rand`, `Tensor::randn`, `Tensor::randint`, `Tensor::randperm`, `nn::dropout`, and `logits.sample()` anywhere—Jacobi automatically threads PRNG state through `jit`, `for_loop`, `while_loop`, and `vmap` on device with zero host sync.
-- **Stateful optimizers & `#[module]`:** Use `Sgd::new(&model, lr)`, `Adam::new(&model, lr)`, `AdamW::new(&model, lr)` with `opt.step(&mut model, &grads)` and `opt.set_lr(new_lr)`—works identically eagerly and inside `jit`/`for_loop`.
+- **Zero dependencies, zero setup** — `cargo add jacobi` and run; PJRT plugins download automatically on first use.
+- **PyTorch ergonomics, XLA speed** — `jit`, `grad`, `vmap`, `for_loop`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), and implicit RNG with no backend generics or manual key splitting.
+- **Batteries included** — `#[module]`, `nn` layers, `.safetensors`, `.npy`, `.png`, `.wav`, `.csv`, BPE, StableHLO export, and HTTP serving.
 
 ## Quick Start
 
