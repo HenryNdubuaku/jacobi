@@ -327,6 +327,17 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) {
     );
 }
 
+/// Default bind host for [`serve_mlir`] and [`serve_mlir_with_weights`] (loopback only).
+/// Override via `JACOBI_SERVE_HOST` or by calling [`serve_mlir_on`] / [`serve_mlir_with_weights_on`].
+pub const DEFAULT_SERVE_HOST: &str = "127.0.0.1";
+
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HEADER_LINES: usize = 128;
+
+fn default_serve_host() -> String {
+    std::env::var("JACOBI_SERVE_HOST").unwrap_or_else(|_| DEFAULT_SERVE_HOST.to_string())
+}
+
 fn handle(stream: &mut TcpStream, signature: &str, runner: &MlirRunner) {
     let Ok(cloned) = stream.try_clone() else {
         return;
@@ -340,13 +351,33 @@ fn handle(stream: &mut TcpStream, signature: &str, runner: &MlirRunner) {
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let mut content_length = 0usize;
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADER_LINES {
+            respond(
+                stream,
+                "431 Request Header Fields Too Large",
+                "{\"error\":\"too many HTTP headers\"}",
+            );
+            return;
+        }
         if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            content_length = v.trim().parse().unwrap_or(0);
+            match v.trim().parse::<usize>() {
+                Ok(n) => content_length = n,
+                Err(_) => {
+                    respond(
+                        stream,
+                        "400 Bad Request",
+                        "{\"error\":\"invalid Content-Length header\"}",
+                    );
+                    return;
+                }
+            }
         }
     }
     if method == "GET" {
@@ -362,6 +393,14 @@ fn handle(stream: &mut TcpStream, signature: &str, runner: &MlirRunner) {
             stream,
             "405 Method Not Allowed",
             "{\"error\":\"use GET /, GET /health, or POST /predict for inference\"}",
+        );
+        return;
+    }
+    if content_length > MAX_REQUEST_BODY_BYTES {
+        respond(
+            stream,
+            "413 Payload Too Large",
+            "{\"error\":\"request body exceeds 64 MiB limit\"}",
         );
         return;
     }
@@ -387,10 +426,10 @@ fn handle(stream: &mut TcpStream, signature: &str, runner: &MlirRunner) {
     }
 }
 
-fn serve_runner(label: &str, runner: MlirRunner, port: u16) -> Result<()> {
+fn serve_runner(label: &str, runner: MlirRunner, host: &str, port: u16) -> Result<()> {
     let signature = runner.signature_json();
-    let listener = TcpListener::bind(("0.0.0.0", port))?;
-    println!("serving {} on http://0.0.0.0:{}", label, port);
+    let listener = TcpListener::bind((host, port))?;
+    println!("serving {} on http://{}:{}", label, host, port);
     println!("  signature: {}", signature);
     for mut stream in listener.incoming().flatten() {
         handle(&mut stream, &signature, &runner);
@@ -399,20 +438,95 @@ fn serve_runner(label: &str, runner: MlirRunner, port: u16) -> Result<()> {
 }
 
 /// Serve a standalone `.mlir` StableHLO model over HTTP JSON (`GET /`, `GET /health`, `POST /predict`).
+///
+/// Binds to `127.0.0.1` by default (set `JACOBI_SERVE_HOST` or use [`serve_mlir_on`] to expose
+/// on another interface).
 pub fn serve_mlir(path: impl AsRef<Path>, port: u16) -> Result<()> {
+    let host = default_serve_host();
+    serve_mlir_on(path, &host, port)
+}
+
+/// Serve a standalone `.mlir` StableHLO model on an explicit bind `host` and `port`.
+pub fn serve_mlir_on(path: impl AsRef<Path>, host: &str, port: u16) -> Result<()> {
     let path_str = path.as_ref().to_string_lossy().into_owned();
     let runner = MlirRunner::load_standalone(path.as_ref())?;
-    serve_runner(&path_str, runner, port)
+    serve_runner(&path_str, runner, host, port)
 }
 
 /// Serve a graph-only `.mlir` model paired with binary `.safetensors` weights loaded once onto
 /// device memory (`GET /`, `GET /health`, `POST /predict`).
+///
+/// Binds to `127.0.0.1` by default (set `JACOBI_SERVE_HOST` or use [`serve_mlir_with_weights_on`]
+/// to expose on another interface).
 pub fn serve_mlir_with_weights(
     mlir_path: impl AsRef<Path>,
     safetensors_path: impl AsRef<Path>,
     port: u16,
 ) -> Result<()> {
+    let host = default_serve_host();
+    serve_mlir_with_weights_on(mlir_path, safetensors_path, &host, port)
+}
+
+/// Serve a graph-only `.mlir` model paired with `.safetensors` weights on an explicit bind `host` and `port`.
+pub fn serve_mlir_with_weights_on(
+    mlir_path: impl AsRef<Path>,
+    safetensors_path: impl AsRef<Path>,
+    host: &str,
+    port: u16,
+) -> Result<()> {
     let path_str = mlir_path.as_ref().to_string_lossy().into_owned();
     let runner = MlirRunner::load_with_weights(mlir_path.as_ref(), safetensors_path.as_ref())?;
-    serve_runner(&path_str, runner, port)
+    serve_runner(&path_str, runner, host, port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_host_is_loopback() {
+        assert_eq!(DEFAULT_SERVE_HOST, "127.0.0.1");
+        if std::env::var_os("JACOBI_SERVE_HOST").is_none() {
+            assert_eq!(default_serve_host(), "127.0.0.1");
+        }
+    }
+
+    #[test]
+    fn http_handler_rejects_oversized_and_invalid_content_length() -> Result<()> {
+        let mlir = "module {\n  func.func @main(%0: tensor<2xf32>) -> (tensor<2xf32>) {\n    return %0 : tensor<2xf32>\n  }\n}\n";
+        let tmp = std::env::temp_dir().join(format!("jacobi_serve_test_{}.mlir", std::process::id()));
+        fs::write(&tmp, mlir)?;
+        let runner = MlirRunner::load_standalone(&tmp)?;
+        let _ = fs::remove_file(&tmp);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let addr = listener.local_addr()?;
+        let sig = runner.signature_json();
+
+        let send_raw = |req: &str| -> String {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(req.as_bytes()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            handle(&mut server, &sig, &runner);
+            drop(server);
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        let too_big = send_raw(
+            "POST /predict HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999\r\n\r\n",
+        );
+        assert!(too_big.starts_with("HTTP/1.1 413"), "{too_big}");
+
+        let bad_len = send_raw(
+            "POST /predict HTTP/1.1\r\nHost: localhost\r\nContent-Length: notanumber\r\n\r\n",
+        );
+        assert!(bad_len.starts_with("HTTP/1.1 400"), "{bad_len}");
+
+        let health = send_raw("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+        assert!(health.contains("\"status\":\"ok\""), "{health}");
+        Ok(())
+    }
 }
