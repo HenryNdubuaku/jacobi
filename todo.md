@@ -47,7 +47,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
   Let users attach custom backward rules for straight-through estimators and custom kernels.
 - [x] **Compiled conditionals (`cond`, `switch`)**
   Lower to `stablehlo.if` / `stablehlo.case` for MoE routing and branching inside `jit`.
-- [ ] **Forward-mode autodiff (`jvp`, `jacfwd`, `hvp`)**
+- [x] **Forward-mode autodiff (`jvp`, `jacfwd`, `hvp`)**
   Fast Hessian-vector products and tall Jacobians.
 
 ## Tier 4 (Multi-Device and Hardware Interop)

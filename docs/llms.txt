@@ -25,7 +25,7 @@ use jacobi::prelude::*;
 `optim` (`Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`),
 `manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`, `bernoulli`, `truncated_normal`, `kaiming_normal`, `kaiming_uniform`, `sample_top_k`, `sample_top_p`,
 `Backend`, `HostTensor`, `Prefetcher`, `Dataset`, `DataLoader`, `use_backend`, `backend_name`,
-`jit`, `jit_autocast`, `eval`, `eval_shape`, `TensorSpec`, `ravel_module`, `Unravel`, `checkpoint`, `remat`, `custom_vjp`, `grad`, `value_and_grad`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `cond`, `switch`, `JitFn`, `PendingCall`,
+`jit`, `jit_autocast`, `eval`, `eval_shape`, `TensorSpec`, `ravel_module`, `Unravel`, `checkpoint`, `remat`, `custom_vjp`, `grad`, `value_and_grad`, `jvp`, `jacfwd`, `hvp`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `cond`, `switch`, `JitFn`, `PendingCall`,
 and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ## 2. Hard Rules (Avoid PyTorch / Burn / Candle Hallucinations)
@@ -101,7 +101,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `jit_autocast(dtype: Dtype, func) -> JitFn<I, O, F>`, `jit_on(&engine, func)`
 - `PendingCall<O>` (`.is_ready() -> Result<bool>`, `.wait(self) -> Result<O>`)
 - `eval(f) -> Result<O>`, `eval_shape(&input, f) -> Result<Vec<TensorSpec>>`, `with_autocast(dtype: Dtype, f) -> R`
-- `grad(f, &params) -> P`, `value_and_grad(f, &params) -> (Tensor, P)`, `checkpoint(f, &input) -> O` / `remat(f, &input) -> O`, `custom_vjp(&input, fwd, bwd) -> O`, `jacobian(f, &x) -> Tensor`, `vmap(f, &inputs) -> O`
+- `grad(f, &params) -> P`, `value_and_grad(f, &params) -> (Tensor, P)`, `jvp(f, &primals, &tangents) -> (O, O)`, `hvp(f, &primals, &tangents) -> P`, `jacfwd(f, &x) -> Tensor`, `checkpoint(f, &input) -> O` / `remat(f, &input) -> O`, `custom_vjp(&input, fwd, bwd) -> O`, `jacobian(f, &x) -> Tensor`, `vmap(f, &inputs) -> O`
 - `for_loop(steps, init, |step, state| ...) -> S`
 - `scan(&xs, init, |carry, x_t| (next_carry, y_t)) -> (S, Y)`
 - `while_loop(init, |state| cond, |state| next_state) -> S`

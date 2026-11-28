@@ -360,6 +360,186 @@ pub fn grad<P: Module>(f: impl Fn(P) -> Tensor, params: &P) -> P {
     value_and_grad(f, params).1
 }
 
+/// Forward-mode automatic differentiation returning `(primal_output, tangent_output)`.
+///
+/// Computes the directional derivative (Jacobian-vector product) `df(primals)[tangents]`
+/// in a single forward pass for any `#[module]` input `I` and output `O`.
+/// Works eagerly and inside `jit`, `vmap`, and `grad`.
+pub fn jvp<I: Module, O: Module>(f: impl Fn(I) -> O, primals: &I, tangents: &I) -> (O, O) {
+    if !is_tracing() {
+        return match eval(|| jvp_traced(&f, primals, tangents)) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let tpl = f(primals.clone_via_leaves());
+                (module_error_like(&tpl, &e), module_error_like(&tpl, &e))
+            }
+        };
+    }
+    jvp_traced(&f, primals, tangents)
+}
+
+fn jvp_traced<I: Module, O: Module>(f: &dyn Fn(I) -> O, primals: &I, tangents: &I) -> (O, O) {
+    let p_leaves = leaves(primals);
+    let t_leaves = leaves(tangents);
+    if p_leaves.len() != t_leaves.len() {
+        let err = Error::msg(format!(
+            "jvp primals/tangents leaf count mismatch: {} vs {}",
+            p_leaves.len(),
+            t_leaves.len()
+        ));
+        with_active_trace(|tr| tr.record_error(err.clone()));
+        let tpl = f(primals.clone_via_leaves());
+        return (module_error_like(&tpl, &err), module_error_like(&tpl, &err));
+    }
+
+    struct JvpSetup {
+        barrier_tensors: Vec<Tensor>,
+        barrier_vals: Vec<Val>,
+        tangent_vals: Vec<Val>,
+    }
+
+    let setup: Result<JvpSetup> = with_active_trace(|tr| {
+        let mut barrier_tensors = Vec::with_capacity(p_leaves.len());
+        let mut barrier_vals = Vec::with_capacity(p_leaves.len());
+        let mut tangent_vals = Vec::with_capacity(t_leaves.len());
+        let vmap_prefix = tr.vmap_prefix.clone();
+        for (pt, tt) in p_leaves.iter().zip(&t_leaves) {
+            let mut pb = tr.lift(pt)?;
+            let mut tb = tr.lift(tt)?;
+            let max_b = pb.bdims.max(tb.bdims).max(vmap_prefix.len());
+            let prefix: Vec<usize> = if max_b == vmap_prefix.len() {
+                vmap_prefix.clone()
+            } else if pb.bdims == max_b {
+                pb.val.shape[..max_b].to_vec()
+            } else {
+                tb.val.shape[..max_b].to_vec()
+            };
+            if pb.bdims < max_b {
+                let per = per_shape(&pb);
+                pb = BVal {
+                    val: tr.graph.align(&pb, &prefix, &per),
+                    bdims: max_b,
+                };
+            }
+            if tb.bdims < max_b {
+                let per = per_shape(&tb);
+                tb = BVal {
+                    val: tr.graph.align(&tb, &prefix, &per),
+                    bdims: max_b,
+                };
+            }
+            if pb.val.shape != tb.val.shape {
+                return Err(Error::msg(format!(
+                    "jvp primal shape {:?} != tangent shape {:?}",
+                    pb.val.shape, tb.val.shape
+                )));
+            }
+            let bar = tr.graph.emit(
+                OpKind::Barrier,
+                vec![pb.val.id],
+                pb.val.shape.clone(),
+                pb.val.dtype,
+            );
+            barrier_tensors.push(tr.wrap(BVal {
+                val: bar.clone(),
+                bdims: pb.bdims,
+            }));
+            barrier_vals.push(bar);
+            tangent_vals.push(tb.val);
+        }
+        Ok(JvpSetup {
+            barrier_tensors,
+            barrier_vals,
+            tangent_vals,
+        })
+    })
+    .unwrap();
+
+    let JvpSetup {
+        barrier_tensors,
+        barrier_vals,
+        tangent_vals,
+    } = match setup {
+        Ok(v) => v,
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e.clone()));
+            let tpl = f(primals.clone_via_leaves());
+            return (module_error_like(&tpl, &e), module_error_like(&tpl, &e));
+        }
+    };
+
+    let p_in = unflatten(primals, &barrier_tensors).expect("jvp primal unflatten");
+    let out = f(p_in);
+    let out_leaves = leaves(&out);
+
+    let tan_res: Result<Vec<Tensor>> = with_active_trace(|tr| {
+        let mut out_bvals = Vec::with_capacity(out_leaves.len());
+        for t in &out_leaves {
+            out_bvals.push(tr.lift(t)?);
+        }
+        let out_vals: Vec<Val> = out_bvals.iter().map(|b| b.val.clone()).collect();
+        let dy_vals = tr
+            .graph
+            .forward_jvp(&barrier_vals, &tangent_vals, &out_vals)?;
+        Ok(dy_vals
+            .into_iter()
+            .zip(&out_bvals)
+            .map(|(val, b)| {
+                tr.wrap(BVal {
+                    val,
+                    bdims: b.bdims,
+                })
+            })
+            .collect())
+    })
+    .unwrap();
+
+    match tan_res {
+        Ok(tan_leaves) => {
+            let tan_out = unflatten(&out, &tan_leaves).expect("jvp tangent unflatten");
+            (out, tan_out)
+        }
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e.clone()));
+            let err_out = module_error_like(&out, &e);
+            (out, err_out)
+        }
+    }
+}
+
+/// Forward-mode Jacobian of `f: Tensor -> Tensor` (efficient for tall Jacobians where `out_dim >= in_dim`).
+///
+/// Given `x` of shape `in_shape` and `f(x)` of shape `out_shape`, returns a tensor of shape
+/// `[out_shape..., in_shape...]`.
+pub fn jacfwd(f: impl Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
+    let in_shape = x.shape();
+    let in_numel: usize = in_shape.iter().product::<usize>().max(1);
+    let basis = Tensor::eye(in_numel).to_dtype(x.dtype());
+    let cols = vmap(
+        |e_i: Tensor| {
+            let tangent = e_i.reshape(&in_shape);
+            jvp(&f, x, &tangent).1
+        },
+        &basis,
+    );
+    // cols has shape [in_numel, out_shape...] -> permute to [out_shape..., in_numel] -> reshape [out_shape..., in_shape...]
+    let cshape = cols.shape();
+    let out_shape = &cshape[1..];
+    let mut perm: Vec<usize> = (1..cshape.len()).collect();
+    perm.push(0);
+    let mut final_shape = out_shape.to_vec();
+    final_shape.extend_from_slice(&in_shape);
+    cols.permute(&perm).reshape(&final_shape)
+}
+
+/// Hessian-vector product `H(f)(primals) @ tangents` computed via forward-over-reverse autodiff
+/// (`jvp(grad(f), primals, tangents)`).
+///
+/// Works on arbitrary `#[module]` parameter trees in O(1) passes regardless of parameter count.
+pub fn hvp<P: Module>(f: impl Fn(P) -> Tensor, primals: &P, tangents: &P) -> P {
+    jvp(|p| grad(&f, &p), primals, tangents).1
+}
+
 /// Compute the full Jacobian of a vector-valued function `f: Tensor -> Tensor`.
 pub fn jacobian(f: impl Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
     if !is_tracing() {

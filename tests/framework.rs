@@ -2370,3 +2370,82 @@ fn compiled_cond_and_switch_with_vjp_and_vmap() -> Result<()> {
     assert_close(&vmapped.to_vec_f32()?, &[2.0, 6.0, 4.0, 10.0], 1e-5);
     Ok(())
 }
+
+#[test]
+fn forward_mode_jvp_jacfwd_and_hvp() -> Result<()> {
+    init_cpu();
+
+    // 1. jvp on nonlinear function f(x) = [x0^2 + sin(x1), x0 * exp(x1)]
+    let x = Tensor::from_f32(&[2.0, 0.5], &[2]);
+    let v = Tensor::from_f32(&[1.0, -3.0], &[2]);
+    let f_vec = |t: Tensor| {
+        let a = t.index(0);
+        let b = t.index(1);
+        let y0 = &a * &a + b.sin();
+        let y1 = &a * b.exp();
+        Tensor::stack(&[&y0, &y1], 0)
+    };
+    let (y, dy) = jvp(f_vec, &x, &v);
+    let expected_y = [4.0 + 0.5_f32.sin(), 2.0 * 0.5_f32.exp()];
+    let expected_dy = [
+        2.0 * 2.0 * 1.0 + 0.5_f32.cos() * (-3.0),
+        0.5_f32.exp() * 1.0 + 2.0 * 0.5_f32.exp() * (-3.0),
+    ];
+    assert_close(&y.to_vec_f32()?, &expected_y, 1e-5);
+    assert_close(&dy.to_vec_f32()?, &expected_dy, 1e-5);
+
+    // 2. jacfwd agrees with reverse-mode jacobian on tall function R^2 -> R^4
+    let f_tall = |t: Tensor| {
+        let a = t.index(0);
+        let b = t.index(1);
+        let y0 = &a * &b;
+        let y1 = a.powf(3.0);
+        let y2 = (a + &b).tanh();
+        let y3 = b.exp();
+        Tensor::stack(&[&y0, &y1, &y2, &y3], 0)
+    };
+    let jf = jacfwd(f_tall, &x);
+    let jr = jacobian(f_tall, &x);
+    assert_eq!(jf.shape(), vec![4, 2]);
+    assert_close(&jf.to_vec_f32()?, &jr.to_vec_f32()?, 1e-4);
+
+    // 3. hvp (forward-over-reverse) matches analytical Hessian * v on f(x) = x0^3 + 2*x0*x1^2 + x1^4
+    // H = [[6*x0, 4*x1], [4*x1, 4*x0 + 12*x1^2]]
+    let xh = Tensor::from_f32(&[2.0, 3.0], &[2]);
+    let vh = Tensor::from_f32(&[1.0, -2.0], &[2]);
+    let hv = hvp(
+        |t: Tensor| {
+            let a = t.index(0);
+            let b = t.index(1);
+            a.powf(3.0) + (&a * &b * &b) * 2.0 + b.powf(4.0)
+        },
+        &xh,
+        &vh,
+    );
+    // H(2, 3) = [[12, 12], [12, 8 + 108]] = [[12, 12], [12, 116]]
+    // H @ [1, -2] = [12 - 24, 12 - 232] = [-12, -220]
+    assert_close(&hv.to_vec_f32()?, &[-12.0, -220.0], 1e-3);
+
+    // 4. hvp works on a multi-leaf #[module] struct (Linear) inside jit!
+    manual_seed(3);
+    let lin = Linear::new(3, 2);
+    let tan_lin = Linear {
+        w: Tensor::ones(&[3, 2]),
+        b: Tensor::ones(&[2]),
+    };
+    let bx = Tensor::randn(&[4, 3]);
+    let bx_ref = bx.clone();
+    let jit_hvp = jit(move |(m, tm): (Linear, Linear)| {
+        hvp(|p: Linear| p.forward(&bx).powf(2.0).sum(), &m, &tm)
+    });
+    let h_lin = jit_hvp.call((lin, tan_lin.clone()))?;
+    assert_eq!(h_lin.w.shape(), vec![3, 2]);
+    // For L(W, b) = sum((X W + b)^2), dY = X v_W + v_b, so:
+    // H_W = 2 X^T dY, H_b = 2 sum_axis(dY, 0).
+    let dy_ref = bx_ref.matmul(&tan_lin.w) + &tan_lin.b;
+    let exp_hw = bx_ref.transpose().matmul(&dy_ref) * 2.0;
+    let exp_hb = dy_ref.sum_axis(0) * 2.0;
+    assert_close(&h_lin.w.to_vec_f32()?, &exp_hw.to_vec_f32()?, 1e-4);
+    assert_close(&h_lin.b.to_vec_f32()?, &exp_hb.to_vec_f32()?, 1e-4);
+    Ok(())
+}
