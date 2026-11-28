@@ -58,7 +58,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `Tensor::from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Tensor>`
 - `Tensor::scalar(v: f64) -> Tensor`, `Tensor::scalar_i32(v: i32)`, `Tensor::scalar_i64(v: i64)`
 - `Tensor::zeros(shape)`, `Tensor::ones(shape)`, `Tensor::full(shape, val: f64)`
-- `Tensor::arange(start: f64, stop: f64, step: f64)`, `Tensor::linspace(start: f64, stop: f64, steps: usize)`
+- `Tensor::arange(start: f64, stop: f64, step: f64)`, `Tensor::linspace(start: f64, stop: f64, steps: usize)`, `Tensor::eye(n)`
 
 ### Implicit RNG
 - `manual_seed(seed: u64)` / `set_seed(seed: u64)`
@@ -76,16 +76,16 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - Binary: `add`, `sub`, `mul`, `div`, `pow(&Tensor)`, `powf(f64)`, `maximum`, `minimum`, `max_scalar(f64)`, `min_scalar(f64)`, `clamp(lo, hi)`, `modulo`
 - Unary: `neg`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `log_sigmoid`, `relu`, `leaky_relu(slope)`, `elu(alpha)`, `softplus`, `mish`, `gelu`, `silu`, `floor`, `ceil`, `round`, `sign`
 - Comparisons: `eq_tensor`, `ne_tensor`, `lt`, `le`, `gt`, `ge`, `eq_scalar`, `ne_scalar`, `lt_scalar`, `le_scalar`, `gt_scalar`, `ge_scalar`
-- Conditional: `Tensor::where_select(cond, on_true, on_false)`, `cond.where_scalars(on_true: f64, on_false: f64)`
-- Reductions: `sum()`, `sum_axis(ax)`, `sum_axes(&[ax])`, `mean()`, `mean_axis(ax)`, `mean_axes(&[ax])`, `max()`, `max_axis(ax)`, `min()`, `min_axis(ax)`, `var()`, `var_axis(ax)`, `std()`, `std_axis(ax)`, `norm()`, `logsumexp()`, `logsumexp_axis(ax)`, `softmax()`, `softmax_axis(ax)`, `log_softmax()`, `log_softmax_axis(ax)`
+- Conditional and predicates: `Tensor::where_select(cond, on_true, on_false)`, `cond.where_scalars(on_true: f64, on_false: f64)`, `masked_fill(&mask, value)`, `is_nan()`, `is_inf()`, `is_finite()`
+- Reductions: `sum()`, `sum_axis(ax)`, `sum_axes(&[ax])`, `mean()`, `mean_axis(ax)`, `mean_axes(&[ax])`, `max()`, `max_axis(ax)`, `min()`, `min_axis(ax)`, `prod()`, `prod_axis(ax)`, `prod_axes(&[ax])`, `all()`, `all_axis(ax)`, `any()`, `any_axis(ax)`, `var()`, `var_axis(ax)`, `std()`, `std_axis(ax)`, `norm()`, `logsumexp()`, `logsumexp_axis(ax)`, `softmax()`, `softmax_axis(ax)`, `log_softmax()`, `log_softmax_axis(ax)`
 
 ### Linear Algebra, Shapes, Indexing, and Vision
 - `a.matmul(&b)`, `a.matmul_in(&b, out_dtype: Dtype)`, `einsum(subscripts: &str, operands: &[&Tensor])` (also `Tensor::einsum`)
-- `reshape(&[...])`, `flatten()`, `unsqueeze(ax)`, `squeeze(ax)`, `broadcast_to(&[...])`, `transpose()`, `permute(&[...])`, `reverse(&[...])`
+- `reshape(&[...])`, `flatten()`, `unsqueeze(ax)`, `squeeze(ax)`, `broadcast_to(&[...])`, `transpose()`, `permute(&[...])`, `reverse(&[...])`, `triu(diag)`, `tril(diag)`, `diag()`, `chunk(n, ax)`, `split(&sizes, ax)`, `repeat(&[...])`, `roll(shift, ax)`
 - `pad(&[(lo, hi), ...], pad_value: f64)`, `Tensor::concat(&[&a, &b], axis)`, `Tensor::stack(&[&a, &b], axis)`
 - `slice_axis(axis, start, end)`, `dynamic_slice(&start, size)`
 - `take(&indices)`, `index(idx: isize)`, `gather(axis, &indices)`, `scatter_add(axis, &indices, &updates)`
-- `sort()`, `argsort()`, `argmax()`, `argmin()`, `one_hot(depth)`, `bincount(bins)`, `cumsum()`, `cumsum_axis(axis)`
+- `sort()`, `argsort()`, `argmax()`, `argmin()`, `one_hot(depth)`, `bincount(bins)`, `cumsum()`, `cumsum_axis(axis)`, `cumprod()`, `cumprod_axis(axis)`
 - `conv1d(&k, stride, pad)`, `conv1d_grouped(&k, stride, pad, groups)`
 - `conv2d(&k, [sh, sw], [(ph0, ph1), (pw0, pw1)])`, `conv2d_grouped(&k, stride, pad, groups)`
 - `conv3d(&k, [sd, sh, sw], pad)`, `conv3d_grouped(&k, stride, pad, groups)`

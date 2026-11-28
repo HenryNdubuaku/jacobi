@@ -6,7 +6,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
 
 - [x] **Activations and losses (`nn`)**
   Add `log_softmax`, `log_sigmoid`, `leaky_relu`, `elu`, `softplus`, `mish`, `swiglu`, `bce_with_logits`, `l1_loss`, `smooth_l1_loss`, `huber_loss`, `kl_div`, `cosine_similarity`, plus `ignore_index` and `label_smoothing` on `cross_entropy`.
-- [ ] **Everyday tensor helpers (`tensor`)**
+- [x] **Everyday tensor helpers (`tensor`)**
   Add `triu`, `tril`, `diag`, `eye`, `chunk`, `split`, `repeat`, `roll`, `masked_fill`, `all`, `any`, `prod`, `cumprod`, `is_nan`, `is_inf`, and `is_finite`.
 - [ ] **Schedules, EMA, and optimizers (`optim`)**
   Add `linear_warmup`, `step_decay`, `one_cycle`, `Ema` (exponential moving average weights), `RMSprop`, and `Muon`.

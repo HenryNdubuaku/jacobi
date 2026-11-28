@@ -1230,3 +1230,119 @@ fn activations_and_losses() -> Result<()> {
     assert_close(&dce[6..9], &[0.0, 0.0, 0.0], 1e-6);
     Ok(())
 }
+
+#[test]
+fn everyday_tensor_helpers() -> Result<()> {
+    init_cpu();
+
+    // eye, triu, tril, diag
+    let eye = Tensor::eye(3);
+    assert_close(
+        &eye.to_vec_f32()?,
+        &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        1e-6,
+    );
+    let m = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], &[3, 3]);
+    assert_close(
+        &m.triu(0).to_vec_f32()?,
+        &[1.0, 2.0, 3.0, 0.0, 5.0, 6.0, 0.0, 0.0, 9.0],
+        1e-6,
+    );
+    assert_close(
+        &m.triu(1).to_vec_f32()?,
+        &[0.0, 2.0, 3.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0],
+        1e-6,
+    );
+    assert_close(
+        &m.tril(0).to_vec_f32()?,
+        &[1.0, 0.0, 0.0, 4.0, 5.0, 0.0, 7.0, 8.0, 9.0],
+        1e-6,
+    );
+    assert_close(&m.diag().to_vec_f32()?, &[1.0, 5.0, 9.0], 1e-6);
+    assert_close(
+        &Tensor::from_f32(&[2.0, 4.0], &[2]).diag().to_vec_f32()?,
+        &[2.0, 0.0, 0.0, 4.0],
+        1e-6,
+    );
+
+    // chunk, split, repeat, roll, masked_fill
+    let v = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5]);
+    let chunks = v.chunk(2, 0);
+    assert_eq!(chunks.len(), 2);
+    assert_close(&chunks[0].to_vec_f32()?, &[1.0, 2.0, 3.0], 1e-6);
+    assert_close(&chunks[1].to_vec_f32()?, &[4.0, 5.0], 1e-6);
+
+    let splits = v.split(&[1, 3, 1], 0);
+    assert_eq!(splits.len(), 3);
+    assert_close(&splits[1].to_vec_f32()?, &[2.0, 3.0, 4.0], 1e-6);
+
+    let rep = Tensor::from_f32(&[1.0, 2.0], &[1, 2]).repeat(&[2, 3]);
+    assert_eq!(rep.shape(), vec![2, 6]);
+    assert_close(
+        &rep.to_vec_f32()?,
+        &[1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+        1e-6,
+    );
+
+    assert_close(
+        &v.roll(2, 0).to_vec_f32()?,
+        &[4.0, 5.0, 1.0, 2.0, 3.0],
+        1e-6,
+    );
+    assert_close(
+        &v.roll(-1, 0).to_vec_f32()?,
+        &[2.0, 3.0, 4.0, 5.0, 1.0],
+        1e-6,
+    );
+
+    let mf = v.masked_fill(&v.gt_scalar(3.0), -1.0);
+    assert_close(&mf.to_vec_f32()?, &[1.0, 2.0, 3.0, -1.0, -1.0], 1e-6);
+
+    // all, any
+    let b = Tensor::from_f32(&[1.0, 2.0, 0.0, 4.0], &[2, 2]).gt_scalar(0.0);
+    assert_eq!(b.all().to_vec_f32()?, vec![0.0]);
+    assert_eq!(b.any().to_vec_f32()?, vec![1.0]);
+    assert_eq!(b.all_axis(1).to_vec_f32()?, vec![1.0, 0.0]);
+    assert_eq!(b.any_axis(1).to_vec_f32()?, vec![1.0, 1.0]);
+
+    // prod & cumprod (including VJP with zero element!)
+    let p_in = Tensor::from_f32(&[2.0, 3.0, 4.0, 5.0], &[4]);
+    assert!((p_in.prod().item()? - 120.0).abs() < 1e-4);
+    assert_close(
+        &p_in.cumprod().to_vec_f32()?,
+        &[2.0, 6.0, 24.0, 120.0],
+        1e-4,
+    );
+    let dp = grad(|t: Tensor| t.prod(), &p_in).to_vec_f32()?;
+    assert_close(&dp, &[60.0, 40.0, 30.0, 24.0], 1e-4);
+
+    let p_zero = Tensor::from_f32(&[2.0, 0.0, 5.0], &[3]);
+    let dp_zero = grad(|t: Tensor| t.prod(), &p_zero).to_vec_f32()?;
+    assert_close(&dp_zero, &[0.0, 10.0, 0.0], 1e-5);
+
+    let cp_odd = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5]);
+    assert_close(
+        &cp_odd.cumprod().to_vec_f32()?,
+        &[1.0, 2.0, 6.0, 24.0, 120.0],
+        1e-4,
+    );
+
+    // is_nan, is_inf, is_finite
+    let special = Tensor::from_f32(
+        &[1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0],
+        &[5],
+    );
+    assert_eq!(
+        special.is_nan().to_vec_f32()?,
+        vec![0.0, 1.0, 0.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        special.is_inf().to_vec_f32()?,
+        vec![0.0, 0.0, 1.0, 1.0, 0.0]
+    );
+    assert_eq!(
+        special.is_finite().to_vec_f32()?,
+        vec![1.0, 0.0, 0.0, 0.0, 1.0]
+    );
+    Ok(())
+}

@@ -395,21 +395,41 @@ impl Tensor {
 
     /// Log-depth work-efficient Blelloch parallel prefix sum along `axis`.
     pub fn cumsum_axis(&self, axis: usize) -> Self {
+        self.prefix_scan_axis(axis, "add", 0.0, "cumsum_axis")
+    }
+
+    /// Log-depth work-efficient Blelloch parallel prefix product along the last axis.
+    pub fn cumprod(&self) -> Self {
+        let rank = self.ndim();
+        if rank == 0 {
+            return Self::from_error(Error::msg("cumprod requires rank >= 1"));
+        }
+        self.cumprod_axis(rank - 1)
+    }
+
+    /// Log-depth work-efficient Blelloch parallel prefix product along `axis`.
+    pub fn cumprod_axis(&self, axis: usize) -> Self {
+        self.prefix_scan_axis(axis, "multiply", 1.0, "cumprod_axis")
+    }
+
+    fn prefix_scan_axis(&self, axis: usize, op: &str, identity: f64, label: &str) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
             Err(e) => return Self::from_error(e),
         };
+        let op = op.to_string();
+        let label = label.to_string();
         trace_or_eager(eng.as_ref(), |tr| {
             let v = tr.lift(self)?;
             let per = per_shape(&v);
             if axis >= per.len() {
                 return Err(Error::msg(format!(
-                    "cumsum_axis {} out of range for shape {:?}",
-                    axis, per
+                    "{} {} out of range for shape {:?}",
+                    label, axis, per
                 )));
             }
             let full_axis = v.bdims + axis;
-            let val = blelloch_scan(&mut tr.graph, &v.val, full_axis)?;
+            let val = blelloch_scan(&mut tr.graph, &v.val, full_axis, &op, identity)?;
             Ok(BVal {
                 val,
                 bdims: v.bdims,
@@ -453,8 +473,15 @@ fn build_flat_gather_indices(
 }
 
 /// Work-efficient recursive Blelloch parallel prefix scan (`O(n)` work, `O(log n)` depth)
-/// supporting arbitrary sequence length `n` (even or odd) and arbitrary rank/axis.
-fn blelloch_scan(graph: &mut crate::ir::graph::Graph, x: &Val, axis: usize) -> Result<Val> {
+/// supporting arbitrary associative binary `op` (e.g. `"add"`, `"multiply"`), arbitrary
+/// sequence length `n` (even or odd), and arbitrary rank/axis.
+fn blelloch_scan(
+    graph: &mut crate::ir::graph::Graph,
+    x: &Val,
+    axis: usize,
+    op: &str,
+    identity: f64,
+) -> Result<Val> {
     let n = x.shape[axis];
     if n <= 1 {
         return Ok(x.clone());
@@ -497,13 +524,14 @@ fn blelloch_scan(graph: &mut crate::ir::graph::Graph, x: &Val, axis: usize) -> R
     let even = graph.reshape(&even_u, half_shape.clone());
     let odd = graph.reshape(&odd_u, half_shape.clone());
 
-    let pair_sums = graph.ewise("add", even.clone(), odd)?;
-    let scanned_pairs = blelloch_scan(graph, &pair_sums, axis)?;
+    let pair_combined = graph.ewise(op, even.clone(), odd)?;
+    let scanned_pairs = blelloch_scan(graph, &pair_combined, axis, op, identity)?;
 
     let new_even = if m > 1 {
         let mut z_shape = x.shape.clone();
         z_shape[axis] = 1;
-        let zero_head = graph.zeros(&z_shape, x.dtype);
+        let id_c = graph.constant(identity, x.dtype);
+        let id_head = graph.broadcast(&id_c, &z_shape);
         let mut pref_shape = x.shape.clone();
         pref_shape[axis] = m - 1;
         let prev_pairs = graph.emit(
@@ -514,11 +542,11 @@ fn blelloch_scan(graph: &mut crate::ir::graph::Graph, x: &Val, axis: usize) -> R
         );
         let shifted = graph.emit(
             OpKind::Concat(axis),
-            vec![zero_head.id, prev_pairs.id],
+            vec![id_head.id, prev_pairs.id],
             half_shape.clone(),
             x.dtype,
         );
-        graph.ewise("add", even, shifted)?
+        graph.ewise(op, even, shifted)?
     } else {
         even
     };
@@ -552,7 +580,7 @@ fn blelloch_scan(graph: &mut crate::ir::graph::Graph, x: &Val, axis: usize) -> R
             one_shape,
             x.dtype,
         );
-        let last_out = graph.ewise("add", last_in, last_pref)?;
+        let last_out = graph.ewise(op, last_in, last_pref)?;
         Ok(graph.emit(
             OpKind::Concat(axis),
             vec![interleaved.id, last_out.id],

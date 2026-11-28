@@ -440,4 +440,189 @@ impl Tensor {
             Ok(BVal { val, bdims: 0 })
         })
     }
+
+    /// Create an `n x n` `f32` identity matrix.
+    pub fn eye(n: usize) -> Self {
+        if n == 0 {
+            return Self::full(&[0, 0], 0.0, Dtype::F32);
+        }
+        let rows = Self::arange(0.0, n as f64, 1.0).reshape(&[n, 1]);
+        let cols = Self::arange(0.0, n as f64, 1.0).reshape(&[1, n]);
+        rows.eq_tensor(&cols).where_scalars(1.0, 0.0)
+    }
+
+    /// Upper triangular part of a matrix (or batch of matrices along the last two axes).
+    /// Elements below the `diagonal`-th diagonal are zeroed.
+    pub fn triu(&self, diagonal: isize) -> Self {
+        let shape = self.shape();
+        if shape.len() < 2 {
+            return Self::from_error(Error::msg(format!(
+                "triu requires rank >= 2, got shape {:?}",
+                shape
+            )));
+        }
+        let m = shape[shape.len() - 2];
+        let n = shape[shape.len() - 1];
+        let rows = Self::arange(0.0, m as f64, 1.0).reshape(&[m, 1]);
+        let cols = Self::arange(0.0, n as f64, 1.0).reshape(&[1, n]);
+        let mask = (cols - rows).ge_scalar(diagonal as f64);
+        Self::where_select(&mask, self, &self.zeros_like())
+    }
+
+    /// Lower triangular part of a matrix (or batch of matrices along the last two axes).
+    /// Elements above the `diagonal`-th diagonal are zeroed.
+    pub fn tril(&self, diagonal: isize) -> Self {
+        let shape = self.shape();
+        if shape.len() < 2 {
+            return Self::from_error(Error::msg(format!(
+                "tril requires rank >= 2, got shape {:?}",
+                shape
+            )));
+        }
+        let m = shape[shape.len() - 2];
+        let n = shape[shape.len() - 1];
+        let rows = Self::arange(0.0, m as f64, 1.0).reshape(&[m, 1]);
+        let cols = Self::arange(0.0, n as f64, 1.0).reshape(&[1, n]);
+        let mask = (cols - rows).le_scalar(diagonal as f64);
+        Self::where_select(&mask, self, &self.zeros_like())
+    }
+
+    /// Extract the diagonal of a 2D matrix as a 1D vector, or construct a diagonal 2D matrix from a 1D vector.
+    pub fn diag(&self) -> Self {
+        let shape = self.shape();
+        match shape.as_slice() {
+            [n] => {
+                let n = *n;
+                if n == 0 {
+                    return Self::full(&[0, 0], 0.0, self.dtype());
+                }
+                let rows = Self::arange(0.0, n as f64, 1.0).reshape(&[n, 1]);
+                let cols = Self::arange(0.0, n as f64, 1.0).reshape(&[1, n]);
+                let mask = rows.eq_tensor(&cols);
+                let zeros = Self::full(&[n, n], 0.0, self.dtype());
+                Self::where_select(&mask, &self.unsqueeze(1), &zeros)
+            }
+            [m, n] => {
+                let k = (*m).min(*n);
+                if k == 0 {
+                    return Self::full(&[0], 0.0, self.dtype());
+                }
+                let idx = (Self::arange(0.0, k as f64, 1.0) * ((*n + 1) as f64)).to_i64();
+                self.flatten().take(&idx)
+            }
+            _ => Self::from_error(Error::msg(format!(
+                "diag expects a 1D or 2D tensor, got shape {:?}",
+                shape
+            ))),
+        }
+    }
+
+    /// Split tensor into up to `chunks` contiguous slices along `axis`.
+    pub fn chunk(&self, chunks: usize, axis: usize) -> Vec<Self> {
+        let shape = self.shape();
+        if chunks == 0 {
+            return vec![Self::from_error(Error::msg("chunk count must be positive"))];
+        }
+        if axis >= shape.len() {
+            return vec![Self::from_error(Error::msg(format!(
+                "chunk axis {} out of range for shape {:?}",
+                axis, shape
+            )))];
+        }
+        let dim = shape[axis];
+        let step = dim.div_ceil(chunks);
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < dim {
+            let end = (start + step).min(dim);
+            out.push(self.slice_axis(axis, start, end));
+            start = end;
+        }
+        out
+    }
+
+    /// Split tensor into slices with explicit `sizes` along `axis`.
+    pub fn split(&self, sizes: &[usize], axis: usize) -> Vec<Self> {
+        let shape = self.shape();
+        if axis >= shape.len() {
+            return vec![Self::from_error(Error::msg(format!(
+                "split axis {} out of range for shape {:?}",
+                axis, shape
+            )))];
+        }
+        let total: usize = sizes.iter().sum();
+        if total != shape[axis] {
+            return vec![Self::from_error(Error::msg(format!(
+                "split sizes {:?} sum to {}, expected axis {} size {}",
+                sizes, total, axis, shape[axis]
+            )))];
+        }
+        let mut out = Vec::with_capacity(sizes.len());
+        let mut start = 0;
+        for &sz in sizes {
+            out.push(self.slice_axis(axis, start, start + sz));
+            start += sz;
+        }
+        out
+    }
+
+    /// Tile/repeat tensor `repeats[d]` times along each dimension (PyTorch `Tensor::repeat` semantics).
+    pub fn repeat(&self, repeats: &[usize]) -> Self {
+        let shape = self.shape();
+        if repeats.len() < shape.len() {
+            return Self::from_error(Error::msg(format!(
+                "repeat expects at least {} dimensions for shape {:?}, got {}",
+                shape.len(),
+                shape,
+                repeats.len()
+            )));
+        }
+        let mut cur = self.clone();
+        let mut cur_shape = shape;
+        while cur_shape.len() < repeats.len() {
+            cur = cur.unsqueeze(0);
+            cur_shape.insert(0, 1);
+        }
+        for (d, &r) in repeats.iter().enumerate() {
+            if r == 0 {
+                return Self::from_error(Error::msg("repeat count must be positive"));
+            }
+            if r == 1 {
+                continue;
+            }
+            let dim_size = cur_shape[d];
+            let mut expanded = cur_shape.clone();
+            expanded.insert(d, 1);
+            let mut bcast = expanded.clone();
+            bcast[d] = r;
+            cur_shape[d] = r * dim_size;
+            cur = cur
+                .reshape(&expanded)
+                .broadcast_to(&bcast)
+                .reshape(&cur_shape);
+        }
+        cur
+    }
+
+    /// Circularly shift elements along `axis` by `shift` positions.
+    pub fn roll(&self, shift: isize, axis: usize) -> Self {
+        let shape = self.shape();
+        if axis >= shape.len() {
+            return Self::from_error(Error::msg(format!(
+                "roll axis {} out of range for shape {:?}",
+                axis, shape
+            )));
+        }
+        let n = shape[axis];
+        if n <= 1 {
+            return self.clone();
+        }
+        let s = ((shift % n as isize) + n as isize) as usize % n;
+        if s == 0 {
+            return self.clone();
+        }
+        let tail = self.slice_axis(axis, n - s, n);
+        let head = self.slice_axis(axis, 0, n - s);
+        Self::concat(&[&tail, &head], axis)
+    }
 }

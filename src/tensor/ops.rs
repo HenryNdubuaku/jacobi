@@ -179,6 +179,36 @@ impl Tensor {
         self * &self.softplus().tanh()
     }
 
+    /// Elementwise IEEE 754 NaN test returning boolean (`I1`) tensor.
+    pub fn is_nan(&self) -> Self {
+        if !self.dtype().is_float() {
+            return Tensor::full(&self.shape(), 0.0, Dtype::I1);
+        }
+        self.ne_tensor(self)
+    }
+
+    /// Elementwise infinity (`+inf` or `-inf`) test returning boolean (`I1`) tensor.
+    pub fn is_inf(&self) -> Self {
+        if !self.dtype().is_float() {
+            return Tensor::full(&self.shape(), 0.0, Dtype::I1);
+        }
+        self.abs().eq_scalar(f64::INFINITY)
+    }
+
+    /// Elementwise finiteness test (neither NaN nor infinite) returning boolean (`I1`) tensor.
+    pub fn is_finite(&self) -> Self {
+        if !self.dtype().is_float() {
+            return Tensor::full(&self.shape(), 1.0, Dtype::I1);
+        }
+        self.abs().lt_scalar(f64::INFINITY)
+    }
+
+    /// Replace elements where `mask` (`I1`) is `true` with scalar `value`.
+    pub fn masked_fill(&self, mask: &Tensor, value: f64) -> Self {
+        let fill = Tensor::constant(value, self.dtype());
+        Tensor::where_select(mask, &fill, self)
+    }
+
     // ------------------------------------------------------------------
     // Comparisons & Conditional Select
     // ------------------------------------------------------------------
@@ -405,6 +435,49 @@ impl Tensor {
     }
     pub fn min_axis(&self, axis: usize) -> Self {
         self.reduce_op("minimum", f64::INFINITY, Some(&[axis]), false)
+    }
+
+    /// Product of all elements. Differentiable (including when zeros are present).
+    pub fn prod(&self) -> Self {
+        self.reduce_op("multiply", 1.0, None, false)
+    }
+
+    /// Product of elements along `axis`.
+    pub fn prod_axis(&self, axis: usize) -> Self {
+        self.reduce_op("multiply", 1.0, Some(&[axis]), false)
+    }
+
+    /// Product of elements across `axes`.
+    pub fn prod_axes(&self, axes: &[usize]) -> Self {
+        self.reduce_op("multiply", 1.0, Some(axes), false)
+    }
+
+    fn bool_reduce(&self, reducer: &str, init: f64, axes: Option<&[usize]>) -> Self {
+        if self.dtype() == Dtype::I1 {
+            self.reduce_op(reducer, init, axes, false)
+        } else {
+            self.ne_scalar(0.0).reduce_op(reducer, init, axes, false)
+        }
+    }
+
+    /// Logical AND reduction over all elements (returns scalar `I1`).
+    pub fn all(&self) -> Self {
+        self.bool_reduce("and", 1.0, None)
+    }
+
+    /// Logical AND reduction along `axis`.
+    pub fn all_axis(&self, axis: usize) -> Self {
+        self.bool_reduce("and", 1.0, Some(&[axis]))
+    }
+
+    /// Logical OR reduction over all elements (returns scalar `I1`).
+    pub fn any(&self) -> Self {
+        self.bool_reduce("or", 0.0, None)
+    }
+
+    /// Logical OR reduction along `axis`.
+    pub fn any_axis(&self, axis: usize) -> Self {
+        self.bool_reduce("or", 0.0, Some(&[axis]))
     }
 
     pub fn var(&self) -> Self {

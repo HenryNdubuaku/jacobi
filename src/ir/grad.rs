@@ -913,6 +913,31 @@ impl Graph {
                 let gb = self.broadcast_along(g, &ins[0].shape.clone(), kept.clone());
                 let da = match reducer.as_str() {
                     "add" => gb,
+                    "multiply" => {
+                        // Exact VJP for prod(x) even when x contains 0, 1, or multiple zeros.
+                        let x = &ins[0];
+                        let zero_s = self.constant(0.0, x.dtype);
+                        let zero_b = self.broadcast(&zero_s, &x.shape);
+                        let one_s = self.constant(1.0, x.dtype);
+                        let one_b = self.broadcast(&one_s, &x.shape);
+                        let is_zero = self.compare("EQ", x, &zero_b);
+                        let safe_x = self.select(&is_zero, &one_b, x);
+                        let nz_prod = self.reduce("multiply", 1.0, &safe_x, axes);
+                        let nz_prod_b = self.broadcast_along(&nz_prod, &x.shape, kept.clone());
+                        let is_zero_f = self.convert(&is_zero, x.dtype);
+                        let zero_cnt = self.reduce("add", 0.0, &is_zero_f, axes);
+                        let zero_cnt_b = self.broadcast_along(&zero_cnt, &x.shape, kept);
+
+                        let cnt_eq_0 = self.compare("EQ", &zero_cnt_b, &zero_b);
+                        let cnt_eq_1 = self.compare("EQ", &zero_cnt_b, &one_b);
+                        let ratio = self.ewise("divide", nz_prod_b.clone(), safe_x)?;
+                        let grad_no_zero = self.ewise("multiply", gb.clone(), ratio)?;
+                        let grad_one_zero_pos = self.ewise("multiply", gb, nz_prod_b)?;
+                        let grad_one_zero = self.select(&is_zero, &grad_one_zero_pos, &zero_b);
+                        let grad_with_zeros = self.select(&cnt_eq_1, &grad_one_zero, &zero_b);
+                        self.select(&cnt_eq_0, &grad_no_zero, &grad_with_zeros)
+                    }
+                    "and" | "or" => return Ok(vec![]),
                     _ => {
                         let ob = self.broadcast_along(&out, &ins[0].shape.clone(), kept);
                         let mask = self.compare("EQ", &ins[0], &ob);
