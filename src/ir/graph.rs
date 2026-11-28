@@ -214,6 +214,7 @@ pub enum OpKind {
     },
     Gather(usize),
     Scatter,
+    ScatterSet,
     Concat(usize),
     Conv {
         stride: Vec<usize>,
@@ -621,7 +622,9 @@ impl Graph {
     }
 
     pub fn bewise(&mut self, name: &str, a: BVal, b: BVal) -> Result<BVal> {
-        if a.val.dtype == Dtype::I1 || b.val.dtype == Dtype::I1 {
+        if (a.val.dtype == Dtype::I1 || b.val.dtype == Dtype::I1)
+            && !matches!(name, "and" | "or" | "xor")
+        {
             return Err(Error::msg(format!("arithmetic on booleans: {}", name)));
         }
         let (av, bv, prefix, per) = self.balign(a, b)?;

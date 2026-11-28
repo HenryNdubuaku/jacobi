@@ -2449,3 +2449,150 @@ fn forward_mode_jvp_jacfwd_and_hvp() -> Result<()> {
     assert_close(&h_lin.b.to_vec_f32()?, &exp_hb.to_vec_f32()?, 1e-4);
     Ok(())
 }
+
+#[test]
+fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
+    init_cpu();
+
+    // 1. Boolean logical ops on I1
+    let a = Tensor::from_bool(&[true, true, false, false], &[4]);
+    let b = Tensor::from_bool(&[true, false, true, false], &[4]);
+    assert_close(
+        &a.logical_and(&b).to_f32().to_vec_f32()?,
+        &[1.0, 0.0, 0.0, 0.0],
+        0.0,
+    );
+    assert_close(
+        &a.logical_or(&b).to_f32().to_vec_f32()?,
+        &[1.0, 1.0, 1.0, 0.0],
+        0.0,
+    );
+    assert_close(
+        &a.logical_xor(&b).to_f32().to_vec_f32()?,
+        &[0.0, 1.0, 1.0, 0.0],
+        0.0,
+    );
+    assert_close(
+        &a.logical_not().to_f32().to_vec_f32()?,
+        &[0.0, 0.0, 1.0, 1.0],
+        0.0,
+    );
+
+    // 2. sort_axis, argsort_axis, argmax_axis, argmin_axis on 2D tensors
+    let m = Tensor::from_f32(&[3.0, 1.0, 2.0, 10.0, 5.0, 20.0], &[2, 3]);
+    assert_close(
+        &m.sort_axis(1).to_vec_f32()?,
+        &[1.0, 2.0, 3.0, 5.0, 10.0, 20.0],
+        1e-6,
+    );
+    assert_close(
+        &m.argsort_axis(1).to_f32().to_vec_f32()?,
+        &[1.0, 2.0, 0.0, 1.0, 0.0, 2.0],
+        0.0,
+    );
+    assert_close(&m.argmax_axis(1).to_f32().to_vec_f32()?, &[0.0, 2.0], 0.0);
+    assert_close(&m.argmin_axis(1).to_f32().to_vec_f32()?, &[1.0, 1.0], 0.0);
+    assert_close(
+        &m.argmax_axis(0).to_f32().to_vec_f32()?,
+        &[1.0, 1.0, 1.0],
+        0.0,
+    );
+    assert_close(
+        &m.argmin_axis(0).to_f32().to_vec_f32()?,
+        &[0.0, 0.0, 0.0],
+        0.0,
+    );
+
+    // 3. scatter_set forward + VJP (overwritten base elements get 0 grad)
+    let base = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
+    let sidx = Tensor::from_i32(&[2, 0], &[2, 1]);
+    let supd = Tensor::from_f32(&[10.0, 20.0], &[2, 1]);
+    let s_out = base.scatter_set(1, &sidx, &supd);
+    assert_close(
+        &s_out.to_vec_f32()?,
+        &[1.0, 2.0, 10.0, 20.0, 5.0, 6.0],
+        1e-6,
+    );
+    let weights = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
+    let (dbase, dupd) = grad(
+        |(b, u): (Tensor, Tensor)| (&b.scatter_set(1, &sidx, &u) * &weights).sum(),
+        &(base.clone(), supd.clone()),
+    );
+    assert_close(&dbase.to_vec_f32()?, &[1.0, 2.0, 0.0, 0.0, 5.0, 6.0], 1e-5);
+    assert_close(&dupd.to_vec_f32()?, &[3.0, 4.0], 1e-5);
+
+    // 4. segment_sum (2D data + VJP + vmap)
+    let seg_data = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[4, 2]);
+    let seg_ids = Tensor::from_i32(&[0, 2, 0, -1], &[4]);
+    let seg_out = seg_data.segment_sum(&seg_ids, 3);
+    assert_eq!(seg_out.shape(), vec![3, 2]);
+    assert_close(
+        &seg_out.to_vec_f32()?,
+        &[6.0, 8.0, 0.0, 0.0, 3.0, 4.0],
+        1e-5,
+    );
+    let sw = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
+    let dseg = grad(
+        |d: Tensor| (&d.segment_sum(&seg_ids, 3) * &sw).sum(),
+        &seg_data,
+    );
+    assert_close(
+        &dseg.to_vec_f32()?,
+        &[1.0, 2.0, 5.0, 6.0, 1.0, 2.0, 0.0, 0.0],
+        1e-5,
+    );
+
+    // 5. repeat_interleave
+    let r_in = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+    assert_close(
+        &r_in.repeat_interleave(2, 1).to_vec_f32()?,
+        &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+        1e-6,
+    );
+    assert_close(
+        &r_in.repeat_interleave(2, 0).to_vec_f32()?,
+        &[1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0],
+        1e-6,
+    );
+
+    // 6. cumlogsumexp forward + VJP + -inf safety
+    let cl_in = Tensor::from_f32(&[0.0, 0.0, 1.0, 2.0, -1.0], &[5]);
+    let cl_out = cl_in.cumlogsumexp();
+    let mut running = f32::NEG_INFINITY;
+    let mut expected_cl = Vec::new();
+    for v in [0.0f32, 0.0, 1.0, 2.0, -1.0] {
+        running = running.max(v) + (-(running - v).abs()).exp().ln_1p();
+        expected_cl.push(running);
+    }
+    assert_close(&cl_out.to_vec_f32()?, &expected_cl, 1e-5);
+    let cl_grad = grad(|t: Tensor| t.cumlogsumexp().index(-1), &cl_in);
+    assert_close(&cl_grad.to_vec_f32()?, &cl_in.softmax().to_vec_f32()?, 1e-5);
+    let neginf_in = Tensor::from_f32(&[f32::NEG_INFINITY, f32::NEG_INFINITY, 2.0], &[3]);
+    let neginf_out = neginf_in.cumlogsumexp().to_vec_f32()?;
+    assert!(neginf_out[0].is_infinite() && neginf_out[0].is_sign_negative());
+    assert!(neginf_out[1].is_infinite() && neginf_out[1].is_sign_negative());
+    assert!((neginf_out[2] - 2.0).abs() < 1e-5);
+
+    // 7. searchsorted (left and right, out-of-range and duplicates)
+    let sorted = Tensor::from_f32(&[1.0, 2.0, 2.0, 4.0], &[4]);
+    let queries = Tensor::from_f32(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], &[2, 3]);
+    let left_idx = sorted.searchsorted(&queries, false);
+    let right_idx = sorted.searchsorted(&queries, true);
+    assert_eq!(left_idx.shape(), vec![2, 3]);
+    assert_close(
+        &left_idx.to_f32().to_vec_f32()?,
+        &[0.0, 0.0, 1.0, 3.0, 3.0, 4.0],
+        0.0,
+    );
+    assert_close(
+        &right_idx.to_f32().to_vec_f32()?,
+        &[0.0, 1.0, 3.0, 3.0, 4.0, 4.0],
+        0.0,
+    );
+
+    // 8. Fixed-size unique inside jit
+    let u_fn = jit(|x: Tensor| x.unique(4, -1.0));
+    let u_out = u_fn.call(Tensor::from_i32(&[3, 1, 2, 1, 3], &[5]))?;
+    assert_close(&u_out.to_f32().to_vec_f32()?, &[1.0, 2.0, 3.0, -1.0], 0.0);
+    Ok(())
+}

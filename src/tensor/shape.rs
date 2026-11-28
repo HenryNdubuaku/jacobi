@@ -604,6 +604,32 @@ impl Tensor {
         cur
     }
 
+    /// Repeat each element along `axis` `repeats` times consecutively (PyTorch `repeat_interleave` / NumPy `repeat`).
+    pub fn repeat_interleave(&self, repeats: usize, axis: usize) -> Self {
+        let shape = self.shape();
+        if axis >= shape.len() {
+            return Self::from_error(Error::msg(format!(
+                "repeat_interleave axis {} out of range for shape {:?}",
+                axis, shape
+            )));
+        }
+        if repeats == 0 {
+            return Self::from_error(Error::msg("repeat_interleave count must be positive"));
+        }
+        if repeats == 1 {
+            return self.clone();
+        }
+        let mut expanded = shape.clone();
+        expanded.insert(axis + 1, 1);
+        let mut bcast = expanded.clone();
+        bcast[axis + 1] = repeats;
+        let mut out_shape = shape;
+        out_shape[axis] *= repeats;
+        self.reshape(&expanded)
+            .broadcast_to(&bcast)
+            .reshape(&out_shape)
+    }
+
     /// Circularly shift elements along `axis` by `shift` positions.
     pub fn roll(&self, shift: isize, axis: usize) -> Self {
         let shape = self.shape();

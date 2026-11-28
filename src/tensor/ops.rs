@@ -230,6 +230,34 @@ impl Tensor {
         Tensor::where_select(mask, &fill, self)
     }
 
+    fn as_bool(&self) -> Self {
+        if self.dtype() == Dtype::I1 {
+            self.clone()
+        } else {
+            self.ne_scalar(0.0)
+        }
+    }
+
+    /// Elementwise logical AND on boolean (`I1`) tensors (non-boolean inputs are compared `!= 0`).
+    pub fn logical_and(&self, other: &Tensor) -> Self {
+        self.as_bool().binop("and", &other.as_bool())
+    }
+
+    /// Elementwise logical OR on boolean (`I1`) tensors (non-boolean inputs are compared `!= 0`).
+    pub fn logical_or(&self, other: &Tensor) -> Self {
+        self.as_bool().binop("or", &other.as_bool())
+    }
+
+    /// Elementwise logical XOR on boolean (`I1`) tensors (non-boolean inputs are compared `!= 0`).
+    pub fn logical_xor(&self, other: &Tensor) -> Self {
+        self.as_bool().binop("xor", &other.as_bool())
+    }
+
+    /// Elementwise logical NOT on boolean (`I1`) tensors (non-boolean inputs are compared `!= 0`).
+    pub fn logical_not(&self) -> Self {
+        self.as_bool().unary_op("not")
+    }
+
     // ------------------------------------------------------------------
     // Comparisons & Conditional Select
     // ------------------------------------------------------------------

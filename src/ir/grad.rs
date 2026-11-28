@@ -758,14 +758,37 @@ impl Graph {
             }
             OpKind::Scatter => {
                 // out = operand + scatter_add(indices, updates)
-                // d(operand) = g, d(updates) = gather(g, indices)
-                let d_updates = self.emit(
+                // d(operand) = g
+                // d(updates) = where(0 <= idx < M, gather(g, indices), 0)
+                // (StableHLO scatter drops out-of-bounds indices while gather clamps them.)
+                let raw_upd = self.emit(
                     OpKind::Gather(1),
                     vec![g.id, ins[1].id],
                     ins[2].shape.clone(),
                     ins[2].dtype,
                 );
+                let d_updates = self.mask_scatter_gather_oob(&ins[1], ins[0].shape[0], &raw_upd)?;
                 Ok(vec![(ins[0].id, g.clone()), (ins[2].id, d_updates)])
+            }
+            OpKind::ScatterSet => {
+                // out = scatter_set(operand, indices, updates)
+                // d(operand) = scatter_set(g, indices, zeros_like(updates))
+                // d(updates) = where(0 <= idx < M, gather(g, indices), 0)
+                let zero_upd = self.zeros_like(&ins[2]);
+                let d_operand = self.emit(
+                    OpKind::ScatterSet,
+                    vec![g.id, ins[1].id, zero_upd.id],
+                    ins[0].shape.clone(),
+                    ins[0].dtype,
+                );
+                let raw_upd = self.emit(
+                    OpKind::Gather(1),
+                    vec![g.id, ins[1].id],
+                    ins[2].shape.clone(),
+                    ins[2].dtype,
+                );
+                let d_updates = self.mask_scatter_gather_oob(&ins[1], ins[0].shape[0], &raw_upd)?;
+                Ok(vec![(ins[0].id, d_operand), (ins[2].id, d_updates)])
             }
             OpKind::Reverse(dims) => {
                 let da = self.emit(
@@ -1267,11 +1290,12 @@ impl Graph {
                     let dx = self.unary("negate", &gy);
                     Ok(vec![(y.id, dy), (x.id, dx)])
                 }
+                "and" | "or" | "xor" => Ok(vec![]),
                 _ => Err(Error::msg(format!("no gradient rule for {}", name))),
             },
             OpKind::Unary(name) => {
                 let da = match name.as_str() {
-                    "floor" | "ceil" | "round_nearest_even" | "sign" => return Ok(vec![]),
+                    "floor" | "ceil" | "round_nearest_even" | "sign" | "not" => return Ok(vec![]),
                     "abs" => {
                         let s = self.unary("sign", &ins[0]);
                         self.ewise("multiply", g.clone(), s)?
@@ -2274,5 +2298,18 @@ impl Graph {
             }
             FftKind::Irfft => unreachable!("Irfft is single-output"),
         }
+    }
+
+    fn mask_scatter_gather_oob(&mut self, idx: &Val, dim: usize, gathered: &Val) -> Result<Val> {
+        let zero_i = self.constant(0.0, idx.dtype);
+        let zero_b = self.broadcast(&zero_i, &idx.shape);
+        let dim_i = self.constant(dim as f64, idx.dtype);
+        let dim_b = self.broadcast(&dim_i, &idx.shape);
+        let ge0 = self.compare("GE", idx, &zero_b);
+        let lt_d = self.compare("LT", idx, &dim_b);
+        let valid = self.ewise("and", ge0, lt_d)?;
+        let valid_b = self.broadcast_along(&valid, &gathered.shape, vec![0]);
+        let zeros = self.zeros_like(gathered);
+        Ok(self.select(&valid_b, gathered, &zeros))
     }
 }

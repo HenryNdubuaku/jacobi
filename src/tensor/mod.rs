@@ -199,12 +199,23 @@ impl Tensor {
         }
     }
 
+    pub fn from_bool(data: &[bool], shape: &[usize]) -> Self {
+        match HostTensor::from_bool(data.to_vec(), shape.to_vec()) {
+            Ok(host) => Self::from_host(&host),
+            Err(e) => Self::from_error(e),
+        }
+    }
+
     pub fn scalar(value: f32) -> Self {
         Self::from_host(&HostTensor::scalar_f32(value))
     }
 
     pub fn scalar_f64(value: f64) -> Self {
         Self::from_host(&HostTensor::scalar_f64(value))
+    }
+
+    pub fn scalar_i32(value: i32) -> Self {
+        Self::from_host(&HostTensor::scalar_i32(value))
     }
 
     pub fn scalar_i64(value: i64) -> Self {

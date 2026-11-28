@@ -308,7 +308,7 @@ impl Graph {
                 )))
             }
 
-            OpKind::Scatter => {
+            OpKind::Scatter | OpKind::ScatterSet => {
                 let d_base = tan.get(&node.inputs[0]).cloned();
                 let d_upd = tan.get(&node.inputs[2]).cloned();
                 if d_base.is_none() && d_upd.is_none() {
@@ -323,7 +323,7 @@ impl Graph {
                     self.zeros_like(&u)
                 });
                 Ok(Some(self.emit(
-                    OpKind::Scatter,
+                    node.kind.clone(),
                     vec![base.id, node.inputs[1], upd.id],
                     out.shape,
                     out.dtype,
@@ -603,6 +603,7 @@ impl Graph {
                         };
                         self.ewise("divide", num, r2)?
                     }
+                    "and" | "or" | "xor" => return Ok(None),
                     _ => return Err(Error::msg(format!("no jvp rule for {}", name))),
                 };
                 Ok(Some(res))
@@ -614,7 +615,7 @@ impl Graph {
                 };
                 let a = self.val(node.inputs[0]);
                 let res = match name.as_str() {
-                    "floor" | "ceil" | "round_nearest_even" | "sign" => return Ok(None),
+                    "floor" | "ceil" | "round_nearest_even" | "sign" | "not" => return Ok(None),
                     "negate" => self.unary("negate", &da),
                     "abs" => {
                         let s = self.unary("sign", &a);

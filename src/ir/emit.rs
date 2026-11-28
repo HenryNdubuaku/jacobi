@@ -115,6 +115,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
         | OpKind::TopK { .. }
         | OpKind::Fft { .. }
         | OpKind::Scatter
+        | OpKind::ScatterSet
         | OpKind::ReduceWindow { .. }
         | OpKind::SelectAndScatter { .. } => unreachable!("handled by region writer"),
         OpKind::Gather(window) => {
@@ -490,7 +491,7 @@ fn write_sort(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     ));
 }
 
-fn write_scatter(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
+fn write_scatter(s: &mut String, id: usize, nodes: &[Node], indent: usize, is_add: bool) {
     let ind = " ".repeat(indent);
     let node = &nodes[id];
     let args: Vec<String> = node.inputs.iter().map(|&i| val_name(i, nodes)).collect();
@@ -518,14 +519,21 @@ fn write_scatter(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
         "{}^bb0(%u{}_0: {}, %u{}_1: {}):\n",
         ind, id, scalar, id, scalar
     ));
-    s.push_str(&format!(
-        "{}  %a{} = stablehlo.add %u{}_0, %u{}_1 : {}\n",
-        ind, id, id, id, scalar
-    ));
-    s.push_str(&format!(
-        "{}  stablehlo.return %a{} : {}\n",
-        ind, id, scalar
-    ));
+    if is_add {
+        s.push_str(&format!(
+            "{}  %a{} = stablehlo.add %u{}_0, %u{}_1 : {}\n",
+            ind, id, id, id, scalar
+        ));
+        s.push_str(&format!(
+            "{}  stablehlo.return %a{} : {}\n",
+            ind, id, scalar
+        ));
+    } else {
+        s.push_str(&format!(
+            "{}  stablehlo.return %u{}_1 : {}\n",
+            ind, id, scalar
+        ));
+    }
     s.push_str(&format!(
         "{}}}) {{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{}inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}} : ({}) -> {}\n",
         ind, windows, types.join(", "), tensor_type(&node.shape, node.dtype)
@@ -809,7 +817,8 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
                 ));
             }
             OpKind::Fft { kind, length } => write_fft(s, id, *kind, *length, nodes, indent),
-            OpKind::Scatter => write_scatter(s, id, nodes, indent),
+            OpKind::Scatter => write_scatter(s, id, nodes, indent, true),
+            OpKind::ScatterSet => write_scatter(s, id, nodes, indent, false),
             OpKind::ReduceWindow { .. } => write_reduce_window(s, id, nodes, indent),
             OpKind::SelectAndScatter { .. } => write_select_and_scatter(s, id, nodes, indent),
             _ => {
