@@ -164,6 +164,14 @@ pub struct CheckpointedLoop {
     pub rng_tape_idx: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FftKind {
+    Fft,
+    Ifft,
+    Rfft,
+    Irfft,
+}
+
 #[derive(Debug, Clone)]
 pub enum OpKind {
     Input,
@@ -186,6 +194,23 @@ pub enum OpKind {
     },
     TopK {
         k: usize,
+    },
+    Cholesky {
+        lower: bool,
+    },
+    TriangularSolve {
+        left_side: bool,
+        lower: bool,
+        transpose_a: bool,
+        unit_diagonal: bool,
+    },
+    /// Real/complex 1D FFT along the last axis.
+    /// - `Rfft(n)`: 1 real input `[..., n]` -> 2 outputs `(re, im)` of shape `[..., n/2 + 1]`
+    /// - `Irfft(n)`: 2 inputs `(re, im)` of shape `[..., n/2 + 1]` -> 1 real output `[..., n]`
+    /// - `Fft(n)` / `Ifft(n)`: 2 inputs `(re, im)` `[..., n]` -> 2 outputs `(re, im)` `[..., n]`
+    Fft {
+        kind: FftKind,
+        length: usize,
     },
     Gather(usize),
     Scatter,
@@ -295,6 +320,7 @@ impl Graph {
                 | OpKind::While { .. }
                 | OpKind::Sort { .. }
                 | OpKind::TopK { .. }
+                | OpKind::Fft { .. }
                 | OpKind::DenseConst(_)
         );
         if internable {

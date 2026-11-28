@@ -83,6 +83,8 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ### Linear Algebra, Shapes, Indexing, and Vision
 - `a.matmul(&b)`, `a.matmul_in(&b, out_dtype: Dtype)`, `einsum(subscripts: &str, operands: &[&Tensor])` (also `Tensor::einsum`)
+- `a.cholesky()`, `a.triangular_solve(&b, lower, transpose_a)`, `l.cholesky_solve(&b)`, `a.solve(&b)`
+- `x.rfft() -> (re, im)`, `Tensor::irfft(&re, &im, n)`, `Tensor::fft(&re, &im) -> (re, im)`, `Tensor::ifft(&re, &im) -> (re, im)`
 - `reshape(&[...])`, `flatten()`, `unsqueeze(ax)`, `squeeze(ax)`, `broadcast_to(&[...])`, `transpose()`, `permute(&[...])`, `reverse(&[...])`, `triu(diag)`, `tril(diag)`, `diag()`, `chunk(n, ax)`, `split(&sizes, ax)`, `repeat(&[...])`, `roll(shift, ax)`
 - `pad(&[(lo, hi), ...], pad_value: f64)`, `Tensor::concat(&[&a, &b], axis)`, `Tensor::stack(&[&a, &b], axis)`
 - `slice_axis(axis, start, end)`, `dynamic_slice(&start, size)`

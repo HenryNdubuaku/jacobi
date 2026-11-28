@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
-use crate::ir::graph::{CheckpointedLoop, Dtype, Graph, OpKind, Val};
+use crate::ir::graph::{CheckpointedLoop, Dtype, FftKind, Graph, OpKind, Val};
 
 impl Graph {
     pub fn backward(&mut self, y: &Val, targets: &[Val], seed: Val) -> Result<Vec<Val>> {
@@ -10,12 +10,23 @@ impl Graph {
         }
         let mut cot: HashMap<usize, Val> = HashMap::new();
         let mut while_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
+        let mut fft_cots: HashMap<usize, (Option<Val>, Option<Val>)> = HashMap::new();
         cot.insert(y.id, seed);
         let stop = targets.iter().map(|t| t.id).min().unwrap();
         if y.id > stop {
             for id in (stop + 1..=y.id).rev() {
                 if let Some(cots) = while_cots.remove(&id) {
                     for (input_id, contribution) in self.vjp_checkpointed_while(id, &cots)? {
+                        let merged = match cot.remove(&input_id) {
+                            Some(prev) => self.ewise("add", prev, contribution)?,
+                            None => contribution,
+                        };
+                        cot.insert(input_id, merged);
+                    }
+                    continue;
+                }
+                if let Some((g_re, g_im)) = fft_cots.remove(&id) {
+                    for (input_id, contribution) in self.vjp_fft(id, g_re, g_im)? {
                         let merged = match cot.remove(&input_id) {
                             Some(prev) => self.ewise("add", prev, contribution)?,
                             None => contribution,
@@ -42,6 +53,27 @@ impl Graph {
                             None => g,
                         };
                         entry.insert(k, merged);
+                        continue;
+                    }
+                    if matches!(
+                        self.nodes[parent].kind,
+                        OpKind::Fft {
+                            kind: FftKind::Fft | FftKind::Ifft | FftKind::Rfft,
+                            ..
+                        }
+                    ) {
+                        let entry = fft_cots.entry(parent).or_insert((None, None));
+                        if k == 0 {
+                            entry.0 = Some(match entry.0.take() {
+                                Some(prev) => self.ewise("add", prev, g)?,
+                                None => g,
+                            });
+                        } else {
+                            entry.1 = Some(match entry.1.take() {
+                                Some(prev) => self.ewise("add", prev, g)?,
+                                None => g,
+                            });
+                        }
                         continue;
                     }
                 }
@@ -370,6 +402,191 @@ impl Graph {
                 "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",
             )),
             OpKind::TopK { .. } => Ok(vec![]),
+            OpKind::Cholesky { lower } => {
+                if !*lower {
+                    return Err(Error::msg("Cholesky VJP currently expects lower=true"));
+                }
+                // L = cholesky(A), dA = 0.5 * (X + X^T) where X = L^{-T} phi(L^T G) L^{-1}
+                let l = out;
+                let rank = l.shape.len();
+                let n = l.shape[rank - 1];
+                let rows = self.iota_along(&[n, n], 0, Dtype::I32);
+                let cols = self.iota_along(&[n, n], 1, Dtype::I32);
+                let is_lower_2d = self.compare("GE", &rows, &cols);
+                let is_diag_2d = self.compare("EQ", &rows, &cols);
+                let is_strict_lower_2d = self.compare("GT", &rows, &cols);
+                let tail = vec![rank - 2, rank - 1];
+                let is_lower = self.broadcast_along(&is_lower_2d, &l.shape, tail.clone());
+                let is_diag = self.broadcast_along(&is_diag_2d, &l.shape, tail.clone());
+                let is_strict_lower = self.broadcast_along(&is_strict_lower_2d, &l.shape, tail);
+
+                let zero = self.zeros_like(&l);
+                let gl = self.select(&is_lower, g, &zero);
+                let lt = self.transpose_last2(&l);
+                let batch: Vec<usize> = (0..rank - 2).collect();
+                let m = self.dot(
+                    &lt,
+                    &gl,
+                    batch.clone(),
+                    batch,
+                    vec![rank - 1],
+                    vec![rank - 2],
+                );
+                let half = self.constant(0.5, l.dtype);
+                let half_m = self.ewise("multiply", m.clone(), half.clone())?;
+                let strict_part = self.select(&is_strict_lower, &m, &zero);
+                let p = self.select(&is_diag, &half_m, &strict_part);
+
+                let y_sol = self.emit(
+                    OpKind::TriangularSolve {
+                        left_side: true,
+                        lower: true,
+                        transpose_a: true,
+                        unit_diagonal: false,
+                    },
+                    vec![l.id, p.id],
+                    l.shape.clone(),
+                    l.dtype,
+                );
+                let x_sol = self.emit(
+                    OpKind::TriangularSolve {
+                        left_side: false,
+                        lower: true,
+                        transpose_a: false,
+                        unit_diagonal: false,
+                    },
+                    vec![l.id, y_sol.id],
+                    l.shape.clone(),
+                    l.dtype,
+                );
+                let xt = self.transpose_last2(&x_sol);
+                let sym = self.ewise("add", x_sol, xt)?;
+                let da = self.ewise("multiply", sym, half)?;
+                Ok(vec![(ins[0].id, da)])
+            }
+            OpKind::TriangularSolve {
+                left_side,
+                lower,
+                transpose_a,
+                unit_diagonal,
+            } => {
+                let a = &ins[0];
+                let b = &ins[1];
+                let x = out;
+                let db = self.emit(
+                    OpKind::TriangularSolve {
+                        left_side: *left_side,
+                        lower: *lower,
+                        transpose_a: !*transpose_a,
+                        unit_diagonal: *unit_diagonal,
+                    },
+                    vec![a.id, g.id],
+                    b.shape.clone(),
+                    b.dtype,
+                );
+                let rank = a.shape.len();
+                let batch: Vec<usize> = (0..rank - 2).collect();
+                let da_raw = if *left_side {
+                    if !*transpose_a {
+                        // A X = B -> dA = -dB @ X^T
+                        let xt = self.transpose_last2(&x);
+                        let p = self.dot(
+                            &db,
+                            &xt,
+                            batch.clone(),
+                            batch,
+                            vec![rank - 1],
+                            vec![rank - 2],
+                        );
+                        self.unary("negate", &p)
+                    } else {
+                        // A^T X = B -> dA = -X @ dB^T
+                        let dbt = self.transpose_last2(&db);
+                        let p = self.dot(
+                            &x,
+                            &dbt,
+                            batch.clone(),
+                            batch,
+                            vec![rank - 1],
+                            vec![rank - 2],
+                        );
+                        self.unary("negate", &p)
+                    }
+                } else if !*transpose_a {
+                    // X A = B -> dA = -X^T @ dB
+                    let xt = self.transpose_last2(&x);
+                    let p = self.dot(
+                        &xt,
+                        &db,
+                        batch.clone(),
+                        batch,
+                        vec![rank - 1],
+                        vec![rank - 2],
+                    );
+                    self.unary("negate", &p)
+                } else {
+                    // X A^T = B -> dA = -dB^T @ X
+                    let dbt = self.transpose_last2(&db);
+                    let p = self.dot(
+                        &dbt,
+                        &x,
+                        batch.clone(),
+                        batch,
+                        vec![rank - 1],
+                        vec![rank - 2],
+                    );
+                    self.unary("negate", &p)
+                };
+                let n = a.shape[rank - 1];
+                let rows = self.iota_along(&[n, n], 0, Dtype::I32);
+                let cols = self.iota_along(&[n, n], 1, Dtype::I32);
+                let dir = match (*lower, *unit_diagonal) {
+                    (true, false) => "GE",
+                    (true, true) => "GT",
+                    (false, false) => "LE",
+                    (false, true) => "LT",
+                };
+                let mask_2d = self.compare(dir, &rows, &cols);
+                let mask = self.broadcast_along(&mask_2d, &a.shape, vec![rank - 2, rank - 1]);
+                let zero = self.zeros_like(a);
+                let da = self.select(&mask, &da_raw, &zero);
+                Ok(vec![(a.id, da), (b.id, db)])
+            }
+            OpKind::Fft {
+                kind: FftKind::Irfft,
+                length,
+            } => {
+                // y = irfft(re, im, N) -> d_re = Re(rfft(g)) * scale_re, d_im = Im(rfft(g)) * scale_im
+                let n = *length;
+                let m = n / 2 + 1;
+                let re_shape = ins[0].shape.clone();
+                let dt = ins[0].dtype;
+                let r = self.emit(
+                    OpKind::Fft {
+                        kind: FftKind::Rfft,
+                        length: n,
+                    },
+                    vec![g.id],
+                    re_shape.clone(),
+                    dt,
+                );
+                let gre = self.emit(OpKind::Proj(0), vec![r.id], re_shape.clone(), dt);
+                let gim = self.emit(OpKind::Proj(1), vec![r.id], re_shape.clone(), dt);
+                let mut re_scales = vec![2.0 / n as f64; m];
+                let mut im_scales = vec![2.0 / n as f64; m];
+                re_scales[0] = 1.0 / n as f64;
+                im_scales[0] = 0.0;
+                if n % 2 == 0 {
+                    re_scales[m - 1] = 1.0 / n as f64;
+                    im_scales[m - 1] = 0.0;
+                }
+                let s_re = self.emit(OpKind::DenseConst(re_scales), vec![], vec![m], dt);
+                let s_im = self.emit(OpKind::DenseConst(im_scales), vec![], vec![m], dt);
+                let d_re = self.ewise("multiply", gre, s_re)?;
+                let d_im = self.ewise("multiply", gim, s_im)?;
+                Ok(vec![(ins[0].id, d_re), (ins[1].id, d_im)])
+            }
+            OpKind::Fft { .. } => Ok(vec![]),
             OpKind::Proj(slot) => {
                 let parent_id = node.inputs[0];
                 if let OpKind::TopK { k } = self.nodes[parent_id].kind {
@@ -1296,5 +1513,73 @@ impl Graph {
         }
         let shape: Vec<usize> = perm.iter().map(|&p| v.shape[p]).collect();
         self.emit(OpKind::Transpose(perm), vec![v.id], shape, v.dtype)
+    }
+
+    fn transpose_last2(&mut self, v: &Val) -> Val {
+        let rank = v.shape.len();
+        let mut perm: Vec<usize> = (0..rank).collect();
+        perm.swap(rank - 2, rank - 1);
+        let mut shape = v.shape.clone();
+        shape.swap(rank - 2, rank - 1);
+        self.emit(OpKind::Transpose(perm), vec![v.id], shape, v.dtype)
+    }
+
+    fn vjp_fft(
+        &mut self,
+        id: usize,
+        g_re: Option<Val>,
+        g_im: Option<Val>,
+    ) -> Result<Vec<(usize, Val)>> {
+        let node = self.nodes[id].clone();
+        let OpKind::Fft { kind, length } = node.kind else {
+            unreachable!();
+        };
+        let dt = node.dtype;
+        let out_shape = node.shape.clone();
+        let du = g_re.unwrap_or_else(|| self.zeros(&out_shape, dt));
+        let dv = g_im.unwrap_or_else(|| self.zeros(&out_shape, dt));
+        match kind {
+            FftKind::Fft | FftKind::Ifft => {
+                // da = Re(op(du, -dv)), db = -Im(op(du, -dv))
+                let neg_dv = self.unary("negate", &dv);
+                let f = self.emit(
+                    OpKind::Fft { kind, length },
+                    vec![du.id, neg_dv.id],
+                    out_shape.clone(),
+                    dt,
+                );
+                let da = self.emit(OpKind::Proj(0), vec![f.id], out_shape.clone(), dt);
+                let f_im = self.emit(OpKind::Proj(1), vec![f.id], out_shape, dt);
+                let db = self.unary("negate", &f_im);
+                Ok(vec![(node.inputs[0], da), (node.inputs[1], db)])
+            }
+            FftKind::Rfft => {
+                // dx = N * irfft(du * scale, dv * scale, N)
+                let n = length;
+                let m = n / 2 + 1;
+                let mut scales = vec![0.5_f64; m];
+                scales[0] = 1.0;
+                if n % 2 == 0 {
+                    scales[m - 1] = 1.0;
+                }
+                let s_vec = self.emit(OpKind::DenseConst(scales), vec![], vec![m], dt);
+                let du_s = self.ewise("multiply", du, s_vec.clone())?;
+                let dv_s = self.ewise("multiply", dv, s_vec)?;
+                let x_shape = self.nodes[node.inputs[0]].shape.clone();
+                let inv = self.emit(
+                    OpKind::Fft {
+                        kind: FftKind::Irfft,
+                        length: n,
+                    },
+                    vec![du_s.id, dv_s.id],
+                    x_shape,
+                    dt,
+                );
+                let n_c = self.constant(n as f64, dt);
+                let dx = self.ewise("multiply", inv, n_c)?;
+                Ok(vec![(node.inputs[0], dx)])
+            }
+            FftKind::Irfft => unreachable!("Irfft is single-output"),
+        }
     }
 }

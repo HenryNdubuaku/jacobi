@@ -1,5 +1,6 @@
 mod einsum;
 mod indexing;
+mod linalg;
 mod ops;
 mod shape;
 mod vision;

@@ -1913,3 +1913,211 @@ fn transposed_convs_and_extra_pooling() -> Result<()> {
     assert_close(&g_up, &[4.0, 4.0, 4.0, 4.0], 1e-6);
     Ok(())
 }
+
+#[test]
+fn linalg_cholesky_triangular_solve_solve_and_fft() -> Result<()> {
+    init_cpu();
+    let eps = 1e-3f32;
+
+    // 1. Cholesky forward (L @ L^T = A) + VJP finite-diff check on 3x3 SPD matrix
+    let a = Tensor::from_f32(&[4.0, 1.0, 0.5, 1.0, 3.0, 0.2, 0.5, 0.2, 2.0], &[3, 3]);
+    let l = a.cholesky();
+    let recon = l.matmul(&l.transpose());
+    assert_close(&recon.to_vec_f32()?, &a.to_vec_f32()?, 1e-5);
+    // Strict upper triangle must be zero
+    assert_close(&l.triu(1).to_vec_f32()?, &[0.0; 9], 1e-6);
+
+    let w_chol = Tensor::from_f32(&[1.0, 0.0, 0.0, 2.0, 3.0, 0.0, -1.0, 0.5, 4.0], &[3, 3]);
+    let da = grad(|m: Tensor| (m.cholesky() * &w_chol).sum(), &a).to_vec_f32()?;
+    let a_vals = a.to_vec_f32()?;
+    // Finite-difference check along symmetric perturbation (i=0, j=1 and i=1, j=0) and diagonal (i=0, j=0)
+    let mut ap = a_vals.clone();
+    let mut am = a_vals.clone();
+    ap[0] += eps;
+    am[0] -= eps;
+    let num_da00 = ((Tensor::from_f32(&ap, &[3, 3]).cholesky() * &w_chol)
+        .sum()
+        .item()?
+        - (Tensor::from_f32(&am, &[3, 3]).cholesky() * &w_chol)
+            .sum()
+            .item()?)
+        / (2.0 * eps);
+    assert!(
+        (da[0] - num_da00).abs() < 1e-3,
+        "chol dA[0,0]: {} vs {}",
+        da[0],
+        num_da00
+    );
+
+    let mut ap2 = a_vals.clone();
+    let mut am2 = a_vals.clone();
+    ap2[1] += eps;
+    ap2[3] += eps;
+    am2[1] -= eps;
+    am2[3] -= eps;
+    let num_sym01 = ((Tensor::from_f32(&ap2, &[3, 3]).cholesky() * &w_chol)
+        .sum()
+        .item()?
+        - (Tensor::from_f32(&am2, &[3, 3]).cholesky() * &w_chol)
+            .sum()
+            .item()?)
+        / (2.0 * eps);
+    assert!(
+        ((da[1] + da[3]) - num_sym01).abs() < 1e-3,
+        "chol dA sym(0,1): {} vs {}",
+        da[1] + da[3],
+        num_sym01
+    );
+
+    // 2. triangular_solve + cholesky_solve + VJP finite-diff check
+    let b = Tensor::from_f32(&[1.0, 2.0, 3.0], &[3]);
+    let x_tri = l.triangular_solve(&b, true, false);
+    assert_close(&l.matmul(&x_tri).to_vec_f32()?, &b.to_vec_f32()?, 1e-5);
+    let x_spd = l.cholesky_solve(&b);
+    assert_close(&a.matmul(&x_spd).to_vec_f32()?, &b.to_vec_f32()?, 1e-4);
+
+    let (dl_ts, db_ts) = grad(
+        |(li, bi): (Tensor, Tensor)| li.triangular_solve(&bi, true, false).powf(2.0).sum(),
+        &(l.clone(), b.clone()),
+    );
+    let mut bp = b.to_vec_f32()?;
+    let mut bm = bp.clone();
+    bp[1] += eps;
+    bm[1] -= eps;
+    let num_db1 = (l
+        .triangular_solve(&Tensor::from_f32(&bp, &[3]), true, false)
+        .powf(2.0)
+        .sum()
+        .item()?
+        - l.triangular_solve(&Tensor::from_f32(&bm, &[3]), true, false)
+            .powf(2.0)
+            .sum()
+            .item()?)
+        / (2.0 * eps);
+    assert!((db_ts.to_vec_f32()?[1] - num_db1).abs() < 1e-3);
+    assert_close(&dl_ts.triu(1).to_vec_f32()?, &[0.0; 9], 1e-6);
+
+    // 3. General solve on non-symmetric indefinite matrix + VJP
+    let a_gen = Tensor::from_f32(&[0.0, 2.0, 1.0, 3.0, -1.0, 2.0, 1.0, 1.0, -3.0], &[3, 3]);
+    let b_gen = Tensor::from_f32(&[5.0, 1.0, -2.0], &[3]);
+    let x_gen = a_gen.solve(&b_gen);
+    assert_close(
+        &a_gen.matmul(&x_gen).to_vec_f32()?,
+        &b_gen.to_vec_f32()?,
+        1e-4,
+    );
+    let (_, db_gen) = grad(
+        |(ai, bi): (Tensor, Tensor)| ai.solve(&bi).sum(),
+        &(a_gen.clone(), b_gen.clone()),
+    );
+    // d/db sum(A^-1 b) = A^-T 1
+    let expected_db = a_gen.transpose().solve(&Tensor::ones(&[3]));
+    assert_close(&db_gen.to_vec_f32()?, &expected_db.to_vec_f32()?, 1e-4);
+
+    // 4. FFT / IFFT roundtrip & VJP finite-diff check
+    let sig_re = Tensor::from_f32(&[1.0, -2.0, 3.5, 0.5, -1.0, 2.0], &[6]);
+    let sig_im = Tensor::from_f32(&[0.5, 1.0, -0.5, 2.0, -1.5, 0.25], &[6]);
+    let (f_re, f_im) = Tensor::fft(&sig_re, &sig_im);
+    let (r_re, r_im) = Tensor::ifft(&f_re, &f_im);
+    assert_close(&r_re.to_vec_f32()?, &sig_re.to_vec_f32()?, 1e-5);
+    assert_close(&r_im.to_vec_f32()?, &sig_im.to_vec_f32()?, 1e-5);
+
+    let wf_re = Tensor::from_f32(&[1.0, -0.5, 2.0, 0.3, -1.2, 0.7], &[6]);
+    let wf_im = Tensor::from_f32(&[-0.4, 1.5, 0.2, -0.8, 0.6, -1.1], &[6]);
+    let (df_re, df_im) = grad(
+        |(re, im): (Tensor, Tensor)| {
+            let (u, v) = Tensor::fft(&re, &im);
+            (&u * &wf_re + &v * &wf_im).sum()
+        },
+        &(sig_re.clone(), sig_im.clone()),
+    );
+    let mut sre_p = sig_re.to_vec_f32()?;
+    let mut sre_m = sre_p.clone();
+    sre_p[2] += eps;
+    sre_m[2] -= eps;
+    let fft_loss = |r: &[f32], i: &[f32]| -> Result<f32> {
+        let (u, v) = Tensor::fft(&Tensor::from_f32(r, &[6]), &Tensor::from_f32(i, &[6]));
+        (&u * &wf_re + &v * &wf_im).sum().item()
+    };
+    let num_df_re2 = (fft_loss(&sre_p, &sig_im.to_vec_f32()?)?
+        - fft_loss(&sre_m, &sig_im.to_vec_f32()?)?)
+        / (2.0 * eps);
+    assert!((df_re.to_vec_f32()?[2] - num_df_re2).abs() < 1e-3);
+    assert_eq!(df_im.shape(), vec![6]);
+
+    // 5. RFFT / IRFFT roundtrip & VJP for both even (N=6) and odd (N=5) lengths
+    for &n in &[6usize, 5usize] {
+        let xr = Tensor::from_f32(
+            &(0..n).map(|i| (i as f32 * 0.7).sin()).collect::<Vec<_>>(),
+            &[n],
+        );
+        let (rr, ri) = xr.rfft();
+        assert_eq!(rr.shape(), vec![n / 2 + 1]);
+        let rec = Tensor::irfft(&rr, &ri, n);
+        assert_close(&rec.to_vec_f32()?, &xr.to_vec_f32()?, 1e-5);
+
+        let m = n / 2 + 1;
+        let wr = Tensor::from_f32(
+            &(0..m).map(|i| 1.0 + 0.3 * i as f32).collect::<Vec<_>>(),
+            &[m],
+        );
+        let wi = Tensor::from_f32(
+            &(0..m).map(|i| -0.5 + 0.4 * i as f32).collect::<Vec<_>>(),
+            &[m],
+        );
+        let dr = grad(
+            |t: Tensor| {
+                let (u, v) = t.rfft();
+                (&u * &wr + &v * &wi).sum()
+            },
+            &xr,
+        )
+        .to_vec_f32()?;
+        let mut xrp = xr.to_vec_f32()?;
+        let mut xrm = xrp.clone();
+        xrp[1] += eps;
+        xrm[1] -= eps;
+        let rfft_loss = |v: &[f32]| -> Result<f32> {
+            let (u, im) = Tensor::from_f32(v, &[n]).rfft();
+            (&u * &wr + &im * &wi).sum().item()
+        };
+        let num_dr1 = (rfft_loss(&xrp)? - rfft_loss(&xrm)?) / (2.0 * eps);
+        assert!(
+            (dr[1] - num_dr1).abs() < 1e-3,
+            "rfft VJP n={}: {} vs {}",
+            n,
+            dr[1],
+            num_dr1
+        );
+
+        // IRFFT VJP finite-diff check
+        let wg = Tensor::from_f32(
+            &(0..n).map(|i| 0.5 - 0.2 * i as f32).collect::<Vec<_>>(),
+            &[n],
+        );
+        let (dir_re, dir_im) = grad(
+            |(re, im): (Tensor, Tensor)| (Tensor::irfft(&re, &im, n) * &wg).sum(),
+            &(rr.clone(), ri.clone()),
+        );
+        let mut rip = ri.to_vec_f32()?;
+        let mut rim = rip.clone();
+        rip[1] += eps;
+        rim[1] -= eps;
+        let num_dim1 = ((Tensor::irfft(&rr, &Tensor::from_f32(&rip, &[m]), n) * &wg)
+            .sum()
+            .item()?
+            - (Tensor::irfft(&rr, &Tensor::from_f32(&rim, &[m]), n) * &wg)
+                .sum()
+                .item()?)
+            / (2.0 * eps);
+        assert!(
+            (dir_im.to_vec_f32()?[1] - num_dim1).abs() < 1e-3,
+            "irfft im VJP n={}: {} vs {}",
+            n,
+            dir_im.to_vec_f32()?[1],
+            num_dim1
+        );
+        assert_eq!(dir_re.shape(), vec![m]);
+    }
+    Ok(())
+}

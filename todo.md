@@ -27,7 +27,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
   Needed for INT8 quantization and compact image or weight buffers.
 - [x] **Transposed convs and extra pooling (`tensor`, `nn`)**
   Add `ConvTranspose1d` / `ConvTranspose2d`, `max_pool1d`, `avg_pool1d`, `adaptive_avg_pool2d`, and `upsample_nearest`.
-- [ ] **Linear algebra and FFT (`tensor`, `ir`)**
+- [x] **Linear algebra and FFT (`tensor`, `ir`)**
   Add `cholesky` (`stablehlo.cholesky`), `triangular_solve` (`stablehlo.triangular_solve`), `solve`, and `fft` / `rfft` / `irfft` (`stablehlo.fft`).
 
 ## Tier 3 (Autodiff and Control Flow)

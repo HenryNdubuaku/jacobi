@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::ir::graph::{Dtype, Node, OpKind, Val};
+use crate::ir::graph::{Dtype, FftKind, Node, OpKind, Val};
 
 pub fn tensor_type(shape: &[usize], dtype: Dtype) -> String {
     let dims: String = shape.iter().map(|d| format!("{}x", d)).collect();
@@ -64,12 +64,27 @@ fn val_name(id: usize, nodes: &[Node]) -> String {
                 OpKind::While { iter_args, .. } => iter_args.len(),
                 OpKind::Sort { num, .. } => *num,
                 OpKind::TopK { .. } => 2,
+                OpKind::Fft { kind, .. } => match kind {
+                    FftKind::Irfft => 1,
+                    FftKind::Fft | FftKind::Ifft | FftKind::Rfft => 2,
+                },
                 _ => unreachable!("Proj of a single-result node"),
             };
-            if count == 1 {
-                format!("%{}", w)
-            } else {
-                format!("%{}#{}", w, k)
+            match &nodes[w].kind {
+                OpKind::Fft { kind, .. } if *kind != FftKind::Irfft => {
+                    if *k == 0 {
+                        format!("%fft_re_{}", w)
+                    } else {
+                        format!("%fft_im_{}", w)
+                    }
+                }
+                _ => {
+                    if count == 1 {
+                        format!("%{}", w)
+                    } else {
+                        format!("%{}#{}", w, k)
+                    }
+                }
             }
         }
         _ => format!("%{}", id),
@@ -89,6 +104,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
         | OpKind::While { .. }
         | OpKind::Sort { .. }
         | OpKind::TopK { .. }
+        | OpKind::Fft { .. }
         | OpKind::Scatter
         | OpKind::ReduceWindow { .. }
         | OpKind::SelectAndScatter { .. } => unreachable!("handled by region writer"),
@@ -287,6 +303,37 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
             join_usize(dims),
             out
         ),
+        OpKind::Cholesky { lower } => format!(
+            "\"stablehlo.cholesky\"({}) {{lower = {}}} : ({}) -> {}",
+            arg(0),
+            lower,
+            t(0),
+            out
+        ),
+        OpKind::TriangularSolve {
+            left_side,
+            lower,
+            transpose_a,
+            unit_diagonal,
+        } => {
+            let tr = if *transpose_a {
+                "TRANSPOSE"
+            } else {
+                "NO_TRANSPOSE"
+            };
+            format!(
+                "\"stablehlo.triangular_solve\"({}, {}) {{left_side = {}, lower = {}, transpose_a = #stablehlo<transpose {}>, unit_diagonal = {}}} : ({}, {}) -> {}",
+                arg(0),
+                arg(1),
+                left_side,
+                lower,
+                tr,
+                unit_diagonal,
+                t(0),
+                t(1),
+                out
+            )
+        }
         OpKind::Slice(dim, start, limit) => {
             let in_shape = &nodes[node.inputs[0]].shape;
             let ranges: Vec<String> = in_shape
@@ -592,6 +639,83 @@ fn write_select_and_scatter(s: &mut String, id: usize, nodes: &[Node], indent: u
     ));
 }
 
+fn complex_tensor_type(shape: &[usize], dtype: Dtype) -> String {
+    let dims: String = shape.iter().map(|d| format!("{}x", d)).collect();
+    format!("tensor<{}complex<{}>>", dims, dtype.mlir_name())
+}
+
+fn write_fft(
+    s: &mut String,
+    id: usize,
+    kind: FftKind,
+    length: usize,
+    nodes: &[Node],
+    indent: usize,
+) {
+    let ind = " ".repeat(indent);
+    let node = &nodes[id];
+    let dt = node.dtype;
+    match kind {
+        FftKind::Rfft => {
+            let x = val_name(node.inputs[0], nodes);
+            let xt = tensor_type(&nodes[node.inputs[0]].shape, dt);
+            let ct = complex_tensor_type(&node.shape, dt);
+            let rt = tensor_type(&node.shape, dt);
+            s.push_str(&format!(
+                "{}%fft_c_{} = stablehlo.fft {}, type = RFFT, length = [{}] : ({}) -> {}\n",
+                ind, id, x, length, xt, ct
+            ));
+            s.push_str(&format!(
+                "{}%fft_re_{} = stablehlo.real %fft_c_{} : ({}) -> {}\n",
+                ind, id, id, ct, rt
+            ));
+            s.push_str(&format!(
+                "{}%fft_im_{} = stablehlo.imag %fft_c_{} : ({}) -> {}\n",
+                ind, id, id, ct, rt
+            ));
+        }
+        FftKind::Irfft => {
+            let re = val_name(node.inputs[0], nodes);
+            let im = val_name(node.inputs[1], nodes);
+            let in_shape = &nodes[node.inputs[0]].shape;
+            let rt_in = tensor_type(in_shape, dt);
+            let ct_in = complex_tensor_type(in_shape, dt);
+            let rt_out = tensor_type(&node.shape, dt);
+            s.push_str(&format!(
+                "{}%fft_in_{} = stablehlo.complex {}, {} : ({}, {}) -> {}\n",
+                ind, id, re, im, rt_in, rt_in, ct_in
+            ));
+            s.push_str(&format!(
+                "{}%{} = stablehlo.fft %fft_in_{}, type = IRFFT, length = [{}] : ({}) -> {}\n",
+                ind, id, id, length, ct_in, rt_out
+            ));
+        }
+        FftKind::Fft | FftKind::Ifft => {
+            let re = val_name(node.inputs[0], nodes);
+            let im = val_name(node.inputs[1], nodes);
+            let rt = tensor_type(&node.shape, dt);
+            let ct = complex_tensor_type(&node.shape, dt);
+            let mode = if kind == FftKind::Fft { "FFT" } else { "IFFT" };
+            s.push_str(&format!(
+                "{}%fft_in_{} = stablehlo.complex {}, {} : ({}, {}) -> {}\n",
+                ind, id, re, im, rt, rt, ct
+            ));
+            s.push_str(&format!(
+                "{}%fft_c_{} = stablehlo.fft %fft_in_{}, type = {}, length = [{}] : ({}) -> {}\n",
+                ind, id, id, mode, length, ct, ct
+            ));
+            s.push_str(&format!(
+                "{}%fft_re_{} = stablehlo.real %fft_c_{} : ({}) -> {}\n",
+                ind, id, id, ct, rt
+            ));
+            s.push_str(&format!(
+                "{}%fft_im_{} = stablehlo.imag %fft_c_{} : ({}) -> {}\n",
+                ind, id, id, ct, rt
+            ));
+        }
+    }
+}
+
 fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
     for &id in ids {
         match &nodes[id].kind {
@@ -614,6 +738,7 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
                     ind, id, x, k, xt, vt, it
                 ));
             }
+            OpKind::Fft { kind, length } => write_fft(s, id, *kind, *length, nodes, indent),
             OpKind::Scatter => write_scatter(s, id, nodes, indent),
             OpKind::ReduceWindow { .. } => write_reduce_window(s, id, nodes, indent),
             OpKind::SelectAndScatter { .. } => write_select_and_scatter(s, id, nodes, indent),
