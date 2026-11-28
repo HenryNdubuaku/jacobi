@@ -30,6 +30,15 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
 - [x] **Linear algebra and FFT (`tensor`, `ir`)**
   Add `cholesky` (`stablehlo.cholesky`), `triangular_solve` (`stablehlo.triangular_solve`), `solve`, and `fft` / `rfft` / `irfft` (`stablehlo.fft`).
 
+## Tier 2b (Cactux Production Ops and I/O)
+
+- [ ] **Boolean ops and multi-axis indexing (`tensor`, `ir`)**
+  Add `logical_and`, `logical_or`, `logical_xor`, `logical_not` on `I1`, plus `argsort_axis`, `argmax_axis`, `argmin_axis`, `scatter_set`, `segment_sum`, `repeat_interleave`, `cumlogsumexp`, `searchsorted`, and fixed-size `unique`.
+- [ ] **Precision controls and optimizer filters (`tensor`, `optim`)**
+  Add `einsum_in(..., out_dtype)`, `precision = HIGHEST` control on matmul/conv (disable TF32), per-parameter weight decay mask on `AdamW`, and `optim::wsd_schedule`.
+- [ ] **`Dtype::I16`, F16/BF16 safetensors metadata, and SentencePiece (`ir`, `io`)**
+  Add `I16` (PCM audio), `F16` / `BF16` + `__metadata__` saving in `io::safetensors`, and raw SentencePiece `.model` loading with byte offsets.
+
 ## Tier 3 (Autodiff and Control Flow)
 
 - [ ] **Activation checkpointing (`remat` / `checkpoint`)**
@@ -45,10 +54,10 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
 
 - [ ] **Multi-GPU data parallelism (`devices`, `pmap`, collectives)**
   Expose all addressable PJRT devices and add `psum`, `pmean`, and `all_gather` over PJRT without external NCCL bindings.
-- [ ] **SPMD sharding (`Mesh`, `NamedSharding`, `shard_map`)**
-  Enable FSDP and tensor parallelism via XLA SPMD sharding.
-- [ ] **Custom kernels (`ffi_call`)**
-  Wire `PJRT_FFI_Extension` and `stablehlo.custom_call` so Rust-CUDA, PTX, CUDA, or C++ kernels run directly on the active device stream with zero host copies.
+- [ ] **SPMD sharding (`Mesh`, `NamedSharding`, `shard_map`, AOT compile)**
+  Enable FSDP, data-parallel `shard_map` with `axis_index` / `all_gather` / `pmean` / `psum`, multi-host barrier, and shape-spec pre-compilation (`JitFn::compile_for`).
+- [ ] **cuDNN FlashAttention and custom kernels (`nn`, `ffi_call`)**
+  Wire `PJRT_FFI_Extension` and `stablehlo.custom_call` (including `__cudnn$fmha` variable-length FlashAttention) so custom CUDA/PTX/C++ kernels run directly on the active device stream with zero host copies.
 - [ ] **DLPack interop (`from_dlpack`, `to_dlpack`)**
   Zero-copy GPU buffer sharing with PyTorch or other runtimes.
 - [ ] **Debugging and memory profiling**
