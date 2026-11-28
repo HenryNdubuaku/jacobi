@@ -15,10 +15,25 @@ use crate::tensor::{ConcreteTensor, Tensor};
 
 type SigKey = Vec<(Vec<usize>, Dtype)>;
 
+enum InputBuf {
+    Owned(Buffer),
+    Shared(Rc<Buffer>),
+}
+
+impl InputBuf {
+    fn as_ref(&self) -> &Buffer {
+        match self {
+            InputBuf::Owned(b) => b,
+            InputBuf::Shared(rc) => rc,
+        }
+    }
+}
+
 struct CompiledEntry<O> {
     executable: Rc<LoadedExecutable>,
     mlir: String,
     captured: Vec<ConcreteTensor>,
+    donated: Vec<bool>,
     out_template: O,
     out_meta: Vec<(Vec<usize>, Dtype)>,
     uses_rng: bool,
@@ -30,7 +45,7 @@ struct CompiledEntry<O> {
 /// batch, then call [`PendingCall::wait`] to materialize the output [`Module`].
 pub struct PendingCall<O> {
     engine: Engine,
-    _input_buffers: Vec<Buffer>,
+    _input_buffers: Vec<InputBuf>,
     out_buffers: Vec<Buffer>,
     event: Option<PendingEvent>,
     out_template: O,
@@ -226,10 +241,11 @@ where
 
         let param_ids = trace.all_param_ids();
         let mut aliases: Vec<(usize, usize)> = Vec::new();
+        let mut donated = vec![false; in_leaves.len()];
         if self.donate_buffers && !engine.is_metal() {
             let mut used_out = vec![false; out_vals.len()];
             // Alias matching user input params (never captured constants) to outputs of identical
-            // shape & dtype so weight/optimizer updates reuse device memory in-place.
+            // shape & dtype so weight/optimizer/KV-cache updates reuse device memory in-place.
             for (p_idx, &pid) in param_ids.iter().enumerate().take(in_leaves.len()) {
                 let pnode = &trace.graph.nodes[pid];
                 for o_idx in 0..user_out_count {
@@ -238,6 +254,7 @@ where
                         && out_vals[o_idx].dtype == pnode.dtype
                     {
                         aliases.push((p_idx, o_idx));
+                        donated[p_idx] = true;
                         used_out[o_idx] = true;
                         break;
                     }
@@ -259,6 +276,7 @@ where
                 executable,
                 mlir,
                 captured,
+                donated,
                 out_template,
                 out_meta,
                 uses_rng,
@@ -275,24 +293,31 @@ where
         let key = self.get_or_compile(&engine, &input)?;
         drop(in_leaves_check);
         let in_leaves = leaves(&input);
-        drop(input); // Drop input so uniquely-owned device buffers move with zero copy.
+        drop(input); // Drop input so uniquely-owned donated buffers move with zero copy.
 
         let cache = self.cache.borrow();
         let entry = cache.get(&key).unwrap();
         let mut buffers = Vec::with_capacity(
             in_leaves.len() + entry.captured.len() + usize::from(entry.uses_rng),
         );
-        for t in in_leaves {
-            buffers.push(t.take_or_duplicate_buffer(&engine)?);
+        for (i, t) in in_leaves.into_iter().enumerate() {
+            if entry.donated[i] {
+                buffers.push(InputBuf::Owned(t.take_or_duplicate_buffer(&engine)?));
+            } else {
+                buffers.push(InputBuf::Shared(t.share_buffer(&engine)?));
+            }
         }
         for c in &entry.captured {
-            buffers.push(engine.duplicate(&c.buffer)?);
+            buffers.push(InputBuf::Shared(Rc::clone(&c.buffer)));
         }
         if entry.uses_rng {
-            buffers.push(crate::rng::take_rng_device_buffer(&engine)?);
+            buffers.push(InputBuf::Owned(crate::rng::take_rng_device_buffer(
+                &engine,
+            )?));
         }
 
-        let (out_buffers, event) = engine.run_buffers_async(&entry.executable, &buffers)?;
+        let buf_refs: Vec<&Buffer> = buffers.iter().map(InputBuf::as_ref).collect();
+        let (out_buffers, event) = engine.run_buffers_async(&entry.executable, &buf_refs)?;
         Ok(PendingCall {
             engine,
             _input_buffers: buffers,
@@ -344,14 +369,19 @@ pub fn eval<O: Module>(f: impl FnOnce() -> O) -> Result<O> {
     let param_ids = trace.all_param_ids();
     let mlir = build_module(&trace.graph.nodes, &param_ids, &out_vals);
     let exec = engine.compile(&mlir)?;
-    let mut buffers = Vec::with_capacity(trace.captured.len() + usize::from(uses_rng));
-    for (_, c) in &trace.captured {
-        buffers.push(engine.duplicate(&c.buffer)?);
-    }
+    let mut owned_rng: Option<Buffer> = None;
     if uses_rng {
-        buffers.push(crate::rng::take_rng_device_buffer(&engine)?);
+        owned_rng = Some(crate::rng::take_rng_device_buffer(&engine)?);
     }
-    let mut out_buffers = engine.run_buffers(&exec, buffers)?;
+    let mut buf_refs: Vec<&Buffer> =
+        Vec::with_capacity(trace.captured.len() + usize::from(uses_rng));
+    for (_, c) in &trace.captured {
+        buf_refs.push(&c.buffer);
+    }
+    if let Some(ref rng_buf) = owned_rng {
+        buf_refs.push(rng_buf);
+    }
+    let mut out_buffers = engine.run_buffer_refs(&exec, &buf_refs)?;
     if uses_rng {
         if let Some(next_rng_buf) = out_buffers.pop() {
             crate::rng::store_rng_device_buffer(engine.clone(), next_rng_buf);

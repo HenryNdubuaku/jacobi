@@ -602,11 +602,21 @@ impl Engine {
     pub(crate) fn run_buffers_async(
         &self,
         executable: &LoadedExecutable,
-        inputs: &[Buffer],
+        inputs: &[&Buffer],
     ) -> Result<(Vec<Buffer>, Option<PendingEvent>)> {
         executable
             .execute_async(inputs)
             .map_err(|e| Error::msg(format!("XLA async execution failed: {}", e)))
+    }
+
+    pub(crate) fn run_buffer_refs(
+        &self,
+        executable: &LoadedExecutable,
+        inputs: &[&Buffer],
+    ) -> Result<Vec<Buffer>> {
+        executable
+            .execute(inputs)
+            .map_err(|e| Error::msg(format!("XLA execution failed: {}", e)))
     }
 
     pub fn run_buffers(
@@ -614,9 +624,8 @@ impl Engine {
         executable: &LoadedExecutable,
         inputs: Vec<Buffer>,
     ) -> Result<Vec<Buffer>> {
-        executable
-            .execute(&inputs)
-            .map_err(|e| Error::msg(format!("XLA execution failed: {}", e)))
+        let refs: Vec<&Buffer> = inputs.iter().collect();
+        self.run_buffer_refs(executable, &refs)
     }
 
     pub fn run_host(

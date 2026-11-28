@@ -92,6 +92,21 @@ impl Tensor {
         }
     }
 
+    pub(crate) fn share_buffer(&self, engine: &Engine) -> Result<Rc<Buffer>> {
+        match &self.inner {
+            TensorInner::Concrete(c) => {
+                if &c.engine != engine {
+                    return Err(Error::msg("tensor belongs to a different Engine instance"));
+                }
+                Ok(Rc::clone(&c.buffer))
+            }
+            TensorInner::Traced(_) => Err(Error::msg(
+                "cannot extract device buffer from a traced tensor",
+            )),
+            TensorInner::Error(e) => Err(e.clone()),
+        }
+    }
+
     pub(crate) fn take_or_duplicate_buffer(self, engine: &Engine) -> Result<Buffer> {
         match self.inner {
             TensorInner::Concrete(c) => {

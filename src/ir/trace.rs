@@ -324,26 +324,30 @@ pub fn trace_or_eager(
         Err(e) => return Tensor::from_error(e),
     };
 
-    let mut buffers = Vec::with_capacity(trace.captured.len() + usize::from(uses_rng));
+    let mut owned_rng: Option<crate::backend::pjrt::Buffer> = None;
     for (_, c) in &trace.captured {
         if c.engine != engine {
             return Tensor::from_error(Error::msg(
                 "cannot mix tensors from different PJRT Engine instances",
             ));
         }
-        match engine.duplicate(&c.buffer) {
-            Ok(buf) => buffers.push(buf),
-            Err(e) => return Tensor::from_error(e),
-        }
     }
     if uses_rng {
         match crate::rng::take_rng_device_buffer(&engine) {
-            Ok(buf) => buffers.push(buf),
+            Ok(buf) => owned_rng = Some(buf),
             Err(e) => return Tensor::from_error(e),
         }
     }
+    let mut buf_refs: Vec<&crate::backend::pjrt::Buffer> =
+        Vec::with_capacity(trace.captured.len() + usize::from(uses_rng));
+    for (_, c) in &trace.captured {
+        buf_refs.push(&c.buffer);
+    }
+    if let Some(ref rng_buf) = owned_rng {
+        buf_refs.push(rng_buf);
+    }
 
-    let mut outputs = match engine.run_buffers(&exec, buffers) {
+    let mut outputs = match engine.run_buffer_refs(&exec, &buf_refs) {
         Ok(o) => o,
         Err(e) => return Tensor::from_error(e),
     };

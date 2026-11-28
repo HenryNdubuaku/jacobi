@@ -872,10 +872,7 @@ impl Client {
             if args.executable.is_null() {
                 return Err(Error::msg("PJRT_Client_Compile returned null executable"));
             }
-            Ok(LoadedExecutable {
-                client: self.clone(),
-                ptr: args.executable,
-            })
+            LoadedExecutable::from_raw(self.clone(), args.executable)
         }
     }
 
@@ -905,10 +902,7 @@ impl Client {
                     "PJRT_Executable_DeserializeAndLoad returned null",
                 ));
             }
-            Ok(LoadedExecutable {
-                client: self.clone(),
-                ptr: args.loaded_executable,
-            })
+            LoadedExecutable::from_raw(self.clone(), args.loaded_executable)
         }
     }
 
@@ -1035,6 +1029,7 @@ impl Executable {
 pub struct LoadedExecutable {
     client: Client,
     ptr: *mut PJRT_LoadedExecutable,
+    num_outputs: usize,
 }
 
 impl Drop for LoadedExecutable {
@@ -1099,6 +1094,16 @@ impl Drop for PendingEvent {
 }
 
 impl LoadedExecutable {
+    fn from_raw(client: Client, ptr: *mut PJRT_LoadedExecutable) -> Result<Self> {
+        let mut exec = Self {
+            client,
+            ptr,
+            num_outputs: 0,
+        };
+        exec.num_outputs = exec.executable()?.num_outputs()?;
+        Ok(exec)
+    }
+
     fn executable(&self) -> Result<Executable> {
         unsafe {
             let f = self
@@ -1134,8 +1139,8 @@ impl LoadedExecutable {
 
     /// Dispatch execution asynchronously on the PJRT device, returning output buffer handles
     /// immediately alongside a [`PendingEvent`] that signals completion.
-    pub fn execute_async(&self, inputs: &[Buffer]) -> Result<(Vec<Buffer>, Option<PendingEvent>)> {
-        let num_outputs = self.executable()?.num_outputs()?;
+    pub fn execute_async(&self, inputs: &[&Buffer]) -> Result<(Vec<Buffer>, Option<PendingEvent>)> {
+        let num_outputs = self.num_outputs;
         let arg_ptrs: Vec<*mut PJRT_Buffer> = inputs.iter().map(|b| b.ptr).collect();
         let arg_lists: [*const *mut PJRT_Buffer; 1] = [arg_ptrs.as_ptr()];
         let mut out_ptrs: Vec<*mut PJRT_Buffer> = vec![ptr::null_mut(); num_outputs];
@@ -1191,7 +1196,7 @@ impl LoadedExecutable {
         }
     }
 
-    pub fn execute(&self, inputs: &[Buffer]) -> Result<Vec<Buffer>> {
+    pub fn execute(&self, inputs: &[&Buffer]) -> Result<Vec<Buffer>> {
         let (buffers, event) = self.execute_async(inputs)?;
         if let Some(ev) = event {
             ev.wait()?;
