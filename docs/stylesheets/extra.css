@@ -1,0 +1,276 @@
+:root {
+  --jacobi-navy: #0b1a33;
+  --jacobi-blue: #2563eb;
+  --jacobi-violet: #7c3aed;
+  --jacobi-border: #e5e7eb;
+  --jacobi-surface: #f8fafc;
+}
+
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #ffffff;
+  --md-primary-fg-color--light: #ffffff;
+  --md-primary-fg-color--dark: #f8fafc;
+  --md-primary-bg-color: #0f172a;
+  --md-primary-bg-color--light: #475569;
+  --md-accent-fg-color: #2563eb;
+  --md-typeset-a-color: #2563eb;
+  --md-code-bg-color: #f8fafc;
+}
+
+[data-md-color-scheme="slate"] {
+  --jacobi-border: #1e293b;
+  --jacobi-surface: #111827;
+  --md-default-bg-color: #0b0f19;
+  --md-default-fg-color: #e2e8f0;
+  --md-default-fg-color--light: #94a3b8;
+  --md-primary-fg-color: #0b0f19;
+  --md-primary-fg-color--light: #111827;
+  --md-primary-fg-color--dark: #070a12;
+  --md-primary-bg-color: #f8fafc;
+  --md-accent-fg-color: #60a5fa;
+  --md-typeset-a-color: #60a5fa;
+  --md-code-bg-color: #111827;
+}
+
+/* Clean hairline header & tabs instead of heavy Material elevation shadows */
+.md-header {
+  box-shadow: none !important;
+  border-bottom: 1px solid var(--jacobi-border);
+}
+
+.md-tabs {
+  box-shadow: none !important;
+  border-bottom: 1px solid var(--jacobi-border);
+}
+
+.md-tabs__link {
+  font-weight: 500;
+  opacity: 0.72;
+  transition: opacity 0.15s ease, color 0.15s ease;
+}
+
+.md-tabs__link--active,
+.md-tabs__link:hover {
+  opacity: 1;
+  color: var(--md-accent-fg-color);
+}
+
+/* Keep brand title crisp and pinned on scroll (avoid overlapping topic swap) */
+.md-header__title {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.md-header__title--active .md-header__topic:first-child {
+  opacity: 1 !important;
+  transform: none !important;
+  pointer-events: auto !important;
+  z-index: 0 !important;
+}
+
+.md-header__topic + .md-header__topic {
+  display: none !important;
+}
+
+/* Screen-reader only utility for landing page H1 */
+.jacobi-sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+/* Refined typography */
+.md-typeset {
+  font-size: 0.78rem;
+  line-height: 1.68;
+}
+
+.md-typeset h1 {
+  color: var(--md-default-fg-color);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  margin-bottom: 0.9rem;
+}
+
+.md-typeset h2 {
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  border-bottom: 1px solid var(--jacobi-border);
+  padding-bottom: 0.35rem;
+  margin-top: 2rem;
+}
+
+.md-typeset h3 {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+/* Code blocks and inline code */
+.md-typeset pre > code {
+  border-radius: 10px;
+  border: 1px solid var(--jacobi-border);
+  font-size: 0.84em;
+}
+
+.md-typeset :not(pre) > code {
+  border-radius: 5px;
+  white-space: nowrap;
+}
+
+[data-md-color-scheme="default"] .md-code__button,
+[data-md-color-scheme="default"] .md-clipboard {
+  color: #64748b;
+}
+
+[data-md-color-scheme="default"] .md-code__button:hover,
+[data-md-color-scheme="default"] .md-clipboard:hover {
+  color: #0f172a;
+}
+
+/* Tables */
+.md-typeset table:not([class]) {
+  border: 1px solid var(--jacobi-border);
+  border-radius: 10px;
+  box-shadow: none;
+  overflow: hidden;
+  font-size: 0.75rem;
+}
+
+.md-typeset table:not([class]) th {
+  background-color: var(--jacobi-surface);
+  font-weight: 600;
+  border-bottom: 1px solid var(--jacobi-border);
+}
+
+.md-typeset table:not([class]) td {
+  border-top: 1px solid var(--jacobi-border);
+}
+
+/* Cards */
+.md-typeset .grid.cards > ul > li,
+.md-typeset .grid.cards > ol > li {
+  border: 1px solid var(--jacobi-border);
+  border-radius: 12px;
+  background-color: var(--md-default-bg-color);
+  padding: 1.05rem 1.15rem;
+  box-shadow: none;
+  transition: border-color 0.16s ease, transform 0.16s ease;
+}
+
+.md-typeset .grid.cards > ul > li:hover,
+.md-typeset .grid.cards > ol > li:hover {
+  border-color: var(--md-accent-fg-color);
+  box-shadow: none;
+  transform: translateY(-1px);
+}
+
+@media screen and (min-width: 45em) {
+  .md-typeset .grid.cards.jacobi-cards-2col {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+}
+
+@media screen and (min-width: 60em) {
+  .md-typeset .grid.cards.jacobi-cards-3col {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  }
+}
+
+/* Landing page hero */
+.jacobi-hero {
+  max-width: 780px;
+  margin: 0.6rem auto 2.4rem;
+  text-align: center;
+}
+
+.jacobi-banner-frame {
+  margin: 0 auto 1.25rem;
+  max-width: 620px;
+}
+
+.jacobi-banner-frame img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+[data-md-color-scheme="default"] .jacobi-banner-frame img {
+  mix-blend-mode: multiply;
+}
+
+[data-md-color-scheme="slate"] .jacobi-banner-frame img {
+  filter: invert(1) hue-rotate(180deg) brightness(1.06) contrast(1.04);
+  mix-blend-mode: lighten;
+}
+
+.jacobi-hero-lead {
+  font-size: 1.02rem;
+  line-height: 1.55;
+  color: var(--md-default-fg-color--light);
+  max-width: 580px;
+  margin: 0 auto 1.4rem;
+}
+
+.jacobi-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 1.25rem;
+}
+
+.jacobi-hero-actions .md-button {
+  border-radius: 8px;
+  padding: 0.55rem 1.2rem;
+  font-weight: 600;
+  font-size: 0.78rem;
+}
+
+.jacobi-hero-actions .md-button--primary {
+  background-color: var(--jacobi-blue);
+  border-color: var(--jacobi-blue);
+  color: #ffffff;
+}
+
+.jacobi-hero-actions .md-button--primary:hover {
+  background-color: #1d4ed8;
+  border-color: #1d4ed8;
+}
+
+.jacobi-install {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.45rem 0.95rem;
+  border-radius: 8px;
+  border: 1px solid var(--jacobi-border);
+  background: var(--jacobi-surface);
+  font-family: var(--md-code-font-family);
+  font-size: 0.76rem;
+}
+
+.jacobi-section-title {
+  text-align: center;
+  border-bottom: none !important;
+  margin-top: 2.5rem !important;
+  margin-bottom: 1rem !important;
+}
+
+/* Sidebar polish */
+.md-nav__title {
+  font-weight: 600;
+}
+
+.md-nav--primary .md-nav__item--section > .md-nav__link {
+  font-size: 0.66rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--md-default-fg-color--light);
+}

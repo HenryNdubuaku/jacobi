@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="jacobi-accent" x1="12" y1="54" x2="52" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#0B1A33"/>
+  <path d="M40 13H48V41L39 51H18L13 43H36L40 38.5V13Z" fill="url(#jacobi-accent)"/>
+  <path d="M40 13H48V34H40V13Z" fill="#E2E8F0"/>
+</svg>

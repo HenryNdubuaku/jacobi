@@ -1,5 +1,5 @@
 site_name: Jacobi
-site_description: A friendly, fast ML framework for Rust compiled via XLA/PJRT
+site_description: A machine learning framework for Rust compiled via XLA and PJRT
 site_url: https://henryndubuaku.github.io/jacobi/
 repo_name: HenryNdubuaku/jacobi
 repo_url: https://github.com/HenryNdubuaku/jacobi
@@ -7,49 +7,96 @@ edit_uri: edit/main/docs/
 
 theme:
   name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  font:
+    text: Inter
+    code: JetBrains Mono
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: indigo
-      accent: deep purple
+      primary: white
+      accent: custom
       toggle:
-        icon: material/brightness-7
+        icon: material/weather-night
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: indigo
-      accent: deep purple
+      primary: black
+      accent: custom
       toggle:
-        icon: material/brightness-4
+        icon: material/weather-sunny
         name: Switch to light mode
   features:
     - navigation.instant
+    - navigation.instant.progress
+    - navigation.tracking
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.sections
+    - navigation.indexes
+    - navigation.path
     - navigation.top
+    - navigation.footer
+    - toc.follow
     - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
     - search.suggest
     - search.highlight
 
+extra_css:
+  - stylesheets/extra.css
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/HenryNdubuaku/jacobi
+
 markdown_extensions:
   - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - pymdownx.highlight:
       anchor_linenums: true
-  - pymdownx.superfences
+      line_spans: __span
+      pygments_lang_class: true
   - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences
   - pymdownx.tabbed:
       alternate_style: true
+  - tables
   - toc:
       permalink: true
 
 nav:
   - Home: index.md
-  - Getting Started: getting-started.md
   - Guide:
-      - Tensors and Math: guide/tensors.md
-      - Transforms: guide/transforms.md
-      - Models and Optimizers: guide/models.md
-      - Mixed Precision: guide/precision.md
-      - Hugging Face and I/O: guide/io.md
-  - Examples: examples.md
-  - Rustdoc: https://henryndubuaku.github.io/jacobi/api/jacobi/
+      - guide/index.md
+      - Start Here:
+          - Getting Started: getting-started.md
+          - Hardware Backends: guide/backends.md
+      - Core Concepts:
+          - Tensors and Randomness: guide/tensors.md
+          - Transforms: guide/transforms.md
+          - Models and Optimizers: guide/models.md
+          - Mixed Precision: guide/precision.md
+      - Ecosystem and Deployment:
+          - Hugging Face: guide/huggingface.md
+          - Export and Serving: guide/export.md
+          - Data Formats and Plotting: guide/io.md
+  - Examples:
+      - examples/index.md
+      - MLP and Fused Epochs: examples/mlp.md
+      - CNN Image Classifier: examples/cnn.md
+      - Vision Transformer: examples/vit.md
+      - Mini GPT: examples/gpt.md
+      - Hardware Benchmark: examples/benchmark.md
+  - API Reference:
+      - api-reference/index.md
+      - Rustdoc: https://henryndubuaku.github.io/jacobi/api/jacobi/
