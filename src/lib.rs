@@ -32,8 +32,8 @@ pub mod transform;
 pub use error::{Error, Result};
 #[cfg(feature = "hf")]
 pub use io::text::Tokenizer;
-pub use ir::graph::Dtype;
-pub use ir::trace::with_autocast;
+pub use ir::graph::{Dtype, Precision};
+pub use ir::trace::{set_default_precision, with_autocast, with_precision};
 pub use jacobi_macros::{Module, module};
 pub use module::{
     Module, Unravel, leaves, module_map, module_zip_map, named_leaves, ravel_module, unflatten,
@@ -46,7 +46,7 @@ pub use runtime::{
     Backend, DataLoader, Dataset, Engine, EngineConfig, HostData, HostTensor, Prefetcher,
     backend_name, default_engine, installed_accelerator, set_engine, use_backend,
 };
-pub use tensor::{Tensor, einsum};
+pub use tensor::{Tensor, einsum, einsum_in};
 pub use transform::{
     JitFn, PendingCall, TensorSpec, checkpoint, cond, custom_vjp, eval, eval_shape, for_loop, grad,
     hvp, jacfwd, jacobian, jit, jit_autocast, jit_on, jvp, remat, scan, switch, value_and_grad,
@@ -59,8 +59,8 @@ pub mod prelude {
     pub use crate::hub;
     #[cfg(feature = "hf")]
     pub use crate::io::text::Tokenizer;
-    pub use crate::ir::graph::Dtype;
-    pub use crate::ir::trace::with_autocast;
+    pub use crate::ir::graph::{Dtype, Precision};
+    pub use crate::ir::trace::{set_default_precision, with_autocast, with_precision};
     pub use crate::module::{Module, Unravel, ravel_module};
     pub use crate::nn::{
         self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, ConvTranspose1d,
@@ -75,7 +75,7 @@ pub mod prelude {
     pub use crate::runtime::{
         Backend, DataLoader, Dataset, HostTensor, Prefetcher, backend_name, use_backend,
     };
-    pub use crate::tensor::{Tensor, einsum};
+    pub use crate::tensor::{Tensor, einsum, einsum_in};
     pub use crate::transform::{
         JitFn, PendingCall, TensorSpec, checkpoint, cond, custom_vjp, eval, eval_shape, for_loop,
         grad, hvp, jacfwd, jacobian, jit, jit_autocast, jvp, remat, scan, switch, value_and_grad,

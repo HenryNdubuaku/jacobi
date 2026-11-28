@@ -191,6 +191,7 @@ impl Tensor {
                 lhs_dilation: stride.to_vec(),
                 rhs_dilation: vec![1; d],
                 feature_group_count: 1,
+                precision: crate::ir::trace::active_precision(),
             };
             let mut batch_out_shape = vec![b];
             batch_out_shape.extend_from_slice(&spatial_out);
@@ -315,6 +316,7 @@ impl Tensor {
                 lhs_dilation: vec![1; d],
                 rhs_dilation: vec![1; d],
                 feature_group_count: groups,
+                precision: crate::ir::trace::active_precision(),
             };
             let mut batch_out_shape = vec![b];
             batch_out_shape.extend_from_slice(&spatial_out);

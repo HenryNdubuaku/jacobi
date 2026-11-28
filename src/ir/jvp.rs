@@ -354,7 +354,7 @@ impl Graph {
                 )))
             }
 
-            OpKind::Dot(lb, rb, lc, rc) => {
+            OpKind::Dot(lb, rb, lc, rc, precision) => {
                 let da = tan.get(&node.inputs[0]).cloned();
                 let db = tan.get(&node.inputs[1]).cloned();
                 if da.is_none() && db.is_none() {
@@ -363,7 +363,7 @@ impl Graph {
                 let a = self.val(node.inputs[0]);
                 let b = self.val(node.inputs[1]);
                 let t1 = da.map(|da_v| {
-                    self.dot_with_dtype(
+                    self.dot_with_dtype_and_precision(
                         &da_v,
                         &b,
                         lb.clone(),
@@ -371,10 +371,11 @@ impl Graph {
                         lc.clone(),
                         rc.clone(),
                         out.dtype,
+                        *precision,
                     )
                 });
                 let t2 = db.map(|db_v| {
-                    self.dot_with_dtype(
+                    self.dot_with_dtype_and_precision(
                         &a,
                         &db_v,
                         lb.clone(),
@@ -382,6 +383,7 @@ impl Graph {
                         lc.clone(),
                         rc.clone(),
                         out.dtype,
+                        *precision,
                     )
                 });
                 match (t1, t2) {
@@ -397,6 +399,7 @@ impl Graph {
                 lhs_dilation,
                 rhs_dilation,
                 feature_group_count,
+                precision,
             } => {
                 let dx = tan.get(&node.inputs[0]).cloned();
                 let dk = tan.get(&node.inputs[1]).cloned();
@@ -411,6 +414,7 @@ impl Graph {
                     lhs_dilation: lhs_dilation.clone(),
                     rhs_dilation: rhs_dilation.clone(),
                     feature_group_count: *feature_group_count,
+                    precision: *precision,
                 };
                 let t1 = dx.map(|dx_v| {
                     self.emit(

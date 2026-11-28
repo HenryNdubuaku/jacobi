@@ -1,6 +1,6 @@
 use jacobi_macros::module;
 
-use crate::module::{Module, leaves, module_map, module_zip_map, unflatten};
+use crate::module::{Module, leaves, module_map, module_zip_map, named_leaves, unflatten};
 use crate::tensor::Tensor;
 
 /// PyTorch-style SGD optimizer with optional momentum and weight decay.
@@ -90,6 +90,7 @@ pub struct Adam<M> {
     pub beta2: f64,
     pub eps: f64,
     pub weight_decay: f64,
+    pub decay_mask: Option<Vec<bool>>,
 }
 
 impl<M: Module> Adam<M> {
@@ -103,6 +104,7 @@ impl<M: Module> Adam<M> {
             beta2: 0.999,
             eps: 1e-8,
             weight_decay: 0.0,
+            decay_mask: None,
         }
     }
 
@@ -120,6 +122,25 @@ impl<M: Module> Adam<M> {
     pub fn weight_decay(mut self, weight_decay: f64) -> Self {
         self.weight_decay = weight_decay;
         self
+    }
+
+    /// Filter which parameter leaves receive weight decay using `(param_name, tensor) -> bool`.
+    pub fn weight_decay_filter(
+        mut self,
+        model: &M,
+        mut pred: impl FnMut(&str, &Tensor) -> bool,
+    ) -> Self {
+        let mask: Vec<bool> = named_leaves(model)
+            .into_iter()
+            .map(|(name, t)| pred(&name, &t))
+            .collect();
+        self.decay_mask = Some(mask);
+        self
+    }
+
+    /// Apply weight decay only to 2D+ tensors (skipping 1D biases and norm scales).
+    pub fn no_decay_1d(self, model: &M) -> Self {
+        self.weight_decay_filter(model, |_, t| t.ndim() >= 2)
     }
 
     /// Update the learning rate (works across `jit` calls without recompilation).
@@ -146,11 +167,14 @@ impl<M: Module> Adam<M> {
             .iter()
             .zip(&m_leaves)
             .zip(&v_leaves)
-            .map(|((p, mi), vi)| {
+            .enumerate()
+            .map(|(i, ((p, mi), vi))| {
                 let mh = mi / &bc1;
                 let vh = vi / &bc2;
                 let upd = mh / (vh.sqrt() + self.eps);
-                if self.weight_decay != 0.0 {
+                let apply_wd =
+                    self.weight_decay != 0.0 && self.decay_mask.as_ref().is_none_or(|mask| mask[i]);
+                if apply_wd {
                     p - (upd + p * self.weight_decay) * &self.lr
                 } else {
                     p - upd * &self.lr
@@ -180,6 +204,22 @@ impl<M: Module> AdamW<M> {
 
     pub fn weight_decay(mut self, weight_decay: f64) -> Self {
         self.inner = self.inner.weight_decay(weight_decay);
+        self
+    }
+
+    /// Filter which parameter leaves receive weight decay using `(param_name, tensor) -> bool`.
+    pub fn weight_decay_filter(
+        mut self,
+        model: &M,
+        pred: impl FnMut(&str, &Tensor) -> bool,
+    ) -> Self {
+        self.inner = self.inner.weight_decay_filter(model, pred);
+        self
+    }
+
+    /// Apply weight decay only to 2D+ tensors (skipping 1D biases and norm scales).
+    pub fn no_decay_1d(mut self, model: &M) -> Self {
+        self.inner = self.inner.no_decay_1d(model);
         self
     }
 
@@ -521,4 +561,27 @@ pub fn warmup_cosine(lr: f64, step: usize, warmup_steps: usize, total_steps: usi
             total_steps.saturating_sub(warmup_steps).max(1),
         )
     }
+}
+
+/// Warmup-Stable-Decay (WSD) learning rate schedule.
+///
+/// Linearly warms up over `warmup_steps`, holds steady at `lr` until `total_steps - decay_steps`,
+/// then decays linearly down to `min_lr` over the final `decay_steps`.
+pub fn wsd_schedule(
+    lr: f64,
+    step: usize,
+    warmup_steps: usize,
+    total_steps: usize,
+    decay_steps: usize,
+    min_lr: f64,
+) -> f64 {
+    if warmup_steps > 0 && step < warmup_steps {
+        return lr * ((step + 1) as f64 / warmup_steps as f64);
+    }
+    let decay_start = total_steps.saturating_sub(decay_steps).max(warmup_steps);
+    if step < decay_start || decay_steps == 0 {
+        return lr;
+    }
+    let t = ((step - decay_start) as f64 / decay_steps as f64).min(1.0);
+    lr + (min_lr - lr) * t
 }

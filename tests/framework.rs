@@ -2596,3 +2596,85 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
     assert_close(&u_out.to_f32().to_vec_f32()?, &[1.0, 2.0, 3.0, -1.0], 0.0);
     Ok(())
 }
+
+#[test]
+fn precision_controls_einsum_in_adamw_mask_and_wsd() -> Result<()> {
+    init_cpu();
+
+    // 1. einsum_in with BF16 -> F32 and I8 -> I32 accumulation
+    let a = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).to_bf16();
+    let b = Tensor::from_f32(&[5.0, 6.0, 7.0, 8.0], &[2, 2]).to_bf16();
+    let c = einsum_in("ij,jk->ik", &[&a, &b], Dtype::F32);
+    assert_eq!(c.dtype(), Dtype::F32);
+    assert_close(&c.to_vec_f32()?, &[19.0, 22.0, 43.0, 50.0], 1e-3);
+    let qa = Tensor::from_i8(&[10, 20, 30, 40], &[2, 2]);
+    let qb = Tensor::from_i8(&[5, 6, 7, 8], &[2, 2]);
+    let qc = Tensor::einsum_in("ij,jk->ik", &[&qa, &qb], Dtype::I32);
+    assert_eq!(qc.dtype(), Dtype::I32);
+    assert_close(
+        &qc.to_f32().to_vec_f32()?,
+        &[190.0, 220.0, 430.0, 500.0],
+        0.0,
+    );
+
+    // 2. Precision::Highest emits precision = [HIGHEST, HIGHEST] on dot_general and conv (fwd + bwd)
+    let f_dot = jit(|(x, w): (Tensor, Tensor)| {
+        with_precision(Precision::Highest, || {
+            value_and_grad(|p| x.matmul(&p).sum(), &w)
+        })
+    });
+    let mx = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+    let mw = Tensor::from_f32(&[0.5, -0.5, 1.0, 2.0], &[2, 2]);
+    let mlir_dot = f_dot.mlir(&(mx.clone(), mw.clone()))?;
+    assert!(
+        mlir_dot.contains("precision = [HIGHEST, HIGHEST]"),
+        "expected HIGHEST precision in dot MLIR:\n{}",
+        mlir_dot
+    );
+    let (v_dot, g_dot) = f_dot.call((mx, mw))?;
+    assert!((v_dot.item()? - 18.0).abs() < 1e-4);
+    assert_close(&g_dot.to_vec_f32()?, &[4.0, 4.0, 6.0, 6.0], 1e-4);
+
+    let f_conv = jit(|(img, k): (Tensor, Tensor)| {
+        with_precision(Precision::Highest, || {
+            value_and_grad(|kw| img.conv2d(&kw, [1, 1], [(0, 0), (0, 0)]).sum(), &k)
+        })
+    });
+    let img = Tensor::ones(&[1, 3, 3, 2]);
+    let k = Tensor::ones(&[2, 2, 2, 1]);
+    let mlir_conv = f_conv.mlir(&(img.clone(), k.clone()))?;
+    assert!(
+        mlir_conv.contains("#stablehlo<precision HIGHEST>"),
+        "expected HIGHEST precision_config in conv MLIR:\n{}",
+        mlir_conv
+    );
+    let (cv, ck) = f_conv.call((img, k))?;
+    assert!((cv.item()? - 32.0).abs() < 1e-4);
+    assert_close(&ck.to_vec_f32()?, &[4.0; 8], 1e-4);
+
+    // 3. AdamW per-parameter weight decay mask (no_decay_1d skips bias while decaying w)
+    let mut lin = Linear {
+        w: Tensor::ones(&[2, 2]),
+        b: Tensor::ones(&[2]),
+    };
+    let mut opt = AdamW::new(&lin, 0.1).weight_decay(0.5).no_decay_1d(&lin);
+    let zero_grads = lin.zeros_like();
+    let step = jit(|(mut m, mut o, g): (Linear, AdamW<Linear>, Linear)| {
+        o.step(&mut m, &g);
+        (m, o)
+    });
+    (lin, opt) = step.call((lin, opt, zero_grads))?;
+    let _ = opt;
+    // With zero grads, w decays by lr * wd = 0.05 -> 0.95, while 1D bias b stays 1.0.
+    assert_close(&lin.w.to_vec_f32()?, &[0.95; 4], 1e-5);
+    assert_close(&lin.b.to_vec_f32()?, &[1.0, 1.0], 1e-5);
+
+    // 4. optim::wsd_schedule (warmup -> stable -> linear decay)
+    assert!((optim::wsd_schedule(1.0, 0, 4, 20, 4, 0.1) - 0.25).abs() < 1e-9);
+    assert!((optim::wsd_schedule(1.0, 3, 4, 20, 4, 0.1) - 1.0).abs() < 1e-9);
+    assert!((optim::wsd_schedule(1.0, 10, 4, 20, 4, 0.1) - 1.0).abs() < 1e-9);
+    assert!((optim::wsd_schedule(1.0, 16, 4, 20, 4, 0.1) - 1.0).abs() < 1e-9);
+    assert!((optim::wsd_schedule(1.0, 18, 4, 20, 4, 0.1) - 0.55).abs() < 1e-9);
+    assert!((optim::wsd_schedule(1.0, 20, 4, 20, 4, 0.1) - 0.1).abs() < 1e-9);
+    Ok(())
+}

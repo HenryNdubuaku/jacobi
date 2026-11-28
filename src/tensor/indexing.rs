@@ -718,6 +718,11 @@ impl Tensor {
         crate::tensor::einsum::einsum(subscripts, operands)
     }
 
+    /// Evaluate Einstein summation notation with an explicit accumulation and output [`Dtype`].
+    pub fn einsum_in(subscripts: &str, operands: &[&Tensor], out_dtype: Dtype) -> Self {
+        crate::tensor::einsum::einsum_in(subscripts, operands, out_dtype)
+    }
+
     /// Log-depth work-efficient Blelloch parallel prefix sum (`O(n)` work, `O(log n)` depth)
     /// along the last axis (or the single axis for 1D vectors). Differentiable and `vmap`-safe.
     pub fn cumsum(&self) -> Self {

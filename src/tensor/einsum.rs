@@ -14,6 +14,16 @@ use crate::tensor::Tensor;
 /// and implicit (`"ij,jk"`) subscripts, diagonals, traces, outer products, and multi-operand
 /// contractions. Differentiable through `grad` and compatible with `jit`, `vmap`, and `autocast`.
 pub fn einsum(subscripts: &str, operands: &[&Tensor]) -> Tensor {
+    einsum_impl(subscripts, operands, None)
+}
+
+/// Evaluate Einstein summation notation with an explicit accumulation and output [`Dtype`]
+/// (e.g. `BF16 x BF16 -> F32` or `I8 x I8 -> I32`).
+pub fn einsum_in(subscripts: &str, operands: &[&Tensor], out_dtype: Dtype) -> Tensor {
+    einsum_impl(subscripts, operands, Some(out_dtype))
+}
+
+fn einsum_impl(subscripts: &str, operands: &[&Tensor], out_dtype: Option<Dtype>) -> Tensor {
     let eng = match find_engine(operands) {
         Ok(e) => e,
         Err(e) => return Tensor::from_error(e),
@@ -86,22 +96,29 @@ pub fn einsum(subscripts: &str, operands: &[&Tensor]) -> Tensor {
 
         // Contract operands left-to-right.
         let (mut acc_val, mut acc_labels) = cur_vals.remove(0);
-        for idx in 0..cur_vals.len() {
-            let (rhs_val, rhs_labels) = cur_vals[idx].clone();
-            let mut needed_after: HashSet<char> = out_labels.iter().copied().collect();
-            for (_, later_labels) in &cur_vals[idx + 1..] {
-                needed_after.extend(later_labels.iter().copied());
+        if cur_vals.is_empty() {
+            if let Some(dt) = out_dtype {
+                acc_val = tr.graph.convert(&acc_val, dt);
             }
-            let (next_val, next_labels) = contract_pair(
-                &mut tr.graph,
-                &acc_val,
-                &acc_labels,
-                &rhs_val,
-                &rhs_labels,
-                &needed_after,
-            )?;
-            acc_val = next_val;
-            acc_labels = next_labels;
+        } else {
+            for idx in 0..cur_vals.len() {
+                let (rhs_val, rhs_labels) = cur_vals[idx].clone();
+                let mut needed_after: HashSet<char> = out_labels.iter().copied().collect();
+                for (_, later_labels) in &cur_vals[idx + 1..] {
+                    needed_after.extend(later_labels.iter().copied());
+                }
+                let (next_val, next_labels) = contract_pair(
+                    &mut tr.graph,
+                    &acc_val,
+                    &acc_labels,
+                    &rhs_val,
+                    &rhs_labels,
+                    &needed_after,
+                    out_dtype,
+                )?;
+                acc_val = next_val;
+                acc_labels = next_labels;
+            }
         }
 
         // Final reduction + transpose to match exact output label order.
@@ -347,6 +364,7 @@ fn contract_pair(
     rhs: &Val,
     rhs_labels: &[char],
     needed_after: &HashSet<char>,
+    out_dtype: Option<Dtype>,
 ) -> Result<(Val, Vec<char>)> {
     // Reduce away any axis that appears only in lhs (not in rhs and not needed later).
     let lhs_reduce: Vec<usize> = lhs_labels
@@ -416,7 +434,10 @@ fn contract_pair(
         }
     }
 
-    let val = graph.dot(&lhs_v, &rhs_v, lb, rb, lc, rc);
+    let val = match out_dtype {
+        Some(dt) => graph.dot_with_dtype(&lhs_v, &rhs_v, lb, rb, lc, rc, dt),
+        None => graph.dot(&lhs_v, &rhs_v, lb, rb, lc, rc),
+    };
     Ok((val, out_labels))
 }
 

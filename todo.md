@@ -34,7 +34,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
 
 - [x] **Boolean ops and multi-axis indexing (`tensor`, `ir`)**
   Add `logical_and`, `logical_or`, `logical_xor`, `logical_not` on `I1`, plus `argsort_axis`, `argmax_axis`, `argmin_axis`, `scatter_set`, `segment_sum`, `repeat_interleave`, `cumlogsumexp`, `searchsorted`, and fixed-size `unique`.
-- [ ] **Precision controls and optimizer filters (`tensor`, `optim`)**
+- [x] **Precision controls and optimizer filters (`tensor`, `optim`)**
   Add `einsum_in(..., out_dtype)`, `precision = HIGHEST` control on matmul/conv (disable TF32), per-parameter weight decay mask on `AdamW`, and `optim::wsd_schedule`.
 - [ ] **`Dtype::I16`, F16/BF16 safetensors metadata, and SentencePiece (`ir`, `io`)**
   Add `I16` (PCM audio), `F16` / `BF16` + `__metadata__` saving in `io::safetensors`, and raw SentencePiece `.model` loading with byte offsets.

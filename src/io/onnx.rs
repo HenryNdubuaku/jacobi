@@ -737,7 +737,7 @@ fn build_onnx_model(
                     }
                 }
             }
-            OpKind::Dot(lb, rb, lc, rc) => {
+            OpKind::Dot(lb, rb, lc, rc, _) => {
                 let a = &nodes[node.inputs[0]];
                 let rhs = &nodes[node.inputs[1]];
                 let mut lhs_name = arg(0);
@@ -932,6 +932,7 @@ fn build_onnx_model(
                 lhs_dilation,
                 rhs_dilation,
                 feature_group_count,
+                ..
             } => {
                 if lhs_dilation.iter().any(|&v| v != 1) {
                     return Err(Error::msg(

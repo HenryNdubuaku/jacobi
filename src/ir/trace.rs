@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::ir::emit::build_module;
-use crate::ir::graph::{BVal, Dtype, Graph, OpKind, Val};
+use crate::ir::graph::{BVal, Dtype, Graph, OpKind, Precision, Val};
 use crate::runtime::Engine;
 use crate::tensor::{ConcreteTensor, Tensor, TensorInner, TracedTensor};
 
@@ -168,6 +168,45 @@ impl ActiveTrace {
 thread_local! {
     static ACTIVE_TRACE: RefCell<Option<ActiveTrace>> = const { RefCell::new(None) };
     static AUTOCAST_DTYPE: RefCell<Option<Dtype>> = const { RefCell::new(None) };
+    static ACTIVE_PRECISION: RefCell<Precision> = const { RefCell::new(Precision::Default) };
+}
+
+/// Return the currently active matmul/conv [`Precision`] policy.
+pub fn active_precision() -> Precision {
+    ACTIVE_PRECISION.with(|cell| *cell.borrow())
+}
+
+/// Set the thread-local default [`Precision`] for matmul, `einsum`, and convolutions
+/// (e.g. `set_default_precision(Precision::Highest)` to disable TF32 rounding).
+pub fn set_default_precision(precision: Precision) {
+    ACTIVE_PRECISION.with(|cell| {
+        *cell.borrow_mut() = precision;
+    });
+}
+
+struct PrecisionGuard {
+    prev: Precision,
+}
+
+impl Drop for PrecisionGuard {
+    fn drop(&mut self) {
+        ACTIVE_PRECISION.with(|cell| {
+            *cell.borrow_mut() = self.prev;
+        });
+    }
+}
+
+/// Run a closure under an explicit matmul/conv [`Precision`] policy (`Default`, `High`, or `Highest`).
+///
+/// Propagates into both forward and backward passes (and JVP) for `matmul`, `einsum`, and convolutions.
+pub fn with_precision<R>(precision: Precision, f: impl FnOnce() -> R) -> R {
+    let prev = ACTIVE_PRECISION.with(|cell| {
+        let old = *cell.borrow();
+        *cell.borrow_mut() = precision;
+        old
+    });
+    let _guard = PrecisionGuard { prev };
+    f()
 }
 
 /// Return the currently active mixed-precision autocast dtype (`Some(Dtype::BF16)` or `Some(Dtype::F16)`), if any.

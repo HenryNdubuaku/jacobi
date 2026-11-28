@@ -217,7 +217,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
             t(1),
             out
         ),
-        OpKind::Dot(lb, rb, lc, rc) => {
+        OpKind::Dot(lb, rb, lc, rc, precision) => {
             let batching = if lb.is_empty() {
                 String::new()
             } else {
@@ -227,13 +227,18 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
                     join_usize(rb)
                 )
             };
+            let prec = match precision.mlir_name() {
+                Some(p) => format!(", precision = [{}, {}]", p, p),
+                None => String::new(),
+            };
             format!(
-                "stablehlo.dot_general {}, {}, {}contracting_dims = [{}] x [{}] : ({}, {}) -> {}",
+                "stablehlo.dot_general {}, {}, {}contracting_dims = [{}] x [{}]{} : ({}, {}) -> {}",
                 arg(0),
                 arg(1),
                 batching,
                 join_usize(lc),
                 join_usize(rc),
+                prec,
                 t(0),
                 t(1),
                 out
@@ -272,6 +277,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
             lhs_dilation,
             rhs_dilation,
             feature_group_count,
+            precision,
         } => {
             let spatial_axes: Vec<usize> = (0..stride.len()).collect();
             let sp = join_usize(&spatial_axes);
@@ -279,8 +285,15 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
                 .iter()
                 .map(|(lo, hi)| format!("[{}, {}]", lo, hi))
                 .collect();
+            let prec = match precision.mlir_name() {
+                Some(p) => format!(
+                    ", precision_config = [#stablehlo<precision {}>, #stablehlo<precision {}>]",
+                    p, p
+                ),
+                None => String::new(),
+            };
             format!(
-                "stablehlo.convolution({}, {}) dim_numbers = [b, {sp}, f]x[{sp}, i, o]->[b, {sp}, f], window = {{stride = [{}], pad = [{}], lhs_dilate = [{}], rhs_dilate = [{}]}} {{batch_group_count = 1 : i64, feature_group_count = {} : i64}} : ({}, {}) -> {}",
+                "stablehlo.convolution({}, {}) dim_numbers = [b, {sp}, f]x[{sp}, i, o]->[b, {sp}, f], window = {{stride = [{}], pad = [{}], lhs_dilate = [{}], rhs_dilate = [{}]}} {{batch_group_count = 1 : i64, feature_group_count = {} : i64{}}} : ({}, {}) -> {}",
                 arg(0),
                 arg(1),
                 join_usize(stride),
@@ -288,6 +301,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
                 join_usize(lhs_dilation),
                 join_usize(rhs_dilation),
                 feature_group_count,
+                prec,
                 t(0),
                 t(1),
                 out,

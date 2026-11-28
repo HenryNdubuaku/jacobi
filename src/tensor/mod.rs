@@ -5,7 +5,7 @@ mod ops;
 mod shape;
 mod vision;
 
-pub use einsum::einsum;
+pub use einsum::{einsum, einsum_in};
 
 use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};

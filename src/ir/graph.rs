@@ -164,6 +164,28 @@ pub struct CheckpointedLoop {
     pub rng_tape_idx: Option<usize>,
 }
 
+/// Matrix-multiplication and convolution arithmetic precision policy for XLA/StableHLO.
+///
+/// Use [`Precision::Highest`] with [`crate::with_precision`] or [`crate::set_default_precision`]
+/// to disable TF32 rounding on NVIDIA Ampere/Hopper/Blackwell GPUs for exact IEEE `f32` math.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Precision {
+    #[default]
+    Default,
+    High,
+    Highest,
+}
+
+impl Precision {
+    pub(crate) fn mlir_name(self) -> Option<&'static str> {
+        match self {
+            Precision::Default => None,
+            Precision::High => Some("HIGH"),
+            Precision::Highest => Some("HIGHEST"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FftKind {
     Fft,
@@ -185,7 +207,7 @@ pub enum OpKind {
     Reshape,
     Reduce(String, Vec<usize>),
     Transpose(Vec<usize>),
-    Dot(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>),
+    Dot(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>, Precision),
     Compare(String),
     Select,
     Sort {
@@ -222,6 +244,7 @@ pub enum OpKind {
         lhs_dilation: Vec<usize>,
         rhs_dilation: Vec<usize>,
         feature_group_count: usize,
+        precision: Precision,
     },
     Pad {
         low: Vec<i64>,
@@ -487,6 +510,22 @@ impl Graph {
         rc: Vec<usize>,
         out_dtype: Dtype,
     ) -> Val {
+        let precision = crate::ir::trace::active_precision();
+        self.dot_with_dtype_and_precision(a, b, lb, rb, lc, rc, out_dtype, precision)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dot_with_dtype_and_precision(
+        &mut self,
+        a: &Val,
+        b: &Val,
+        lb: Vec<usize>,
+        rb: Vec<usize>,
+        lc: Vec<usize>,
+        rc: Vec<usize>,
+        out_dtype: Dtype,
+        precision: Precision,
+    ) -> Val {
         let mut shape: Vec<usize> = lb.iter().map(|&i| a.shape[i]).collect();
         shape.extend(
             a.shape
@@ -503,7 +542,7 @@ impl Graph {
                 .map(|(_, &d)| d),
         );
         self.emit(
-            OpKind::Dot(lb, rb, lc, rc),
+            OpKind::Dot(lb, rb, lc, rc, precision),
             vec![a.id, b.id],
             shape,
             out_dtype,

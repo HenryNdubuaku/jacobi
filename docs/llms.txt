@@ -20,7 +20,7 @@ use jacobi::prelude::*;
 ```
 
 `jacobi::prelude` exports:
-`Error`, `Result`, `Dtype`, `with_autocast`, `Module`, `#[module]`, `Tensor`, `einsum`,
+`Error`, `Result`, `Dtype`, `Precision`, `with_autocast`, `with_precision`, `set_default_precision`, `Module`, `#[module]`, `Tensor`, `einsum`, `einsum_in`,
 `nn` (`Linear`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`, `BatchNorm2d`, `BatchNormStats`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `RoPE`, `MultiheadAttention`, `KvCache`),
 `optim` (`Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`),
 `manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`, `bernoulli`, `truncated_normal`, `kaiming_normal`, `kaiming_uniform`, `sample_top_k`, `sample_top_p`,
@@ -82,7 +82,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - Reductions: `sum()`, `sum_axis(ax)`, `sum_axes(&[ax])`, `mean()`, `mean_axis(ax)`, `mean_axes(&[ax])`, `max()`, `max_axis(ax)`, `min()`, `min_axis(ax)`, `prod()`, `prod_axis(ax)`, `prod_axes(&[ax])`, `all()`, `all_axis(ax)`, `any()`, `any_axis(ax)`, `var()`, `var_axis(ax)`, `std()`, `std_axis(ax)`, `norm()`, `logsumexp()`, `logsumexp_axis(ax)`, `softmax()`, `softmax_axis(ax)`, `log_softmax()`, `log_softmax_axis(ax)`
 
 ### Linear Algebra, Shapes, Indexing, and Vision
-- `a.matmul(&b)`, `a.matmul_in(&b, out_dtype: Dtype)`, `einsum(subscripts: &str, operands: &[&Tensor])` (also `Tensor::einsum`)
+- `a.matmul(&b)`, `a.matmul_in(&b, out_dtype: Dtype)`, `einsum(subscripts: &str, operands: &[&Tensor])`, `einsum_in(subscripts: &str, operands: &[&Tensor], out_dtype: Dtype)` (also `Tensor::einsum`, `Tensor::einsum_in`)
 - `a.cholesky()`, `a.triangular_solve(&b, lower, transpose_a)`, `l.cholesky_solve(&b)`, `a.solve(&b)`
 - `x.rfft() -> (re, im)`, `Tensor::irfft(&re, &im, n)`, `Tensor::fft(&re, &im) -> (re, im)`, `Tensor::ifft(&re, &im) -> (re, im)`
 - `reshape(&[...])`, `flatten()`, `unsqueeze(ax)`, `squeeze(ax)`, `broadcast_to(&[...])`, `transpose()`, `permute(&[...])`, `reverse(&[...])`, `triu(diag)`, `tril(diag)`, `diag()`, `chunk(n, ax)`, `split(&sizes, ax)`, `repeat(&[...])`, `repeat_interleave(repeats, ax)`, `roll(shift, ax)`
@@ -148,13 +148,13 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ### Optimizers (`jacobi::optim`)
 - `Sgd::new(&model, lr)`, `Sgd::with_momentum(&model, lr, momentum)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
-- `Adam::new(&model, lr)`, `.betas(b1, b2)`, `.eps(eps)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
-- `AdamW::new(&model, lr)`, `.weight_decay(wd)`, `.betas(b1, b2)`, `.eps(eps)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
+- `Adam::new(&model, lr)`, `.betas(b1, b2)`, `.eps(eps)`, `.weight_decay(wd)`, `.weight_decay_filter(&model, |name, t| ...)`, `.no_decay_1d(&model)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
+- `AdamW::new(&model, lr)`, `.weight_decay(wd)`, `.weight_decay_filter(&model, |name, t| ...)`, `.no_decay_1d(&model)`, `.betas(b1, b2)`, `.eps(eps)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
 - `RMSprop::new(&model, lr)`, `RMSprop::with_momentum(&model, lr, momentum)`, `.alpha(a)`, `.eps(eps)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
 - `Muon::new(&model, lr)`, `.momentum(m)`, `.nesterov(bool)`, `.ns_steps(n)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
 - `Ema::new(&model, decay)`, `.step(&model)`, `.params() -> &M`, `.copy_to(&mut model)`
 - `optim::global_norm(&grads)`, `optim::clip_grad_norm(&mut grads, max_norm)`, `optim::clip_grad_value(&mut grads, lo, hi)`
-- `optim::linear_warmup(lr, step, warmup_steps)`, `optim::step_decay(lr, step, step_size, gamma)`, `optim::one_cycle(max_lr, step, total_steps, pct_start)`, `optim::cosine_decay(lr, step, total_steps)`, `optim::warmup_cosine(lr, step, warmup_steps, total_steps)`
+- `optim::linear_warmup(lr, step, warmup_steps)`, `optim::step_decay(lr, step, step_size, gamma)`, `optim::one_cycle(max_lr, step, total_steps, pct_start)`, `optim::cosine_decay(lr, step, total_steps)`, `optim::warmup_cosine(lr, step, warmup_steps, total_steps)`, `optim::wsd_schedule(lr, step, warmup_steps, total_steps, decay_steps, min_lr)`
 
 ## 7. Runtime, Hugging Face, and I/O
 

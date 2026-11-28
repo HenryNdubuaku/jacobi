@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
-use crate::ir::graph::{CheckpointedLoop, Dtype, FftKind, Graph, OpKind, Val};
+use crate::ir::graph::{CheckpointedLoop, Dtype, FftKind, Graph, OpKind, Precision, Val};
 
 impl Graph {
     pub fn backward(&mut self, y: &Val, targets: &[Val], seed: Val) -> Result<Vec<Val>> {
@@ -894,6 +894,7 @@ impl Graph {
                                     lhs_dilation: vec![sh, sw],
                                     rhs_dilation: vec![1, 1],
                                     feature_group_count: 1,
+                                    precision: Precision::Default,
                                 },
                                 vec![gflat.id, ones_k.id],
                                 vec![b * c, h, w, 1],
@@ -928,6 +929,7 @@ impl Graph {
                 lhs_dilation,
                 rhs_dilation,
                 feature_group_count,
+                precision,
             } => {
                 if rhs_dilation.iter().any(|&d| d != 1) {
                     return Err(Error::msg(
@@ -986,6 +988,7 @@ impl Graph {
                             lhs_dilation: vec![1; d],
                             rhs_dilation: vec![1; d],
                             feature_group_count: 1,
+                            precision: *precision,
                         },
                         vec![g_in.id, k_bwd.id],
                         x.shape.clone(),
@@ -1028,6 +1031,7 @@ impl Graph {
                             lhs_dilation: vec![1; d],
                             rhs_dilation: lhs_dilation.clone(),
                             feature_group_count: 1,
+                            precision: *precision,
                         },
                         vec![gt.id, xt.id],
                         dk_rev_t_shape,
@@ -1123,6 +1127,7 @@ impl Graph {
                         lhs_dilation: stride.clone(),
                         rhs_dilation: vec![1; d],
                         feature_group_count: groups,
+                        precision: *precision,
                     },
                     vec![g_in.id, k_bwd.id],
                     x.shape.clone(),
@@ -1188,6 +1193,7 @@ impl Graph {
                         lhs_dilation: vec![1; d],
                         rhs_dilation: stride.clone(),
                         feature_group_count: groups,
+                        precision: *precision,
                     },
                     vec![xt.id, gt.id],
                     dkt_shape,
@@ -1454,10 +1460,10 @@ impl Graph {
                 };
                 Ok(vec![(ins[0].id, da)])
             }
-            OpKind::Dot(lb, rb, lc, rc) => {
+            OpKind::Dot(lb, rb, lc, rc, precision) => {
                 let (a, b) = (&ins[0], &ins[1]);
-                let da = self.dot_vjp_lhs(g, a, b, lb, rb, lc, rc);
-                let db = self.dot_vjp_rhs(g, a, b, lb, rb, lc, rc);
+                let da = self.dot_vjp_lhs(g, a, b, lb, rb, lc, rc, *precision);
+                let db = self.dot_vjp_rhs(g, a, b, lb, rb, lc, rc, *precision);
                 Ok(vec![(a.id, da), (b.id, db)])
             }
             OpKind::Select => {
@@ -1501,6 +1507,7 @@ impl Graph {
         rb: &[usize],
         lc: &[usize],
         rc: &[usize],
+        precision: Precision,
     ) -> Val {
         let nb = lb.len();
         let a_free: Vec<usize> = (0..a.shape.len())
@@ -1524,7 +1531,7 @@ impl Graph {
         } else {
             (g.clone(), b.clone(), g.dtype)
         };
-        let raw = self.dot_with_dtype(
+        let raw = self.dot_with_dtype_and_precision(
             &gl,
             &br,
             g_batch,
@@ -1532,6 +1539,7 @@ impl Graph {
             g_contract,
             b_free,
             out_dtype,
+            precision,
         );
         // raw axes are in order: [lb..., a_free..., lc...]
         let mut raw_to_a: Vec<usize> = Vec::with_capacity(a.shape.len());
@@ -1552,6 +1560,7 @@ impl Graph {
         rb: &[usize],
         lc: &[usize],
         rc: &[usize],
+        precision: Precision,
     ) -> Val {
         let nb = lb.len();
         let a_free: Vec<usize> = (0..a.shape.len())
@@ -1571,7 +1580,7 @@ impl Graph {
         } else {
             (a.clone(), g.clone(), g.dtype)
         };
-        let raw = self.dot_with_dtype(
+        let raw = self.dot_with_dtype_and_precision(
             &al,
             &gr,
             lb.to_vec(),
@@ -1579,6 +1588,7 @@ impl Graph {
             a_free,
             g_contract,
             out_dtype,
+            precision,
         );
         // raw axes are in order: [rb..., rc..., b_free...]
         let mut raw_to_b: Vec<usize> = Vec::with_capacity(b.shape.len());
