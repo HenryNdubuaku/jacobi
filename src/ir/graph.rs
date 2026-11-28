@@ -258,6 +258,14 @@ pub enum OpKind {
         bwd_body: Vec<usize>,
         bwd_results: Vec<usize>,
     },
+    /// Compiled conditional (`stablehlo.if` when `is_if` with 2 branches and `i1` pred,
+    /// or `stablehlo.case` with `i32` index and N branches).
+    /// `node.inputs = [pred_or_index]`. Each branch is `(body_nodes, result_node_ids)`.
+    Case {
+        is_if: bool,
+        branches: Vec<(Vec<usize>, Vec<usize>)>,
+        result_types: Vec<(Vec<usize>, Dtype)>,
+    },
     While {
         iter_args: Vec<usize>,
         results: Vec<usize>,
@@ -333,6 +341,7 @@ impl Graph {
                 | OpKind::StopGrad
                 | OpKind::Remat { .. }
                 | OpKind::CustomVjp { .. }
+                | OpKind::Case { .. }
                 | OpKind::While { .. }
                 | OpKind::Sort { .. }
                 | OpKind::TopK { .. }

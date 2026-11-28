@@ -12,6 +12,7 @@ impl Graph {
         let mut while_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut remat_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut custom_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
+        let mut case_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut fft_cots: HashMap<usize, (Option<Val>, Option<Val>)> = HashMap::new();
         cot.insert(y.id, seed);
         let stop = targets.iter().map(|t| t.id).min().unwrap();
@@ -39,6 +40,16 @@ impl Graph {
                 }
                 if let Some(cots) = custom_cots.remove(&id) {
                     for (input_id, contribution) in self.vjp_custom(id, &cots)? {
+                        let merged = match cot.remove(&input_id) {
+                            Some(prev) => self.ewise("add", prev, contribution)?,
+                            None => contribution,
+                        };
+                        cot.insert(input_id, merged);
+                    }
+                    continue;
+                }
+                if let Some(cots) = case_cots.remove(&id) {
+                    for (input_id, contribution) in self.vjp_case(id, &cots)? {
                         let merged = match cot.remove(&input_id) {
                             Some(prev) => self.ewise("add", prev, contribution)?,
                             None => contribution,
@@ -88,6 +99,15 @@ impl Graph {
                     }
                     if matches!(self.nodes[parent].kind, OpKind::CustomVjp { .. }) {
                         let entry = custom_cots.entry(parent).or_default();
+                        let merged = match entry.remove(&k) {
+                            Some(prev) => self.ewise("add", prev, g)?,
+                            None => g,
+                        };
+                        entry.insert(k, merged);
+                        continue;
+                    }
+                    if matches!(self.nodes[parent].kind, OpKind::Case { .. }) {
+                        let entry = case_cots.entry(parent).or_default();
                         let merged = match entry.remove(&k) {
                             Some(prev) => self.ewise("add", prev, g)?,
                             None => g,
@@ -441,7 +461,10 @@ impl Graph {
             OpKind::While { .. } => Err(Error::msg(
                 "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",
             )),
-            OpKind::TopK { .. } | OpKind::Remat { .. } | OpKind::CustomVjp { .. } => Ok(vec![]),
+            OpKind::TopK { .. }
+            | OpKind::Remat { .. }
+            | OpKind::CustomVjp { .. }
+            | OpKind::Case { .. } => Ok(vec![]),
             OpKind::Cholesky { lower } => {
                 if !*lower {
                     return Err(Error::msg("Cholesky VJP currently expects lower=true"));
@@ -1648,6 +1671,36 @@ impl Graph {
                 bwd_body,
                 bwd_results,
             },
+            OpKind::Case {
+                is_if,
+                branches,
+                result_types,
+            } => {
+                let mut new_branches = Vec::with_capacity(branches.len());
+                for (body, results) in branches {
+                    self.push_scope();
+                    let mut bmap = remap.clone();
+                    let mut new_body = Vec::with_capacity(body.len());
+                    for nid in body {
+                        if !bmap.contains_key(&nid) {
+                            let before = self.nodes.len();
+                            let new_id = self.clone_subgraph_node(nid, &mut bmap);
+                            if new_id >= before {
+                                new_body.push(new_id);
+                            }
+                        }
+                    }
+                    self.claimed.extend(new_body.iter().copied());
+                    self.pop_scope();
+                    let new_res = results.iter().map(|r| *bmap.get(r).unwrap_or(r)).collect();
+                    new_branches.push((new_body, new_res));
+                }
+                OpKind::Case {
+                    is_if,
+                    branches: new_branches,
+                    result_types,
+                }
+            }
             other => other,
         };
         let new_inputs: Vec<usize> = old_node
@@ -1711,6 +1764,228 @@ impl Graph {
                 dv = self.convert(&dv, in_dtype);
             }
             contribs.push((in_id, dv));
+        }
+        Ok(contribs)
+    }
+
+    fn vjp_case(
+        &mut self,
+        case_id: usize,
+        cots: &HashMap<usize, Val>,
+    ) -> Result<Vec<(usize, Val)>> {
+        let idx_id = self.nodes[case_id].inputs[0];
+        let (is_if, branches) = match &self.nodes[case_id].kind {
+            OpKind::Case {
+                is_if, branches, ..
+            } => (*is_if, branches.clone()),
+            _ => unreachable!(),
+        };
+
+        // Collect the union of all external float dependencies across all branches.
+        let mut ext_seen = HashSet::new();
+        let mut ext_ids: Vec<usize> = Vec::new();
+        for (body, results) in &branches {
+            let body_set: HashSet<usize> = body.iter().copied().collect();
+            for &nid in body {
+                for &inp in &self.nodes[nid].inputs {
+                    if !body_set.contains(&inp)
+                        && self.nodes[inp].dtype.is_float()
+                        && ext_seen.insert(inp)
+                    {
+                        ext_ids.push(inp);
+                    }
+                }
+            }
+            for &rid in results {
+                if !body_set.contains(&rid)
+                    && self.nodes[rid].dtype.is_float()
+                    && ext_seen.insert(rid)
+                {
+                    ext_ids.push(rid);
+                }
+            }
+        }
+        if ext_ids.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let ext_types: Vec<(Vec<usize>, Dtype)> = ext_ids
+            .iter()
+            .map(|&eid| (self.nodes[eid].shape.clone(), self.nodes[eid].dtype))
+            .collect();
+
+        // Build one backward branch per forward branch so only the taken branch executes.
+        let mut bwd_branches: Vec<(Vec<usize>, Vec<usize>)> = Vec::with_capacity(branches.len());
+        for (body, results) in &branches {
+            let bwd_start = self.nodes.len();
+            self.push_scope();
+            let mut remap: HashMap<usize, usize> = HashMap::new();
+            let mut cloned_ids: Vec<usize> = Vec::with_capacity(body.len());
+            for &old_id in body {
+                if !remap.contains_key(&old_id) {
+                    let before = self.nodes.len();
+                    let new_id = self.clone_subgraph_node(old_id, &mut remap);
+                    if new_id >= before {
+                        cloned_ids.push(new_id);
+                    }
+                }
+            }
+
+            let mut local_cot: HashMap<usize, Val> = HashMap::new();
+            let mut inner_case_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
+            let mut inner_custom_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
+            let mut inner_remat_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
+            let mut inner_fft_cots: HashMap<usize, (Option<Val>, Option<Val>)> = HashMap::new();
+            for (&slot, g) in cots {
+                let old_res = results[slot];
+                let new_res = *remap.get(&old_res).unwrap_or(&old_res);
+                let merged = match local_cot.remove(&new_res) {
+                    Some(prev) => self.ewise("add", prev, g.clone())?,
+                    None => g.clone(),
+                };
+                local_cot.insert(new_res, merged);
+            }
+
+            for &nid in cloned_ids.iter().rev() {
+                if let Some(cc) = inner_case_cots.remove(&nid) {
+                    for (inp, contrib) in self.vjp_case(nid, &cc)? {
+                        let merged = match local_cot.remove(&inp) {
+                            Some(prev) => self.ewise("add", prev, contrib)?,
+                            None => contrib,
+                        };
+                        local_cot.insert(inp, merged);
+                    }
+                    continue;
+                }
+                if let Some(cc) = inner_custom_cots.remove(&nid) {
+                    for (inp, contrib) in self.vjp_custom(nid, &cc)? {
+                        let merged = match local_cot.remove(&inp) {
+                            Some(prev) => self.ewise("add", prev, contrib)?,
+                            None => contrib,
+                        };
+                        local_cot.insert(inp, merged);
+                    }
+                    continue;
+                }
+                if let Some(rc) = inner_remat_cots.remove(&nid) {
+                    for (inp, contrib) in self.vjp_remat(nid, &rc)? {
+                        let merged = match local_cot.remove(&inp) {
+                            Some(prev) => self.ewise("add", prev, contrib)?,
+                            None => contrib,
+                        };
+                        local_cot.insert(inp, merged);
+                    }
+                    continue;
+                }
+                if let Some((gre, gim)) = inner_fft_cots.remove(&nid) {
+                    for (inp, contrib) in self.vjp_fft(nid, gre, gim)? {
+                        let merged = match local_cot.remove(&inp) {
+                            Some(prev) => self.ewise("add", prev, contrib)?,
+                            None => contrib,
+                        };
+                        local_cot.insert(inp, merged);
+                    }
+                    continue;
+                }
+                let Some(g) = local_cot.get(&nid).cloned() else {
+                    continue;
+                };
+                if let OpKind::Proj(k) = self.nodes[nid].kind {
+                    let parent = self.nodes[nid].inputs[0];
+                    if matches!(self.nodes[parent].kind, OpKind::Case { .. }) {
+                        let entry = inner_case_cots.entry(parent).or_default();
+                        let merged = match entry.remove(&k) {
+                            Some(prev) => self.ewise("add", prev, g)?,
+                            None => g,
+                        };
+                        entry.insert(k, merged);
+                        continue;
+                    }
+                    if matches!(self.nodes[parent].kind, OpKind::CustomVjp { .. }) {
+                        let entry = inner_custom_cots.entry(parent).or_default();
+                        let merged = match entry.remove(&k) {
+                            Some(prev) => self.ewise("add", prev, g)?,
+                            None => g,
+                        };
+                        entry.insert(k, merged);
+                        continue;
+                    }
+                    if matches!(self.nodes[parent].kind, OpKind::Remat { .. }) {
+                        let entry = inner_remat_cots.entry(parent).or_default();
+                        let merged = match entry.remove(&k) {
+                            Some(prev) => self.ewise("add", prev, g)?,
+                            None => g,
+                        };
+                        entry.insert(k, merged);
+                        continue;
+                    }
+                    if matches!(
+                        self.nodes[parent].kind,
+                        OpKind::Fft {
+                            kind: FftKind::Fft | FftKind::Ifft | FftKind::Rfft,
+                            ..
+                        }
+                    ) {
+                        let entry = inner_fft_cots.entry(parent).or_insert((None, None));
+                        if k == 0 {
+                            entry.0 = Some(match entry.0.take() {
+                                Some(prev) => self.ewise("add", prev, g)?,
+                                None => g,
+                            });
+                        } else {
+                            entry.1 = Some(match entry.1.take() {
+                                Some(prev) => self.ewise("add", prev, g)?,
+                                None => g,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                for (inp, contrib) in self.vjp(nid, &g)? {
+                    let merged = match local_cot.remove(&inp) {
+                        Some(prev) => self.ewise("add", prev, contrib)?,
+                        None => contrib,
+                    };
+                    local_cot.insert(inp, merged);
+                }
+            }
+
+            let mut branch_res = Vec::with_capacity(ext_ids.len());
+            for (&eid, (sh, dt)) in ext_ids.iter().zip(&ext_types) {
+                let dv = match local_cot.remove(&eid) {
+                    Some(v) => {
+                        if v.dtype != *dt && !dt.is_fp8_or_fp4() {
+                            self.convert(&v, *dt)
+                        } else {
+                            v
+                        }
+                    }
+                    None => self.zeros(sh, *dt),
+                };
+                branch_res.push(dv.id);
+            }
+            let bwd_body: Vec<usize> = (bwd_start..self.nodes.len())
+                .filter(|id| !self.claimed.contains(id))
+                .collect();
+            self.claimed.extend(bwd_body.iter().copied());
+            self.pop_scope();
+            bwd_branches.push((bwd_body, branch_res));
+        }
+
+        let bwd_case = self.emit(
+            OpKind::Case {
+                is_if,
+                branches: bwd_branches,
+                result_types: ext_types.clone(),
+            },
+            vec![idx_id],
+            vec![],
+            Dtype::I64,
+        );
+        let mut contribs = Vec::with_capacity(ext_ids.len());
+        for (slot, (&eid, (sh, dt))) in ext_ids.iter().zip(&ext_types).enumerate() {
+            let proj = self.emit(OpKind::Proj(slot), vec![bwd_case.id], sh.clone(), *dt);
+            contribs.push((eid, proj));
         }
         Ok(contribs)
     }
@@ -1779,6 +2054,36 @@ impl Graph {
                     body: r_body.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
                     results: r_res.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
                 },
+                OpKind::Case {
+                    is_if,
+                    branches,
+                    result_types,
+                } => {
+                    let mut new_branches = Vec::with_capacity(branches.len());
+                    for (body, results) in branches {
+                        self.push_scope();
+                        let mut bmap = remap.clone();
+                        let mut new_body = Vec::with_capacity(body.len());
+                        for nid in body {
+                            if !bmap.contains_key(&nid) {
+                                let before = self.nodes.len();
+                                let new_id = self.clone_subgraph_node(nid, &mut bmap);
+                                if new_id >= before {
+                                    new_body.push(new_id);
+                                }
+                            }
+                        }
+                        self.claimed.extend(new_body.iter().copied());
+                        self.pop_scope();
+                        let new_res = results.iter().map(|r| *bmap.get(r).unwrap_or(r)).collect();
+                        new_branches.push((new_body, new_res));
+                    }
+                    OpKind::Case {
+                        is_if,
+                        branches: new_branches,
+                        result_types,
+                    }
+                }
                 other => other,
             };
             let new_inputs: Vec<usize> = old_node

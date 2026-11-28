@@ -4,7 +4,7 @@ mod loops;
 
 pub use autodiff::{checkpoint, custom_vjp, grad, jacobian, remat, value_and_grad, vmap};
 pub use jit::{JitFn, PendingCall, TensorSpec, eval, eval_shape, jit, jit_autocast, jit_on};
-pub use loops::{for_loop, scan, while_loop};
+pub use loops::{cond, for_loop, scan, switch, while_loop};
 
 use crate::error::Error;
 use crate::module::{Module, leaves, unflatten};

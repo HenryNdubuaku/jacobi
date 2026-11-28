@@ -2281,3 +2281,92 @@ fn custom_vjp_ste_residuals_higher_order_and_while_loop() -> Result<()> {
     assert!((g_loop.item()? - 5.0).abs() < 1e-5);
     Ok(())
 }
+
+#[test]
+fn compiled_cond_and_switch_with_vjp_and_vmap() -> Result<()> {
+    init_cpu();
+
+    // 1. cond forward + VJP with separate branch parameters (like MoE / layer skipping)
+    let w_true = Tensor::from_f32(&[3.0, 4.0], &[2]);
+    let w_false = Tensor::from_f32(&[5.0, 6.0], &[2]);
+    let x = Tensor::from_f32(&[1.0, 2.0], &[2]);
+
+    let run = jit(|(flag, xi, wt, wf): (Tensor, Tensor, Tensor, Tensor)| {
+        let pred = flag.gt_scalar(0.0);
+        value_and_grad(
+            |(x_in, wt_in, wf_in): (Tensor, Tensor, Tensor)| {
+                cond(
+                    &pred,
+                    &x_in,
+                    |t| (&t * &wt_in).sum(),
+                    |t| (&t * &wf_in * 2.0).sum(),
+                )
+            },
+            &(xi, wt, wf),
+        )
+    });
+
+    // True branch taken: out = 1*3 + 2*4 = 11, dx = [3, 4], dwt = [1, 2], dwf = [0, 0]
+    let (v_t, (dx_t, dwt_t, dwf_t)) = run.call((
+        Tensor::scalar(1.0),
+        x.clone(),
+        w_true.clone(),
+        w_false.clone(),
+    ))?;
+    assert!((v_t.item()? - 11.0).abs() < 1e-5);
+    assert_close(&dx_t.to_vec_f32()?, &[3.0, 4.0], 1e-5);
+    assert_close(&dwt_t.to_vec_f32()?, &[1.0, 2.0], 1e-5);
+    assert_close(&dwf_t.to_vec_f32()?, &[0.0, 0.0], 1e-6);
+
+    // False branch taken: out = 2*(1*5 + 2*6) = 34, dx = [10, 12], dwt = [0, 0], dwf = [2, 4]
+    let (v_f, (dx_f, dwt_f, dwf_f)) = run.call((
+        Tensor::scalar(-1.0),
+        x.clone(),
+        w_true.clone(),
+        w_false.clone(),
+    ))?;
+    assert!((v_f.item()? - 34.0).abs() < 1e-5);
+    assert_close(&dx_f.to_vec_f32()?, &[10.0, 12.0], 1e-5);
+    assert_close(&dwt_f.to_vec_f32()?, &[0.0, 0.0], 1e-6);
+    assert_close(&dwf_f.to_vec_f32()?, &[2.0, 4.0], 1e-5);
+
+    // Verify stablehlo.if in MLIR
+    let mlir = run.mlir(&(Tensor::scalar(1.0), x.clone(), w_true, w_false))?;
+    assert!(
+        mlir.contains("stablehlo.if"),
+        "expected stablehlo.if:\n{}",
+        mlir
+    );
+
+    // 2. 3-way switch (stablehlo.case) forward + VJP
+    let sw = jit(|(idx, xi): (Tensor, Tensor)| {
+        value_and_grad(
+            |t: Tensor| {
+                let b0 = |u: Tensor| (&u * &u).sum();
+                let b1 = |u: Tensor| (&u * &u * &u).sum();
+                let b2 = |u: Tensor| (&u * 10.0).sum();
+                switch(&idx, &t, &[&b0, &b1, &b2])
+            },
+            &xi,
+        )
+    });
+    let s = Tensor::from_f32(&[2.0, 3.0], &[2]);
+    let (v0, g0) = sw.call((Tensor::scalar_i64(0), s.clone()))?;
+    assert!((v0.item()? - 13.0).abs() < 1e-5);
+    assert_close(&g0.to_vec_f32()?, &[4.0, 6.0], 1e-5);
+    let (v1, g1) = sw.call((Tensor::scalar_i64(1), s.clone()))?;
+    assert!((v1.item()? - 35.0).abs() < 1e-5);
+    assert_close(&g1.to_vec_f32()?, &[12.0, 27.0], 1e-5);
+    let (v2, g2) = sw.call((Tensor::scalar_i64(2), s.clone()))?;
+    assert!((v2.item()? - 50.0).abs() < 1e-5);
+    assert_close(&g2.to_vec_f32()?, &[10.0, 10.0], 1e-5);
+
+    // 3. vmap(cond) with per-element predicate automatically lowers to select
+    let xs = Tensor::from_f32(&[-2.0, 3.0, -4.0, 5.0], &[4]);
+    let vmapped = vmap(
+        |elem: Tensor| cond(&elem.gt_scalar(0.0), &elem, |u| &u * 2.0, |u| -&u),
+        &xs,
+    );
+    assert_close(&vmapped.to_vec_f32()?, &[2.0, 6.0, 4.0, 10.0], 1e-5);
+    Ok(())
+}

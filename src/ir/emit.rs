@@ -67,6 +67,7 @@ fn val_name(id: usize, nodes: &[Node]) -> String {
             }
             let count = match &nodes[w].kind {
                 OpKind::While { iter_args, .. } => iter_args.len(),
+                OpKind::Case { result_types, .. } => result_types.len(),
                 OpKind::Sort { num, .. } => *num,
                 OpKind::TopK { .. } => 2,
                 OpKind::Fft { kind, .. } => match kind {
@@ -108,6 +109,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
         | OpKind::StopGrad
         | OpKind::Remat { .. }
         | OpKind::CustomVjp { .. }
+        | OpKind::Case { .. }
         | OpKind::While { .. }
         | OpKind::Sort { .. }
         | OpKind::TopK { .. }
@@ -724,6 +726,63 @@ fn write_fft(
     }
 }
 
+fn write_case(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
+    let OpKind::Case {
+        is_if,
+        branches,
+        result_types,
+    } = &nodes[id].kind
+    else {
+        unreachable!()
+    };
+    let ind = " ".repeat(indent);
+    let idx_name = val_name(nodes[id].inputs[0], nodes);
+    let idx_ty = tensor_type(
+        &nodes[nodes[id].inputs[0]].shape,
+        nodes[nodes[id].inputs[0]].dtype,
+    );
+    let out_tys: Vec<String> = result_types
+        .iter()
+        .map(|(sh, dt)| tensor_type(sh, *dt))
+        .collect();
+    let head = if result_types.len() <= 1 {
+        format!("%{}", id)
+    } else {
+        format!("%{}:{}", id, result_types.len())
+    };
+    let op = if *is_if {
+        "stablehlo.if"
+    } else {
+        "stablehlo.case"
+    };
+    s.push_str(&format!("{}{} = \"{}\"({}) (", ind, head, op, idx_name));
+    for (b_idx, (body, results)) in branches.iter().enumerate() {
+        if b_idx > 0 {
+            s.push_str(", ");
+        }
+        s.push_str("{\n");
+        write_region(s, body, nodes, indent + 2);
+        let rnames: Vec<String> = results.iter().map(|&r| val_name(r, nodes)).collect();
+        if rnames.is_empty() {
+            s.push_str(&format!("{}  stablehlo.return\n", ind));
+        } else {
+            s.push_str(&format!(
+                "{}  stablehlo.return {} : {}\n",
+                ind,
+                rnames.join(", "),
+                out_tys.join(", ")
+            ));
+        }
+        s.push_str(&format!("{}}}", ind));
+    }
+    let ret_sig = if out_tys.len() == 1 {
+        out_tys[0].clone()
+    } else {
+        format!("({})", out_tys.join(", "))
+    };
+    s.push_str(&format!(") : ({}) -> {}\n", idx_ty, ret_sig));
+}
+
 fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
     for &id in ids {
         match &nodes[id].kind {
@@ -735,6 +794,7 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
             | OpKind::Remat { .. }
             | OpKind::CustomVjp { .. } => {}
             OpKind::While { .. } => write_while(s, id, nodes, indent),
+            OpKind::Case { .. } => write_case(s, id, nodes, indent),
             OpKind::Sort { .. } => write_sort(s, id, nodes, indent),
             OpKind::TopK { k } => {
                 let node = &nodes[id];
@@ -811,6 +871,11 @@ pub fn build_module_with_aliasing(
             }
             OpKind::CustomVjp { bwd_body, .. } => {
                 claimed.extend(bwd_body.iter().copied());
+            }
+            OpKind::Case { branches, .. } => {
+                for (body, _) in branches {
+                    claimed.extend(body.iter().copied());
+                }
             }
             _ => {}
         }

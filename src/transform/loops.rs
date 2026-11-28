@@ -640,3 +640,217 @@ fn while_loop_traced<S: Module>(init: S, cond: &dyn Fn(&S) -> Tensor, body: &dyn
         }
     }
 }
+
+/// Compiled conditional branch (`stablehlo.if`): runs `on_true(operand)` if scalar boolean
+/// `pred` is true, else `on_false(operand)`.
+///
+/// Only the taken branch executes on device. Fully differentiable (including higher-order
+/// gradients) and automatically vectorizes under `vmap` when `pred` is per-element.
+pub fn cond<I: Module, O: Module>(
+    pred: &Tensor,
+    operand: &I,
+    on_true: impl Fn(I) -> O,
+    on_false: impl Fn(I) -> O,
+) -> O {
+    if !is_tracing() {
+        let op = operand.clone_via_leaves();
+        return match eval(|| cond_traced(pred, &op, &on_true, &on_false)) {
+            Ok(out) => out,
+            Err(e) => {
+                let tpl = on_true(operand.clone_via_leaves());
+                module_error_like(&tpl, &e)
+            }
+        };
+    }
+    cond_traced(pred, operand, &on_true, &on_false)
+}
+
+fn cond_traced<I: Module, O: Module>(
+    pred: &Tensor,
+    operand: &I,
+    on_true: &dyn Fn(I) -> O,
+    on_false: &dyn Fn(I) -> O,
+) -> O {
+    // If pred is batched inside vmap (bdims > 0), lower to elementwise select over both branches.
+    let pred_bdims = with_active_trace(|tr| tr.lift(pred).map(|b| b.bdims))
+        .unwrap()
+        .unwrap_or(0);
+    if pred_bdims > 0 {
+        let t_out = on_true(operand.clone_via_leaves());
+        let f_out = on_false(operand.clone_via_leaves());
+        let tl = leaves(&t_out);
+        let fl = leaves(&f_out);
+        let merged: Vec<Tensor> = tl
+            .iter()
+            .zip(&fl)
+            .map(|(a, b)| Tensor::where_select(pred, a, b))
+            .collect();
+        return unflatten(&t_out, &merged).expect("cond vmap select unflatten");
+    }
+    switch_inner(pred, true, operand, &[on_true, on_false])
+}
+
+/// Compiled N-way branch (`stablehlo.case`): executes `branches[index](operand)` on device
+/// where `index` is a scalar integer tensor (`I32`, clamped to `0..branches.len()`).
+///
+/// Fully differentiable (only the taken branch runs in forward and backward).
+pub fn switch<I: Module, O: Module>(
+    index: &Tensor,
+    operand: &I,
+    branches: &[&dyn Fn(I) -> O],
+) -> O {
+    if !is_tracing() {
+        let op = operand.clone_via_leaves();
+        return match eval(|| switch_inner(index, false, &op, branches)) {
+            Ok(out) => out,
+            Err(e) => {
+                let tpl = branches[0](operand.clone_via_leaves());
+                module_error_like(&tpl, &e)
+            }
+        };
+    }
+    switch_inner(index, false, operand, branches)
+}
+
+fn switch_inner<I: Module, O: Module>(
+    selector: &Tensor,
+    is_if: bool,
+    operand: &I,
+    branches: &[&dyn Fn(I) -> O],
+) -> O {
+    if branches.is_empty() {
+        panic!("switch requires at least one branch");
+    }
+    let sel_id: Result<usize> = with_active_trace(|tr| {
+        let sb = tr.lift(selector)?;
+        if sb.bdims != 0 || !sb.val.shape.is_empty() {
+            return Err(Error::msg(format!(
+                "{} selector must be a scalar, got shape {:?}",
+                if is_if { "cond" } else { "switch" },
+                sb.val.shape
+            )));
+        }
+        if is_if {
+            if sb.val.dtype != Dtype::I1 {
+                return Err(Error::msg(format!(
+                    "cond predicate must be boolean (I1), got {}",
+                    sb.val.dtype
+                )));
+            }
+            Ok(sb.val.id)
+        } else {
+            let idx_i32 = tr.graph.convert(&sb.val, Dtype::I32);
+            Ok(idx_i32.id)
+        }
+    })
+    .unwrap();
+
+    let sel_id = match sel_id {
+        Ok(id) => id,
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e.clone()));
+            let tpl = branches[0](operand.clone_via_leaves());
+            return module_error_like(&tpl, &e);
+        }
+    };
+
+    let mut template_out: Option<O> = None;
+    let mut expected_bvals: Option<Vec<BVal>> = None;
+    let mut traced_branches: Vec<(Vec<usize>, Vec<usize>)> = Vec::with_capacity(branches.len());
+
+    for (b_idx, branch_fn) in branches.iter().enumerate() {
+        let start = with_active_trace(|tr| {
+            tr.region_depth += 1;
+            tr.graph.push_scope();
+            tr.graph.nodes.len()
+        })
+        .unwrap();
+
+        let out = branch_fn(operand.clone_via_leaves());
+        let out_leaves = leaves(&out);
+
+        let res: Result<(Vec<usize>, Vec<usize>, Vec<BVal>)> = with_active_trace(|tr| {
+            tr.region_depth -= 1;
+            let mut bvals = Vec::with_capacity(out_leaves.len());
+            for t in &out_leaves {
+                bvals.push(tr.lift(t)?);
+            }
+            let body: Vec<usize> = (start..tr.graph.nodes.len())
+                .filter(|id| !tr.graph.claimed.contains(id))
+                .collect();
+            tr.graph.claimed.extend(body.iter().copied());
+            tr.graph.pop_scope();
+            let results: Vec<usize> = bvals.iter().map(|b| b.val.id).collect();
+            Ok((body, results, bvals))
+        })
+        .unwrap();
+
+        let (body, results, bvals) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                with_active_trace(|tr| tr.record_error(e.clone()));
+                return module_error_like(&out, &e);
+            }
+        };
+
+        if let Some(ref exp) = expected_bvals {
+            if exp.len() != bvals.len()
+                || exp
+                    .iter()
+                    .zip(&bvals)
+                    .any(|(a, b)| a.val.shape != b.val.shape || a.val.dtype != b.val.dtype)
+            {
+                let err = Error::msg(format!(
+                    "{} branch {} output shape/dtype mismatch with branch 0",
+                    if is_if { "cond" } else { "switch" },
+                    b_idx
+                ));
+                with_active_trace(|tr| tr.record_error(err.clone()));
+                return module_error_like(template_out.as_ref().unwrap(), &err);
+            }
+        } else {
+            expected_bvals = Some(bvals);
+            template_out = Some(out);
+        }
+        traced_branches.push((body, results));
+    }
+
+    let out_bvals = expected_bvals.unwrap();
+    let tpl = template_out.unwrap();
+    let result_types: Vec<(Vec<usize>, Dtype)> = out_bvals
+        .iter()
+        .map(|b| (b.val.shape.clone(), b.val.dtype))
+        .collect();
+
+    let proj_tensors: Vec<Tensor> = with_active_trace(|tr| {
+        let case_node = tr.graph.emit(
+            OpKind::Case {
+                is_if,
+                branches: traced_branches,
+                result_types,
+            },
+            vec![sel_id],
+            vec![],
+            Dtype::I64,
+        );
+        out_bvals
+            .iter()
+            .enumerate()
+            .map(|(slot, b)| {
+                let val = tr.graph.emit(
+                    OpKind::Proj(slot),
+                    vec![case_node.id],
+                    b.val.shape.clone(),
+                    b.val.dtype,
+                );
+                tr.wrap(BVal {
+                    val,
+                    bdims: b.bdims,
+                })
+            })
+            .collect()
+    })
+    .unwrap();
+
+    unflatten(&tpl, &proj_tensors).expect("cond/switch output unflatten")
+}
