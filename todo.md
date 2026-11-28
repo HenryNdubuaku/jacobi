@@ -43,7 +43,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
 
 - [x] **Activation checkpointing (`remat` / `checkpoint`)**
   Recompute forward activations during backward on arbitrary blocks (such as deep Transformer layers) outside loops.
-- [ ] **Custom derivatives (`custom_vjp`)**
+- [x] **Custom derivatives (`custom_vjp`)**
   Let users attach custom backward rules for straight-through estimators and custom kernels.
 - [ ] **Compiled conditionals (`cond`, `switch`)**
   Lower to `stablehlo.if` / `stablehlo.case` for MoE routing and branching inside `jit`.

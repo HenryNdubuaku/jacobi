@@ -251,6 +251,13 @@ pub enum OpKind {
         body: Vec<usize>,
         results: Vec<usize>,
     },
+    CustomVjp {
+        inputs: Vec<usize>,
+        results: Vec<usize>,
+        cot_args: Vec<usize>,
+        bwd_body: Vec<usize>,
+        bwd_results: Vec<usize>,
+    },
     While {
         iter_args: Vec<usize>,
         results: Vec<usize>,
@@ -325,6 +332,7 @@ impl Graph {
                 | OpKind::OptBarrier
                 | OpKind::StopGrad
                 | OpKind::Remat { .. }
+                | OpKind::CustomVjp { .. }
                 | OpKind::While { .. }
                 | OpKind::Sort { .. }
                 | OpKind::TopK { .. }

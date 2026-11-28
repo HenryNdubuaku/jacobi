@@ -60,7 +60,9 @@ fn val_name(id: usize, nodes: &[Node]) -> String {
         OpKind::Barrier | OpKind::StopGrad => val_name(nodes[id].inputs[0], nodes),
         OpKind::Proj(k) => {
             let w = nodes[id].inputs[0];
-            if let OpKind::Remat { results, .. } = &nodes[w].kind {
+            if let OpKind::Remat { results, .. } | OpKind::CustomVjp { results, .. } =
+                &nodes[w].kind
+            {
                 return val_name(results[*k], nodes);
             }
             let count = match &nodes[w].kind {
@@ -105,6 +107,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
         | OpKind::Barrier
         | OpKind::StopGrad
         | OpKind::Remat { .. }
+        | OpKind::CustomVjp { .. }
         | OpKind::While { .. }
         | OpKind::Sort { .. }
         | OpKind::TopK { .. }
@@ -729,7 +732,8 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
             | OpKind::Proj(_)
             | OpKind::Barrier
             | OpKind::StopGrad
-            | OpKind::Remat { .. } => {}
+            | OpKind::Remat { .. }
+            | OpKind::CustomVjp { .. } => {}
             OpKind::While { .. } => write_while(s, id, nodes, indent),
             OpKind::Sort { .. } => write_sort(s, id, nodes, indent),
             OpKind::TopK { k } => {
@@ -798,11 +802,17 @@ pub fn build_module_with_aliasing(
 
     let mut claimed = HashSet::new();
     for node in nodes {
-        if let OpKind::While { body, cond, .. } = &node.kind {
-            claimed.extend(body.iter().copied());
-            if let Some((cond_nodes, _)) = cond {
-                claimed.extend(cond_nodes.iter().copied());
+        match &node.kind {
+            OpKind::While { body, cond, .. } => {
+                claimed.extend(body.iter().copied());
+                if let Some((cond_nodes, _)) = cond {
+                    claimed.extend(cond_nodes.iter().copied());
+                }
             }
+            OpKind::CustomVjp { bwd_body, .. } => {
+                claimed.extend(bwd_body.iter().copied());
+            }
+            _ => {}
         }
     }
     let top: Vec<usize> = (0..nodes.len())

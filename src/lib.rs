@@ -48,8 +48,8 @@ pub use runtime::{
 };
 pub use tensor::{Tensor, einsum};
 pub use transform::{
-    JitFn, PendingCall, TensorSpec, checkpoint, eval, eval_shape, for_loop, grad, jacobian, jit,
-    jit_autocast, jit_on, remat, scan, value_and_grad, vmap, while_loop,
+    JitFn, PendingCall, TensorSpec, checkpoint, custom_vjp, eval, eval_shape, for_loop, grad,
+    jacobian, jit, jit_autocast, jit_on, remat, scan, value_and_grad, vmap, while_loop,
 };
 
 pub mod prelude {
@@ -76,8 +76,8 @@ pub mod prelude {
     };
     pub use crate::tensor::{Tensor, einsum};
     pub use crate::transform::{
-        JitFn, PendingCall, TensorSpec, checkpoint, eval, eval_shape, for_loop, grad, jacobian,
-        jit, jit_autocast, remat, scan, value_and_grad, vmap, while_loop,
+        JitFn, PendingCall, TensorSpec, checkpoint, custom_vjp, eval, eval_shape, for_loop, grad,
+        jacobian, jit, jit_autocast, remat, scan, value_and_grad, vmap, while_loop,
     };
     pub use jacobi_macros::module;
 }

@@ -2206,3 +2206,78 @@ fn activation_checkpointing_remat_nested_and_higher_order() -> Result<()> {
     assert!((d2.item()? - 15.0).abs() < 1e-4); // d^2/dx^2 (x^3) = 6x = 15.0
     Ok(())
 }
+
+#[test]
+fn custom_vjp_ste_residuals_higher_order_and_while_loop() -> Result<()> {
+    init_cpu();
+
+    // 1. Straight-through estimator (STE) for round()
+    let ste_round = |x: &Tensor| custom_vjp(x, |t| (t.round(), ()), |(), g| g);
+    let x = Tensor::from_f32(&[1.2, 2.7, -0.6], &[3]);
+    assert_close(&ste_round(&x).to_vec_f32()?, &[1.0, 3.0, -1.0], 1e-6);
+    let g_ste = grad(
+        |t: Tensor| (ste_round(&t) * Tensor::from_f32(&[2.0, 3.0, 4.0], &[3])).sum(),
+        &x,
+    );
+    assert_close(&g_ste.to_vec_f32()?, &[2.0, 3.0, 4.0], 1e-6);
+
+    // 2. Multi-input custom VJP with saved residuals (e.g. BF16 forward, custom F32 backward) + higher-order grad
+    let custom_mul = |(a, b): &(Tensor, Tensor)| {
+        custom_vjp(
+            &(a.clone(), b.clone()),
+            |(ai, bi)| (&ai * &bi, (ai, bi)),
+            |(ai, bi), g| (&g * &bi * 2.0, &g * &ai * 3.0),
+        )
+    };
+    let a = Tensor::from_f32(&[2.0, 3.0], &[2]);
+    let b = Tensor::from_f32(&[4.0, 5.0], &[2]);
+    let (da, db) = grad(
+        |pair: (Tensor, Tensor)| custom_mul(&pair).sum(),
+        &(a.clone(), b.clone()),
+    );
+    assert_close(&da.to_vec_f32()?, &[8.0, 10.0], 1e-5);
+    assert_close(&db.to_vec_f32()?, &[6.0, 9.0], 1e-5);
+
+    // Second-order derivative through custom_vjp!
+    let s = Tensor::scalar(3.0);
+    let d2 = grad(
+        |t: Tensor| {
+            grad(
+                |u: Tensor| custom_vjp(&u, |z| (&z * &z, z), |z, g| g * z * 5.0),
+                &t,
+            )
+        },
+        &s,
+    );
+    assert!((d2.item()? - 5.0).abs() < 1e-5);
+
+    // 3. Uncheckpointed while_loop inside custom_vjp forward + backward (like Cactux spelled())
+    let x_w = Tensor::scalar(2.0);
+    let g_loop = grad(
+        |t: Tensor| {
+            custom_vjp(
+                &t,
+                |z| {
+                    let res = while_loop(
+                        (Tensor::scalar(0.0), z.clone()),
+                        |(i, _)| i.lt_scalar(4.0),
+                        |(i, acc)| (i + 1.0, acc + &z),
+                    )
+                    .1;
+                    (res, z)
+                },
+                |_z, g| {
+                    while_loop(
+                        (Tensor::scalar(0.0), g.clone()),
+                        |(i, _)| i.lt_scalar(4.0),
+                        |(i, acc)| (i + 1.0, acc + &g),
+                    )
+                    .1
+                },
+            )
+        },
+        &x_w,
+    );
+    assert!((g_loop.item()? - 5.0).abs() < 1e-5);
+    Ok(())
+}

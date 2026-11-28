@@ -11,6 +11,7 @@ impl Graph {
         let mut cot: HashMap<usize, Val> = HashMap::new();
         let mut while_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut remat_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
+        let mut custom_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut fft_cots: HashMap<usize, (Option<Val>, Option<Val>)> = HashMap::new();
         cot.insert(y.id, seed);
         let stop = targets.iter().map(|t| t.id).min().unwrap();
@@ -28,6 +29,16 @@ impl Graph {
                 }
                 if let Some(cots) = remat_cots.remove(&id) {
                     for (input_id, contribution) in self.vjp_remat(id, &cots)? {
+                        let merged = match cot.remove(&input_id) {
+                            Some(prev) => self.ewise("add", prev, contribution)?,
+                            None => contribution,
+                        };
+                        cot.insert(input_id, merged);
+                    }
+                    continue;
+                }
+                if let Some(cots) = custom_cots.remove(&id) {
+                    for (input_id, contribution) in self.vjp_custom(id, &cots)? {
                         let merged = match cot.remove(&input_id) {
                             Some(prev) => self.ewise("add", prev, contribution)?,
                             None => contribution,
@@ -68,6 +79,15 @@ impl Graph {
                     }
                     if matches!(self.nodes[parent].kind, OpKind::Remat { .. }) {
                         let entry = remat_cots.entry(parent).or_default();
+                        let merged = match entry.remove(&k) {
+                            Some(prev) => self.ewise("add", prev, g)?,
+                            None => g,
+                        };
+                        entry.insert(k, merged);
+                        continue;
+                    }
+                    if matches!(self.nodes[parent].kind, OpKind::CustomVjp { .. }) {
+                        let entry = custom_cots.entry(parent).or_default();
                         let merged = match entry.remove(&k) {
                             Some(prev) => self.ewise("add", prev, g)?,
                             None => g,
@@ -421,7 +441,7 @@ impl Graph {
             OpKind::While { .. } => Err(Error::msg(
                 "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",
             )),
-            OpKind::TopK { .. } | OpKind::Remat { .. } => Ok(vec![]),
+            OpKind::TopK { .. } | OpKind::Remat { .. } | OpKind::CustomVjp { .. } => Ok(vec![]),
             OpKind::Cholesky { lower } => {
                 if !*lower {
                     return Err(Error::msg("Cholesky VJP currently expects lower=true"));
@@ -1542,6 +1562,157 @@ impl Graph {
         let mut shape = v.shape.clone();
         shape.swap(rank - 2, rank - 1);
         self.emit(OpKind::Transpose(perm), vec![v.id], shape, v.dtype)
+    }
+
+    fn clone_subgraph_node(&mut self, old_id: usize, remap: &mut HashMap<usize, usize>) -> usize {
+        let old_node = self.nodes[old_id].clone();
+        let new_kind = match old_node.kind {
+            OpKind::While {
+                iter_args,
+                results,
+                body,
+                limit,
+                cond,
+                checkpoint,
+            } => {
+                let mut inner_map = remap.clone();
+                let mut new_iter_args = Vec::with_capacity(iter_args.len());
+                for &ia in &iter_args {
+                    let ia_node = self.nodes[ia].clone();
+                    let new_ia = self.emit(OpKind::IterArg, vec![], ia_node.shape, ia_node.dtype);
+                    inner_map.insert(ia, new_ia.id);
+                    new_iter_args.push(new_ia.id);
+                }
+                let new_cond = cond.map(|(cond_nodes, cond_val)| {
+                    self.push_scope();
+                    let mut new_cn = Vec::with_capacity(cond_nodes.len());
+                    for nid in cond_nodes {
+                        if !inner_map.contains_key(&nid) {
+                            let before = self.nodes.len();
+                            let new_id = self.clone_subgraph_node(nid, &mut inner_map);
+                            if new_id >= before {
+                                new_cn.push(new_id);
+                            }
+                        }
+                    }
+                    self.claimed.extend(new_cn.iter().copied());
+                    self.pop_scope();
+                    let new_cv = *inner_map.get(&cond_val).unwrap_or(&cond_val);
+                    (new_cn, new_cv)
+                });
+                self.push_scope();
+                let mut new_body = Vec::with_capacity(body.len());
+                for nid in body {
+                    if !inner_map.contains_key(&nid) {
+                        let before = self.nodes.len();
+                        let new_id = self.clone_subgraph_node(nid, &mut inner_map);
+                        if new_id >= before {
+                            new_body.push(new_id);
+                        }
+                    }
+                }
+                self.claimed.extend(new_body.iter().copied());
+                self.claimed.extend(new_iter_args.iter().copied());
+                self.pop_scope();
+                OpKind::While {
+                    iter_args: new_iter_args,
+                    results: results
+                        .iter()
+                        .map(|i| *inner_map.get(i).unwrap_or(i))
+                        .collect(),
+                    body: new_body,
+                    limit: *remap.get(&limit).unwrap_or(&limit),
+                    cond: new_cond,
+                    checkpoint,
+                }
+            }
+            OpKind::Remat {
+                inputs: r_in,
+                body: r_body,
+                results: r_res,
+            } => OpKind::Remat {
+                inputs: r_in.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+                body: r_body.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+                results: r_res.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+            },
+            OpKind::CustomVjp {
+                inputs: c_in,
+                results: c_res,
+                cot_args,
+                bwd_body,
+                bwd_results,
+            } => OpKind::CustomVjp {
+                inputs: c_in.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+                results: c_res.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+                cot_args,
+                bwd_body,
+                bwd_results,
+            },
+            other => other,
+        };
+        let new_inputs: Vec<usize> = old_node
+            .inputs
+            .iter()
+            .map(|inp| *remap.get(inp).unwrap_or(inp))
+            .collect();
+        let new_val = self.emit(new_kind, new_inputs, old_node.shape, old_node.dtype);
+        remap.insert(old_id, new_val.id);
+        new_val.id
+    }
+
+    fn vjp_custom(
+        &mut self,
+        custom_id: usize,
+        cots: &HashMap<usize, Val>,
+    ) -> Result<Vec<(usize, Val)>> {
+        let (inputs, cot_args, bwd_body, bwd_results) = match &self.nodes[custom_id].kind {
+            OpKind::CustomVjp {
+                inputs,
+                cot_args,
+                bwd_body,
+                bwd_results,
+                ..
+            } => (
+                inputs.clone(),
+                cot_args.clone(),
+                bwd_body.clone(),
+                bwd_results.clone(),
+            ),
+            _ => unreachable!(),
+        };
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        for (slot, &arg_id) in cot_args.iter().enumerate() {
+            let g_val = match cots.get(&slot) {
+                Some(g) => g.clone(),
+                None => {
+                    let arg_val = self.val(arg_id);
+                    self.zeros_like(&arg_val)
+                }
+            };
+            remap.insert(arg_id, g_val.id);
+        }
+        self.push_scope();
+        for &old_id in &bwd_body {
+            if !remap.contains_key(&old_id) {
+                self.clone_subgraph_node(old_id, &mut remap);
+            }
+        }
+        self.pop_scope();
+
+        let mut contribs = Vec::new();
+        for (&in_id, &res_id) in inputs.iter().zip(&bwd_results) {
+            let in_dtype = self.nodes[in_id].dtype;
+            if !in_dtype.is_float() {
+                continue;
+            }
+            let mapped = *remap.get(&res_id).unwrap_or(&res_id);
+            let mut dv = self.val(mapped);
+            if dv.dtype != in_dtype && !in_dtype.is_fp8_or_fp4() {
+                dv = self.convert(&dv, in_dtype);
+            }
+            contribs.push((in_id, dv));
+        }
+        Ok(contribs)
     }
 
     fn vjp_remat(

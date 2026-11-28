@@ -23,6 +23,153 @@ pub fn remat<I: Module, O: Module>(f: impl Fn(I) -> O, input: &I) -> O {
     checkpoint(f, input)
 }
 
+/// Attach a custom reverse-mode derivative rule (`bwd`) to a forward computation (`fwd`).
+///
+/// `fwd(input)` returns `(output, residuals)`. During `grad`, `bwd(residuals, cotangent_output)`
+/// computes the gradient matching `input`'s structure, allowing straight-through estimators,
+/// custom chunked losses (e.g. vocab cross-entropy), or custom-precision backward passes.
+/// Works inside `jit`, `vmap`, `checkpoint`, `for_loop`, and higher-order `grad`.
+pub fn custom_vjp<I, O, R>(input: &I, fwd: impl FnOnce(I) -> (O, R), bwd: impl Fn(R, O) -> I) -> O
+where
+    I: Module,
+    O: Module,
+    R: Module,
+{
+    let active_grad = with_active_trace(|tr| tr.grad_depth > 0).unwrap_or(false);
+    if !active_grad {
+        return fwd(input.clone_via_leaves()).0;
+    }
+
+    let in_leaves = leaves(input);
+    let prep: Result<(Vec<usize>, usize)> = with_active_trace(|tr| {
+        let mut in_ids = Vec::with_capacity(in_leaves.len());
+        for t in &in_leaves {
+            in_ids.push(tr.lift(t)?.val.id);
+        }
+        let saved_depth = tr.grad_depth;
+        tr.grad_depth = 0;
+        Ok((in_ids, saved_depth))
+    })
+    .unwrap();
+
+    let (in_ids, saved_depth) = match prep {
+        Ok(v) => v,
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e));
+            return fwd(input.clone_via_leaves()).0;
+        }
+    };
+
+    let (out, res) = fwd(input.clone_via_leaves());
+    let out_leaves = leaves(&out);
+
+    struct BwdPrep {
+        out_bvals: Vec<BVal>,
+        cot_args: Vec<usize>,
+        cot_tensors: Vec<Tensor>,
+        bwd_start: usize,
+    }
+
+    let bwd_prep: Result<BwdPrep> = with_active_trace(|tr| {
+        tr.grad_depth = saved_depth.saturating_sub(1);
+        let mut out_bvals = Vec::with_capacity(out_leaves.len());
+        for t in &out_leaves {
+            out_bvals.push(tr.lift(t)?);
+        }
+        tr.graph.push_scope();
+        let bwd_start = tr.graph.nodes.len();
+        let mut cot_args = Vec::with_capacity(out_bvals.len());
+        let mut cot_tensors = Vec::with_capacity(out_bvals.len());
+        for b in &out_bvals {
+            let arg = tr
+                .graph
+                .emit(OpKind::IterArg, vec![], b.val.shape.clone(), b.val.dtype);
+            cot_args.push(arg.id);
+            cot_tensors.push(tr.wrap(BVal {
+                val: arg,
+                bdims: b.bdims,
+            }));
+        }
+        Ok(BwdPrep {
+            out_bvals,
+            cot_args,
+            cot_tensors,
+            bwd_start,
+        })
+    })
+    .unwrap();
+
+    let BwdPrep {
+        out_bvals,
+        cot_args,
+        cot_tensors,
+        bwd_start,
+    } = match bwd_prep {
+        Ok(v) => v,
+        Err(e) => {
+            with_active_trace(|tr| {
+                tr.grad_depth = saved_depth;
+                tr.record_error(e);
+            });
+            return out;
+        }
+    };
+
+    let cot_out = unflatten(&out, &cot_tensors).expect("custom_vjp cotangent unflatten");
+    let dx_tree = bwd(res, cot_out);
+    let dx_leaves = leaves(&dx_tree);
+
+    let wrapped: Result<Vec<Tensor>> = with_active_trace(|tr| {
+        tr.grad_depth = saved_depth;
+        let mut bwd_results = Vec::with_capacity(dx_leaves.len());
+        for t in &dx_leaves {
+            bwd_results.push(tr.lift(t)?.val.id);
+        }
+        let bwd_body: Vec<usize> = (bwd_start..tr.graph.nodes.len())
+            .filter(|id| !tr.graph.claimed.contains(id))
+            .collect();
+        tr.graph.claimed.extend(bwd_body.iter().copied());
+        tr.graph.pop_scope();
+
+        let results: Vec<usize> = out_bvals.iter().map(|b| b.val.id).collect();
+        let custom_node = tr.graph.emit(
+            OpKind::CustomVjp {
+                inputs: in_ids,
+                results,
+                cot_args,
+                bwd_body,
+                bwd_results,
+            },
+            vec![],
+            vec![],
+            Dtype::F32,
+        );
+        let mut projs = Vec::with_capacity(out_bvals.len());
+        for (slot, b) in out_bvals.into_iter().enumerate() {
+            let pv = tr.graph.emit(
+                OpKind::Proj(slot),
+                vec![custom_node.id],
+                b.val.shape,
+                b.val.dtype,
+            );
+            projs.push(tr.wrap(BVal {
+                val: pv,
+                bdims: b.bdims,
+            }));
+        }
+        Ok(projs)
+    })
+    .unwrap();
+
+    match wrapped {
+        Ok(ls) => unflatten(&out, &ls).expect("custom_vjp output unflatten"),
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e));
+            out
+        }
+    }
+}
+
 fn checkpoint_traced<I: Module, O: Module>(f: &dyn Fn(I) -> O, input: &I) -> O {
     let in_leaves = leaves(input);
     let prep: Result<(Vec<usize>, usize)> = with_active_trace(|tr| {
