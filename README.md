@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="Jacobi" width="100%">
+</p>
+
 # Jacobi
 
 A minimalist, zero-dependency ML framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
