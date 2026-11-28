@@ -9,9 +9,9 @@ Jacobi feels like PyTorch and runs fast like JAX, and integrates well with the M
 
 ## History
 
-This project started as Nanodl early 2023, a JAX framework for ML, but over time, I maintained an internal fork I used privately and
-ended up replacing all Python interface with Rust directly on XLA for performance. These were merged into NanoDL and renamed to Jacobi.
-The git history is preserved for old users of NanoDL. 
+This project started as Nanodl early 2023, a JAX framework for ML, but over time, I maintained a private fork for experiments and
+gradually replaced all Python interface with Rust directly on XLA, for performance. These were merged into NanoDL and renamed to Jacobi.
+The git history is preserved for old users of NanoDL and PRs should avoid rebase that breaks that. 
 
 ## Quick Start
 
