@@ -2,25 +2,208 @@
 
 > A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs. Zero C++ build tools, `protoc`, or `libclang` required.
 
-Full single-file API reference for LLMs and coding agents:
-- [llms-full.txt](https://henryndubuaku.github.io/jacobi/llms-full.txt)
+Use this file as the exact ground truth when writing Rust code with `jacobi` (v0.1.0, Rust edition 2024). Never invent PyTorch, Burn, or Candle method names that do not appear below.
 
-## Critical Rules (Avoid PyTorch / Burn / Candle Hallucinations)
+## 1. Cargo Setup and Prelude
 
-1. Always import `use jacobi::prelude::*;`.
-2. Mark model structs with `#[module]`. It derives `Clone` and `Module` automatically. Primitive config fields (`usize`, `f64`, `bool`, `String`, arrays, tuples) pass through automatically with no skip attributes needed.
-3. Convolutions (`Conv1d`, `Conv2d`, `Conv3d`) use channels-last layout (`NLC`, `NHWC`, `NDHWC`) and PyTorch constructor argument order (`Conv2d::new(in_channels, out_channels, kernel_size)`).
-4. Optimizers are stateful and separate from the model (`let mut opt = AdamW::new(&model, 1e-3); opt.step(&mut model, &grads);`). Do NOT call `loss.backward()` or `opt.zero_grad()`.
-5. `jit` takes a single `Module` argument (pass tuples for multiple inputs like `jit(move |(mut m, mut o): (Net, AdamW<Net>)| { ... (m, o, loss) })`) and runs with `.call((model, opt))?` or `.call_async(...)?.wait()?`.
-6. Math ops on `Tensor` never panic mid-expression. Errors propagate lazily and return `jacobi::Result` when calling `.item()?`, `.to_vec_f32()?`, `.to_host()?`, or `jit.call(...)?`.
-7. RNG is implicit on device (`manual_seed(42)`, `Tensor::rand`, `Tensor::randn`, `Tensor::randint`, `Tensor::randperm`, `nn::dropout`, `logits.sample()`). Do NOT pass manual RNG keys unless using `jacobi::rng::Key`.
-8. `t.pow(&other)` takes `&Tensor`. Use `t.powf(2.0)` for scalar exponents. Scalar arithmetic uses `f64` (`&x * 2.0 + 1.0`).
-9. Slicing and indexing methods are `t.index(-1)` (static axis-0 row), `t.slice_axis(axis, start, end)` (NOT `.slice(...)`), `t.dynamic_slice(&start, size)`, `t.take(&ids)`, `t.gather(axis, &indices)`, and `t.scatter_add(axis, &indices, &updates)`.
-10. `for_loop` and `scan` inside `grad(...)` automatically use compiled checkpointed reverse-mode `stablehlo.while` loops without unrolling.
-11. `BatchNorm2d` is functional (`forward_train` returns `(y, BatchNormStats)`, `apply_stats(stats)`, `forward_eval`, or mutable convenience `forward_mut(&mut self, x, training)`).
-12. `io::serve::serve_mlir(path, port)` takes a `u16` port (for example `8080`), not a `"host:port"` string.
+```toml
+[dependencies]
+jacobi = "0.1"
+# Minimal build without Hugging Face tokenizers or hf-hub
+# jacobi = { version = "0.1", default-features = false }
+```
 
-## Documentation Pages
+Always start files with:
+
+```rust
+use jacobi::prelude::*;
+```
+
+`jacobi::prelude` exports:
+`Error`, `Result`, `Dtype`, `with_autocast`, `Module`, `#[module]`, `Tensor`, `einsum`,
+`nn` (`Linear`, `Conv1d`, `Conv2d`, `Conv3d`, `BatchNorm2d`, `BatchNormStats`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`),
+`optim` (`Sgd`, `Adam`, `AdamW`),
+`manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`,
+`Backend`, `HostTensor`, `Prefetcher`, `use_backend`, `backend_name`,
+`jit`, `jit_autocast`, `eval`, `grad`, `value_and_grad`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `JitFn`, `PendingCall`,
+and (under default `hf` feature) `hub` and `Tokenizer`.
+
+## 2. Hard Rules (Avoid PyTorch / Burn / Candle Hallucinations)
+
+1. Mark model structs with `#[module]`. It derives `Clone` and implements `Module`. Plain config fields (`usize`, `isize`, `i32`, `i64`, `f32`, `f64`, `bool`, `String`, arrays, tuples, `Option<T>`, `Vec<T>`) pass through automatically with no skip attributes needed.
+2. Do NOT write `loss.backward()` or `opt.zero_grad()`. Optimizers are stateful and separate from the model (`let (loss, grads) = value_and_grad(|p| p.loss(&x, &y), &model); opt.step(&mut model, &grads);`).
+3. `jit` takes ONE argument implementing `Module` (pass tuples like `jit(move |(mut m, mut o): (Net, AdamW<Net>)| { ... (m, o, loss) })`) and runs with `.call((model, opt))?` or `.call_async(...)?.wait()?`.
+4. `Tensor` ops return `Tensor` and never panic mid-expression. Errors propagate lazily and return `Result` at `.item()?`, `.item_f64()?`, `.to_vec_f32()?`, `.to_vec_f64()?`, `.to_host()?`, `.check()?`, or `jit.call(...)?`.
+5. Scalar operators take `f64` (`&x * 2.0 + 1.0`). Use `t.powf(2.0)` for scalar exponents and `t.pow(&other)` for tensor exponents.
+6. Slicing and indexing methods are `t.index(-1)` (static axis-0 row), `t.slice_axis(axis, start, end)` (NOT `.slice(...)`), `t.dynamic_slice(&start, size)`, `t.take(&ids)`, `t.gather(axis, &indices)`, and `t.scatter_add(axis, &indices, &updates)`.
+7. Convolutions (`Conv1d`, `Conv2d`, `Conv3d`) use channels-last layout (`[B, L, C]`, `[B, H, W, C]`, `[B, D, H, W, C]`) and PyTorch constructor order (`Conv2d::new(in_ch, out_ch, kernel)`).
+8. RNG is implicit on device (`manual_seed(42)`, `Tensor::rand`, `Tensor::randn`, `Tensor::randint`, `Tensor::randperm`, `nn::dropout`, `logits.sample()`). Do NOT thread manual PRNG keys unless explicitly using `jacobi::rng::Key`.
+9. `for_loop` and `scan` inside `grad(...)` automatically use compiled checkpointed reverse-mode `stablehlo.while` loops without unrolling.
+10. `BatchNorm2d` is functional. Inside `grad`, use `forward_train` (returns `(Tensor, BatchNormStats)`) or `forward(&x, true)` and update stats via `apply_stats(stats)`. When `&mut self` is available, `forward_mut(&mut self, &x, training)` updates stats in place.
+11. `io::serve::serve_mlir(path, port: u16)` takes a numeric port (for example `8080`).
+
+## 3. Dtypes (`Dtype`)
+
+`Dtype::F32`, `Dtype::F64`, `Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, `Dtype::F4E2M1FN`, `Dtype::I1`, `Dtype::I32`, `Dtype::I64`, `Dtype::U32`.
+
+## 4. Tensor API (`jacobi::Tensor`)
+
+### Constructors
+- `Tensor::from_f32(data: &[f32], shape: &[usize]) -> Tensor`
+- `Tensor::from_f64(data: &[f64], shape: &[usize]) -> Tensor`
+- `Tensor::from_i32(data: &[i32], shape: &[usize]) -> Tensor`
+- `Tensor::from_i64(data: &[i64], shape: &[usize]) -> Tensor`
+- `Tensor::from_bool(data: &[bool], shape: &[usize]) -> Tensor`
+- `Tensor::from_host(host: &HostTensor) -> Tensor`
+- `Tensor::from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Tensor>`
+- `Tensor::scalar(v: f64) -> Tensor`, `Tensor::scalar_i32(v: i32)`, `Tensor::scalar_i64(v: i64)`
+- `Tensor::zeros(shape)`, `Tensor::ones(shape)`, `Tensor::full(shape, val: f64)`
+- `Tensor::arange(start: f64, stop: f64, step: f64)`, `Tensor::linspace(start: f64, stop: f64, steps: usize)`
+
+### Implicit RNG
+- `manual_seed(seed: u64)` / `set_seed(seed: u64)`
+- `Tensor::rand(shape)`, `Tensor::rand_uniform(shape, lo: f32, hi: f32)`, `Tensor::randn(shape)`
+- `Tensor::randint(low: i64, high: i64, shape)` (`i32` in `[low, high)`), `Tensor::randperm(n)`
+- `t.sample() -> Tensor` (categorical sample from 1D logits)
+
+### Metadata, Host Reads, and Casts
+- `shape() -> Vec<usize>`, `ndim() -> usize`, `numel() -> usize`, `dtype() -> Dtype`
+- `check() -> Result<()>`, `detach() -> Tensor`
+- `item() -> Result<f32>`, `item_f64() -> Result<f64>`, `to_vec_f32() -> Result<Vec<f32>>`, `to_vec_f64() -> Result<Vec<f64>>`, `to_host() -> Result<HostTensor>`
+- `cast(dtype)` / `to_dtype(dtype)`, `to_f32()`, `to_f64()`, `to_bf16()`, `to_f16()`, `to_fp8_e4m3()`, `to_fp8_e5m2()`, `to_fp4()`, `to_i32()`, `to_i64()`, `to_u32()`
+
+### Elementwise, Activations, Comparisons, and Reductions
+- Binary: `add`, `sub`, `mul`, `div`, `pow(&Tensor)`, `powf(f64)`, `maximum`, `minimum`, `max_scalar(f64)`, `min_scalar(f64)`, `clamp(lo, hi)`, `modulo`
+- Unary: `neg`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `relu`, `gelu`, `silu`, `floor`, `ceil`, `round`, `sign`
+- Comparisons: `eq_tensor`, `ne_tensor`, `lt`, `le`, `gt`, `ge`, `eq_scalar`, `ne_scalar`, `lt_scalar`, `le_scalar`, `gt_scalar`, `ge_scalar`
+- Conditional: `Tensor::where_select(cond, on_true, on_false)`, `cond.where_scalars(on_true: f64, on_false: f64)`
+- Reductions: `sum()`, `sum_axis(ax)`, `sum_axes(&[ax])`, `mean()`, `mean_axis(ax)`, `mean_axes(&[ax])`, `max()`, `max_axis(ax)`, `min()`, `min_axis(ax)`, `var()`, `var_axis(ax)`, `std()`, `std_axis(ax)`, `norm()`, `logsumexp()`, `logsumexp_axis(ax)`, `softmax()`, `softmax_axis(ax)`
+
+### Linear Algebra, Shapes, Indexing, and Vision
+- `a.matmul(&b)`, `a.matmul_in(&b, out_dtype: Dtype)`, `einsum(subscripts: &str, operands: &[&Tensor])` (also `Tensor::einsum`)
+- `reshape(&[...])`, `flatten()`, `unsqueeze(ax)`, `squeeze(ax)`, `broadcast_to(&[...])`, `transpose()`, `permute(&[...])`, `reverse(&[...])`
+- `pad(&[(lo, hi), ...], pad_value: f64)`, `Tensor::concat(&[&a, &b], axis)`, `Tensor::stack(&[&a, &b], axis)`
+- `slice_axis(axis, start, end)`, `dynamic_slice(&start, size)`
+- `take(&indices)`, `index(idx: isize)`, `gather(axis, &indices)`, `scatter_add(axis, &indices, &updates)`
+- `sort()`, `argsort()`, `argmax()`, `argmin()`, `one_hot(depth)`, `bincount(bins)`, `cumsum()`, `cumsum_axis(axis)`
+- `conv1d(&k, stride, pad)`, `conv1d_grouped(&k, stride, pad, groups)`
+- `conv2d(&k, [sh, sw], [(ph0, ph1), (pw0, pw1)])`, `conv2d_grouped(&k, stride, pad, groups)`
+- `conv3d(&k, [sd, sh, sw], pad)`, `conv3d_grouped(&k, stride, pad, groups)`
+- `max_pool2d([kh, kw], [sh, sw], pad)`, `avg_pool2d([kh, kw], [sh, sw], pad)`, `resize_bilinear(h, w)`, `crop(top, left, h, w)`
+
+## 5. Transforms (`jacobi::transform`)
+
+- `jit(func) -> JitFn<I, O, F>` (`.donate(false)`, `.autocast(Dtype::BF16)`, `.call(input)?`, `.call_async(input)?`, `.mlir(&example)?`)
+- `jit_autocast(dtype: Dtype, func) -> JitFn<I, O, F>`, `jit_on(&engine, func)`
+- `PendingCall<O>` (`.is_ready() -> Result<bool>`, `.wait(self) -> Result<O>`)
+- `eval(f) -> Result<O>`, `with_autocast(dtype: Dtype, f) -> R`
+- `grad(f, &params) -> P`, `value_and_grad(f, &params) -> (Tensor, P)`, `jacobian(f, &x) -> Tensor`, `vmap(f, &inputs) -> O`
+- `for_loop(steps, init, |step, state| ...) -> S`
+- `scan(&xs, init, |carry, x_t| (next_carry, y_t)) -> (S, Y)`
+- `while_loop(init, |state| cond, |state| next_state) -> S`
+
+## 6. Modules, Layers (`jacobi::nn`), and Optimizers (`jacobi::optim`)
+
+### `Module` methods
+- `model.num_params() -> usize`
+- `model.save(path) -> Result<()>`, `model.load(path) -> Result<Self>` (memory-mapped `.safetensors`)
+- `model.export(&sample_in, |m, x| m.forward(&x), path) -> Result<()>` (StableHLO `.mlir`)
+- `model.export_onnx(&sample_in, |m, x| m.forward(&x), path) -> Result<()>` (ONNX IR v9, Opset 18)
+- `model.to_bf16()`, `model.to_f16()`, `model.to_f32()`, `model.to_dtype(dtype)`
+- Tree utilities: `leaves(&m)`, `named_leaves(&m)`, `unflatten(&template, &leaves)`, `module_map(&m, f)`, `module_zip_map(&a, &b, f)`
+
+### Built-in Layers (`jacobi::nn`)
+- `Linear::new(in_features, out_features)` -> `.forward(&x)` (fields `w`, `b`)
+- `Embedding::new(num_embeddings, embedding_dim)` -> `.forward(&ids)` (field `w`)
+- `LayerNorm::new(dim).eps(1e-5)` -> `.forward(&x)` (fields `gain`, `bias`, `eps`)
+- `RmsNorm::new(dim).eps(1e-5)` -> `.forward(&x)` (fields `gain`, `eps`)
+- `Conv1d::new(in_ch, out_ch, k)`, `Conv1d::grouped(in_ch, out_ch, k, groups)`, `Conv1d::depthwise(ch, k)`, `.stride(s)`, `.padding(p)` -> `.forward(&x)`
+- `Conv2d::new(in_ch, out_ch, k)`, `Conv2d::new_2d(in_ch, out_ch, [kh, kw])`, `Conv2d::grouped(in_ch, out_ch, k, groups)`, `Conv2d::depthwise(ch, k)`, `.stride(s)`, `.stride_2d([sh, sw])`, `.padding(p)`, `.padding_2d(...)` -> `.forward(&x)`
+- `Conv3d::new(in_ch, out_ch, k)`, `Conv3d::grouped(in_ch, out_ch, k, groups)`, `Conv3d::depthwise(ch, k)`, `.stride(s)`, `.stride_3d([sd, sh, sw])`, `.padding(p)` -> `.forward(&x)`
+- `BatchNorm2d::new(num_features).momentum(0.1).eps(1e-5)` -> `.forward_train(&x) -> (Tensor, BatchNormStats)`, `.apply_stats(stats)`, `.forward_eval(&x)`, `.forward(&x, training)`, `.forward_mut(&mut self, &x, training)`
+- `Dropout::new(p)` -> `.forward(&x, training)`
+
+### Functional `nn` Helpers
+- `nn::relu`, `nn::gelu`, `nn::silu`, `nn::sigmoid`, `nn::softmax`, `nn::dropout(&x, p)`, `nn::sample(&logits)`
+- `nn::layer_norm(&x, &gain, &bias, eps)`
+- `nn::mse(&pred, &target)` / `nn::mse_loss(&pred, &target)`
+- `nn::cross_entropy(&logits, &targets)`
+- `nn::scaled_dot_product_attention(&q, &k, &v, mask: Option<&Tensor>)`
+- `nn::causal_mask(seq_len: usize) -> Tensor`
+- `nn::fp8_matmul(&x, &w)`, `nn::fp8_linear(&linear, &x)`
+- `nn::fp4_matmul(&x, &w)`, `nn::fp4_linear(&linear, &x)`
+
+### Optimizers (`jacobi::optim`)
+- `Sgd::new(&model, lr)`, `Sgd::with_momentum(&model, lr, momentum)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
+- `Adam::new(&model, lr)`, `.betas(b1, b2)`, `.eps(eps)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
+- `AdamW::new(&model, lr)`, `.weight_decay(wd)`, `.betas(b1, b2)`, `.eps(eps)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
+- `optim::global_norm(&grads)`, `optim::clip_grad_norm(&mut grads, max_norm)`, `optim::clip_grad_value(&mut grads, lo, hi)`
+- `optim::cosine_decay(lr, step, total_steps)`, `optim::warmup_cosine(lr, step, warmup_steps, total_steps)`
+
+## 7. Runtime, Hugging Face, and I/O
+
+- Runtime (`jacobi::runtime`): `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal | Backend::Tpu | Backend::Rocm | Backend::OneApi | Backend::Auto | Backend::PluginPath(path))`, `backend_name()`, `installed_accelerator()`, `Engine::with_config(EngineConfig::default()...)`, `Prefetcher::new(iter, depth)`
+- Hugging Face (`jacobi::hub`, `Tokenizer`, default `hf` feature): `Tokenizer::from_pretrained(repo)`, `Tokenizer::from_file(path)`, `Tokenizer::from_bytes(bytes)`, `tok.encode(text)`, `tok.encode_tensor(text)`, `tok.decode(&ids)`, `tok.decode_tensor(&t)`, `hub::download(repo, file)`, `hub::dataset_file(repo, file)`, `hub::load_config(repo)`, `hub::load_safetensors(repo)`, `hub::load_into(&model, repo)`, `hub::load_dataset(repo, config, split)` (`.rows`, `.column_strings`, `.column_f32`, `.column_i32`, `.tokenize_column`)
+- I/O (`jacobi::io`): `io::safetensors::{save, load_map, load_bytes, load_sharded, load_into, load_from_map}`, `io::onnx::{export_onnx, trace_export_onnx}`, `io::export::{export_mlir, trace_export_mlir}`, `io::serve::serve_mlir(path, port: u16)`, `io::npy::{load_npy, save_npy, load_npy_host, save_npy_host, load_idx_gz}`, `io::image::{load_png, save_png}`, `io::audio::{load_wav, save_wav}`, `io::table::{load_csv, save_csv}`, `io::text::{load_bytes, decode_bytes, Tokenizer}`, `io::plot::Figure` (`.title`, `.xlabel`, `.ylabel`, `.plot`, `.scatter`, `.imshow`, `.render_svg`, `.save_svg`, `.evcxr_display`)
+
+## 8. Canonical Example
+
+```rust
+use jacobi::prelude::*;
+
+#[module]
+struct Net {
+    l1: Linear,
+    ln: LayerNorm,
+    l2: Linear,
+}
+
+impl Net {
+    fn new(in_dim: usize, hidden: usize, out_dim: usize) -> Self {
+        Self {
+            l1: Linear::new(in_dim, hidden),
+            ln: LayerNorm::new(hidden),
+            l2: Linear::new(hidden, out_dim),
+        }
+    }
+
+    fn forward(&self, x: &Tensor) -> Tensor {
+        self.l2.forward(&self.ln.forward(&self.l1.forward(x)).gelu())
+    }
+}
+
+fn main() -> Result<()> {
+    manual_seed(42);
+    let x = Tensor::randn(&[32, 4]);
+    let y = Tensor::randn(&[32, 2]);
+
+    let mut model = Net::new(4, 32, 2);
+    let mut opt = AdamW::new(&model, 1e-3).weight_decay(1e-2);
+
+    let step = jit_autocast(Dtype::BF16, move |(mut m, mut o): (Net, AdamW<Net>)| {
+        let (loss, mut grads) = value_and_grad(|p| nn::mse_loss(&p.forward(&x), &y), &m);
+        optim::clip_grad_norm(&mut grads, 1.0);
+        o.step(&mut m, &grads);
+        (m, o, loss)
+    });
+
+    for i in 0..50 {
+        opt.set_lr(optim::warmup_cosine(1e-3, i, 5, 50));
+        let loss;
+        (model, opt, loss) = step.call((model, opt))?;
+        if i % 10 == 0 {
+            println!("step {i:2} loss = {:.4}", loss.item()?);
+        }
+    }
+
+    model.save("net.safetensors")?;
+    let sample_x = Tensor::randn(&[1, 4]);
+    model.export_onnx(&sample_x, |m, x| m.forward(&x), "net.onnx")?;
+    Ok(())
+}
+```
+
+## 9. Documentation Links
 
 - [Home](https://henryndubuaku.github.io/jacobi/)
 - [Getting Started](https://henryndubuaku.github.io/jacobi/getting-started/)
@@ -34,5 +217,4 @@ Full single-file API reference for LLMs and coding agents:
 - [Export and Serving](https://henryndubuaku.github.io/jacobi/guide/export/)
 - [Data Formats and Plotting](https://henryndubuaku.github.io/jacobi/guide/io/)
 - [Examples](https://henryndubuaku.github.io/jacobi/examples/)
-- [API Reference](https://henryndubuaku.github.io/jacobi/api-reference/)
 - [Rustdoc](https://henryndubuaku.github.io/jacobi/api/jacobi/)

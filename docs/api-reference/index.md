@@ -25,10 +25,7 @@ Jacobi publishes complete generated Rustdoc alongside this guide. Use the module
 
 ## LLM and Coding Agent Reference
 
-Point coding agents directly to the plain-text references below so they use exact Jacobi signatures.
-
-- [`llms.txt`](https://henryndubuaku.github.io/jacobi/llms.txt) is a compact index and pitfall checklist.
-- [`llms-full.txt`](https://henryndubuaku.github.io/jacobi/llms-full.txt) contains every public signature and canonical pattern in one file.
+Point coding agents directly to [`llms.txt`](https://henryndubuaku.github.io/jacobi/llms.txt) for a single-file reference with every public signature, anti-hallucination rule, and canonical pattern.
 
 ## Building Rustdoc Locally
 
