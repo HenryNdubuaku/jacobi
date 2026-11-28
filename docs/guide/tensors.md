@@ -37,10 +37,10 @@ Standard Rust operators (`+`, `-`, `*`, `/`, `-x`) and NumPy/PyTorch broadcastin
 | **Elementwise** | `pow`, `powf`, `abs`, `exp`, `log`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `relu`, `gelu`, `silu`, `floor`, `ceil`, `round`, `maximum`, `minimum`, `clamp`, `modulo` |
 | **Comparisons** | `eq_tensor`, `ne_tensor`, `lt`, `le`, `gt`, `ge`, `*_scalar`, `Tensor::where_select`, `where_scalars` |
 | **Reductions** | `sum`, `mean`, `max`, `min`, `var`, `std`, `norm`, `logsumexp`, `softmax` (plus `*_axis` and `*_axes`) |
-| **Linear Algebra** | `matmul`, `matmul_in` (supports 1D, 2D, and batched N-D broadcasting) |
+| **Linear Algebra** | `matmul`, `matmul_in`, `einsum` (1D, 2D, batched N-D, diagonals, traces, ellipsis) |
 | **Shapes** | `reshape`, `flatten`, `unsqueeze`, `squeeze`, `broadcast_to`, `transpose`, `permute`, `concat`, `stack`, `slice_axis`, `dynamic_slice`, `pad`, `reverse` |
-| **Indexing & Sort** | `take`, `index` (supports negative indices like `-1`), `sort`, `argsort`, `argmax`, `argmin`, `one_hot`, `bincount`, `cumsum` |
-| **Vision** | `conv2d`, `max_pool2d`, `avg_pool2d`, `resize_bilinear`, `crop` |
+| **Indexing & Sort** | `take`, `gather`, `scatter_add`, `index` (supports negative indices like `-1`), `sort`, `argsort`, `argmax`, `argmin`, `one_hot`, `bincount`, `cumsum`, `cumsum_axis` |
+| **Vision & Sequences** | `conv1d`, `conv1d_grouped`, `conv2d`, `conv2d_grouped`, `conv3d`, `conv3d_grouped`, `max_pool2d`, `avg_pool2d`, `resize_bilinear`, `crop` |
 | **Reading & Casting** | `item`, `item_f64`, `to_vec_f32`, `to_vec_f64`, `to_host`, `to_dtype`, `to_f32`, `to_bf16`, `to_f16`, `to_fp8_e4m3`, `to_fp8_e5m2`, `to_fp4`, `to_i32`, `detach`, `shape`, `dtype`, `numel` |
 
 ## Error Handling

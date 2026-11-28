@@ -132,6 +132,18 @@ pub fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     Ok(out)
 }
 
+/// Metadata attached to a compiled `for_loop` `While` node when traced inside `grad(...)`,
+/// enabling O(1)-graph-size reverse-mode differentiation via gradient checkpointing without unrolling.
+#[derive(Debug, Clone)]
+pub struct CheckpointedLoop {
+    pub steps: usize,
+    pub state_count: usize,
+    pub compute_body: Vec<usize>,
+    pub compute_results: Vec<usize>,
+    pub rng_iter_idx: Option<usize>,
+    pub rng_tape_idx: Option<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub enum OpKind {
     Input,
@@ -156,10 +168,11 @@ pub enum OpKind {
     Scatter,
     Concat(usize),
     Conv {
-        stride: [usize; 2],
-        pad: [(i64, i64); 2],
-        lhs_dilation: [usize; 2],
-        rhs_dilation: [usize; 2],
+        stride: Vec<usize>,
+        pad: Vec<(i64, i64)>,
+        lhs_dilation: Vec<usize>,
+        rhs_dilation: Vec<usize>,
+        feature_group_count: usize,
     },
     Pad {
         low: Vec<i64>,
@@ -190,6 +203,7 @@ pub enum OpKind {
         body: Vec<usize>,
         limit: usize,
         cond: Option<(Vec<usize>, usize)>,
+        checkpoint: Option<Box<CheckpointedLoop>>,
     },
 }
 
@@ -363,6 +377,15 @@ impl Graph {
         lc: Vec<usize>,
         rc: Vec<usize>,
     ) -> Val {
+        if a.dtype == Dtype::F32 && b.dtype == Dtype::F32 {
+            if let Some(low) = crate::trace::active_autocast() {
+                if matches!(low, Dtype::BF16 | Dtype::F16) {
+                    let a_lo = self.convert(a, low);
+                    let b_lo = self.convert(b, low);
+                    return self.dot_with_dtype(&a_lo, &b_lo, lb, rb, lc, rc, Dtype::F32);
+                }
+            }
+        }
         let out_dtype = if a.dtype.is_fp8_or_fp4() || b.dtype.is_fp8_or_fp4() {
             Dtype::F32
         } else {

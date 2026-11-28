@@ -1527,7 +1527,142 @@ impl Tensor {
         })
     }
 
+    /// General N-D gather along `axis` (PyTorch `torch.gather` semantics).
+    ///
+    /// `indices` must have the same rank as `self` and match `self.shape()` on every axis except `axis`.
+    /// Fully differentiable (including higher-order gradients).
+    pub fn gather(&self, axis: usize, indices: &Tensor) -> Self {
+        let eng = match find_engine(&[self, indices]) {
+            Ok(e) => e,
+            Err(e) => return Self::from_error(e),
+        };
+        trace_or_eager(eng.as_ref(), |tr| {
+            let x = tr.lift(self)?;
+            let idx = tr.lift(indices)?;
+            let xper = per_shape(&x);
+            let iper = per_shape(&idx);
+            let rank = xper.len();
+            if axis >= rank {
+                return Err(Error::msg(format!(
+                    "gather axis {} out of range for rank {}",
+                    axis, rank
+                )));
+            }
+            if iper.len() != rank {
+                return Err(Error::msg(format!(
+                    "gather expects indices rank {} to match input rank {}",
+                    iper.len(),
+                    rank
+                )));
+            }
+            for d in 0..rank {
+                if d != axis && iper[d] != xper[d] {
+                    return Err(Error::msg(format!(
+                        "gather shape mismatch on axis {}: input {} vs indices {}",
+                        d, xper[d], iper[d]
+                    )));
+                }
+            }
+            let prefix = crate::graph::Graph::batch_prefix(&x, &idx);
+            let bdims = prefix.len();
+            let xv = tr.graph.align(&x, &prefix, &xper);
+            let iv = tr.graph.align(&idx, &prefix, &iper);
+            let full_axis = bdims + axis;
+            let flat_idx = build_flat_gather_indices(&mut tr.graph, &xv.shape, &iv, full_axis)?;
+            let x_numel: usize = xv.shape.iter().product();
+            let flat_x = tr.graph.reshape(&xv, vec![x_numel]);
+            let gathered = tr.graph.emit(
+                OpKind::Gather(1),
+                vec![flat_x.id, flat_idx.id],
+                vec![flat_idx.shape[0]],
+                xv.dtype,
+            );
+            let out = tr.graph.reshape(&gathered, iv.shape.clone());
+            Ok(BVal { val: out, bdims })
+        })
+    }
+
+    /// General N-D additive scatter along `axis` (PyTorch `Tensor::scatter_add` semantics).
+    ///
+    /// Adds `updates` into a copy of `self` at positions given by `indices` along `axis`.
+    /// Fully differentiable with respect to both `self` and `updates`.
+    pub fn scatter_add(&self, axis: usize, indices: &Tensor, updates: &Tensor) -> Self {
+        let eng = match find_engine(&[self, indices, updates]) {
+            Ok(e) => e,
+            Err(e) => return Self::from_error(e),
+        };
+        trace_or_eager(eng.as_ref(), |tr| {
+            let x = tr.lift(self)?;
+            let idx = tr.lift(indices)?;
+            let upd = tr.lift(updates)?;
+            let xper = per_shape(&x);
+            let iper = per_shape(&idx);
+            let uper = per_shape(&upd);
+            let rank = xper.len();
+            if axis >= rank {
+                return Err(Error::msg(format!(
+                    "scatter_add axis {} out of range for rank {}",
+                    axis, rank
+                )));
+            }
+            if iper != uper || iper.len() != rank {
+                return Err(Error::msg(format!(
+                    "scatter_add expects indices {:?} and updates {:?} to match rank {}",
+                    iper, uper, rank
+                )));
+            }
+            for d in 0..rank {
+                if d != axis && iper[d] != xper[d] {
+                    return Err(Error::msg(format!(
+                        "scatter_add shape mismatch on axis {}: input {} vs indices {}",
+                        d, xper[d], iper[d]
+                    )));
+                }
+            }
+            let p1 = crate::graph::Graph::batch_prefix(&x, &idx);
+            let prefix = if upd.bdims > p1.len() {
+                upd.val.shape[..upd.bdims].to_vec()
+            } else {
+                p1
+            };
+            let bdims = prefix.len();
+            let xv = tr.graph.align(&x, &prefix, &xper);
+            let iv = tr.graph.align(&idx, &prefix, &iper);
+            let uv = tr.graph.align(&upd, &prefix, &uper);
+            let full_axis = bdims + axis;
+            let flat_idx = build_flat_gather_indices(&mut tr.graph, &xv.shape, &iv, full_axis)?;
+            let x_numel: usize = xv.shape.iter().product();
+            let u_numel: usize = uv.shape.iter().product();
+            let flat_x = tr.graph.reshape(&xv, vec![x_numel]);
+            let flat_u = tr.graph.reshape(&uv, vec![u_numel]);
+            let scattered = tr.graph.emit(
+                OpKind::Scatter,
+                vec![flat_x.id, flat_idx.id, flat_u.id],
+                vec![x_numel],
+                xv.dtype,
+            );
+            let out = tr.graph.reshape(&scattered, xv.shape.clone());
+            Ok(BVal { val: out, bdims })
+        })
+    }
+
+    /// Evaluate Einstein summation notation over one or more tensors.
+    pub fn einsum(subscripts: &str, operands: &[&Tensor]) -> Self {
+        crate::einsum::einsum(subscripts, operands)
+    }
+
+    /// Log-depth work-efficient Blelloch parallel prefix sum (`O(n)` work, `O(log n)` depth)
+    /// along the last axis (or the single axis for 1D vectors). Differentiable and `vmap`-safe.
     pub fn cumsum(&self) -> Self {
+        let rank = self.ndim();
+        if rank == 0 {
+            return Self::from_error(Error::msg("cumsum requires rank >= 1"));
+        }
+        self.cumsum_axis(rank - 1)
+    }
+
+    /// Log-depth work-efficient Blelloch parallel prefix sum along `axis`.
+    pub fn cumsum_axis(&self, axis: usize) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
             Err(e) => return Self::from_error(e),
@@ -1535,95 +1670,193 @@ impl Tensor {
         trace_or_eager(eng.as_ref(), |tr| {
             let v = tr.lift(self)?;
             let per = per_shape(&v);
-            if per.len() != 1 {
+            if axis >= per.len() {
                 return Err(Error::msg(format!(
-                    "cumsum expects a 1D vector, got {:?} (use vmap for batches)",
-                    per
+                    "cumsum_axis {} out of range for shape {:?}",
+                    axis, per
                 )));
             }
-            let n = per[0];
-            let ri = tr.graph.iota_along(&[n, n], 0, v.val.dtype);
-            let ci = tr.graph.iota_along(&[n, n], 1, v.val.dtype);
-            let mask = tr.graph.compare("LE", &ci, &ri);
-            let one = tr.graph.constant(1.0, v.val.dtype);
-            let one_b = tr.graph.broadcast(&one, &[n, n]);
-            let zero_b = tr.graph.zeros(&[n, n], v.val.dtype);
-            let tri = tr.graph.select(&mask, &one_b, &zero_b);
-            tr.graph.bmatmul(BVal { val: tri, bdims: 0 }, v)
+            let full_axis = v.bdims + axis;
+            let val = blelloch_scan(&mut tr.graph, &v.val, full_axis)?;
+            Ok(BVal {
+                val,
+                bdims: v.bdims,
+            })
         })
     }
 
     // ------------------------------------------------------------------
-    // Vision: Conv2d, Pooling, Resize, Crop
+    // Vision & Sequences: 1D/2D/3D/Grouped Convolutions, Pooling, Resize, Crop
     // ------------------------------------------------------------------
 
+    /// 1D convolution on `[L, C]` or `[B, L, C]` with kernel `[KL, C_in, C_out]`.
+    pub fn conv1d(&self, kernel: &Tensor, stride: usize, pad: (i64, i64)) -> Self {
+        self.conv_nd(kernel, &[stride], &[pad], 1)
+    }
+
+    /// Grouped or depthwise 1D convolution (`kernel`: `[KL, C_in / groups, C_out]`).
+    pub fn conv1d_grouped(
+        &self,
+        kernel: &Tensor,
+        stride: usize,
+        pad: (i64, i64),
+        groups: usize,
+    ) -> Self {
+        self.conv_nd(kernel, &[stride], &[pad], groups)
+    }
+
     /// 2D convolution on `[H, W, C]` (or batched `[B, H, W, C]` directly or via `vmap`).
-    /// Kernel shape: `[KH, KW, C_in, C_out]`.
+    /// Kernel shape `[KH, KW, C_in, C_out]`.
     pub fn conv2d(&self, kernel: &Tensor, stride: [usize; 2], pad: [(i64, i64); 2]) -> Self {
+        self.conv_nd(kernel, &stride, &pad, 1)
+    }
+
+    /// Grouped or depthwise 2D convolution (`kernel`: `[KH, KW, C_in / groups, C_out]`).
+    pub fn conv2d_grouped(
+        &self,
+        kernel: &Tensor,
+        stride: [usize; 2],
+        pad: [(i64, i64); 2],
+        groups: usize,
+    ) -> Self {
+        self.conv_nd(kernel, &stride, &pad, groups)
+    }
+
+    /// 3D convolution on `[D, H, W, C]` or `[B, D, H, W, C]` with kernel `[KD, KH, KW, C_in, C_out]`.
+    pub fn conv3d(&self, kernel: &Tensor, stride: [usize; 3], pad: [(i64, i64); 3]) -> Self {
+        self.conv_nd(kernel, &stride, &pad, 1)
+    }
+
+    /// Grouped or depthwise 3D convolution (`kernel`: `[KD, KH, KW, C_in / groups, C_out]`).
+    pub fn conv3d_grouped(
+        &self,
+        kernel: &Tensor,
+        stride: [usize; 3],
+        pad: [(i64, i64); 3],
+        groups: usize,
+    ) -> Self {
+        self.conv_nd(kernel, &stride, &pad, groups)
+    }
+
+    fn conv_nd(
+        &self,
+        kernel: &Tensor,
+        stride: &[usize],
+        pad: &[(i64, i64)],
+        groups: usize,
+    ) -> Self {
         let eng = match find_engine(&[self, kernel]) {
             Ok(e) => e,
             Err(e) => return Self::from_error(e),
         };
         trace_or_eager(eng.as_ref(), |tr| {
+            let d = stride.len();
             let x = tr.lift(self)?;
             let k = tr.lift(kernel)?;
-            if stride[0] == 0 || stride[1] == 0 {
-                return Err(Error::msg("conv2d stride must be positive"));
+            if groups == 0 {
+                return Err(Error::msg("conv groups must be positive"));
             }
-            if k.bdims != 0 || k.val.shape.len() != 4 {
+            if stride.iter().any(|&s| s == 0) {
+                return Err(Error::msg("conv stride must be positive"));
+            }
+            if k.bdims != 0 || k.val.shape.len() != d + 2 {
                 return Err(Error::msg(format!(
-                    "conv2d kernel must be [kh, kw, in_channels, out_channels], got {:?}",
+                    "conv{}d kernel must have rank {}, got {:?}",
+                    d,
+                    d + 2,
                     k.val.shape
                 )));
             }
             let per = per_shape(&x);
-            let (has_explicit_batch, b, h, w, ci) = match (x.bdims, per.as_slice()) {
-                (0, &[h, w, ci]) => (false, 1, h, w, ci),
-                (0, &[b, h, w, ci]) => (true, b, h, w, ci),
-                (1, &[h, w, ci]) => (true, x.val.shape[0], h, w, ci),
-                _ => {
+            let (has_explicit_batch, b, spatial_in, ci) = if x.bdims == 0 && per.len() == d + 1 {
+                (false, 1, per[..d].to_vec(), per[d])
+            } else if x.bdims == 0 && per.len() == d + 2 {
+                (true, per[0], per[1..=d].to_vec(), per[d + 1])
+            } else if x.bdims == 1 && per.len() == d + 1 {
+                (true, x.val.shape[0], per[..d].to_vec(), per[d])
+            } else {
+                return Err(Error::msg(format!(
+                    "conv{}d expects rank {} or {}, got {:?} (bdims={})",
+                    d,
+                    d + 1,
+                    d + 2,
+                    per,
+                    x.bdims
+                )));
+            };
+
+            let kci = k.val.shape[d];
+            let co = k.val.shape[d + 1];
+            if ci % groups != 0 || co % groups != 0 || ci / groups != kci {
+                return Err(Error::msg(format!(
+                    "conv{}d channel mismatch: input has {}, kernel expects {} (groups={}, out={})",
+                    d, ci, kci, groups, co
+                )));
+            }
+
+            let mut spatial_out = Vec::with_capacity(d);
+            for i in 0..d {
+                let num = spatial_in[i] as i64 + pad[i].0 + pad[i].1 - k.val.shape[i] as i64;
+                if num < 0 {
                     return Err(Error::msg(format!(
-                        "conv2d expects [h, w, c] or [b, h, w, c], got {:?} (bdims={})",
-                        per, x.bdims
-                    )))
+                        "conv{}d kernel dim {} ({}) exceeds padded input ({})",
+                        d, i, k.val.shape[i], spatial_in[i]
+                    )));
                 }
+                spatial_out.push((num as usize) / stride[i] + 1);
+            }
+
+            let x4 = if has_explicit_batch {
+                x.val.clone()
+            } else {
+                let mut lifted_shape = vec![1];
+                lifted_shape.extend_from_slice(&spatial_in);
+                lifted_shape.push(ci);
+                tr.graph.reshape(&x.val, lifted_shape)
             };
-            let (kh, kw, kci, co) = (k.val.shape[0], k.val.shape[1], k.val.shape[2], k.val.shape[3]);
-            if ci != kci {
-                return Err(Error::msg(format!(
-                    "conv2d channel mismatch: input has {}, kernel expects {}",
-                    ci, kci
-                )));
-            }
-            let oh_num = h as i64 + pad[0].0 + pad[0].1 - kh as i64;
-            let ow_num = w as i64 + pad[1].0 + pad[1].1 - kw as i64;
-            if oh_num < 0 || ow_num < 0 {
-                return Err(Error::msg(format!(
-                    "conv2d kernel [{}x{}] is larger than padded input [{}x{}]",
-                    kh, kw, h, w
-                )));
-            }
-            let oh = (oh_num as usize) / stride[0] + 1;
-            let ow = (ow_num as usize) / stride[1] + 1;
+
+            // Honor active mixed-precision autocast policy (cast f32 inputs to bf16/f16 with f32 accumulation).
+            let (lhs_val, rhs_val, out_dtype) = if x4.dtype == Dtype::F32 && k.val.dtype == Dtype::F32
+            {
+                if let Some(low) = crate::trace::active_autocast() {
+                    if matches!(low, Dtype::BF16 | Dtype::F16) {
+                        (
+                            tr.graph.convert(&x4, low),
+                            tr.graph.convert(&k.val, low),
+                            Dtype::F32,
+                        )
+                    } else {
+                        (x4, k.val.clone(), Dtype::F32)
+                    }
+                } else {
+                    (x4, k.val.clone(), Dtype::F32)
+                }
+            } else {
+                (x4, k.val.clone(), x.val.dtype)
+            };
+
             let op = OpKind::Conv {
-                stride,
-                pad,
-                lhs_dilation: [1, 1],
-                rhs_dilation: [1, 1],
+                stride: stride.to_vec(),
+                pad: pad.to_vec(),
+                lhs_dilation: vec![1; d],
+                rhs_dilation: vec![1; d],
+                feature_group_count: groups,
             };
+            let mut batch_out_shape = vec![b];
+            batch_out_shape.extend_from_slice(&spatial_out);
+            batch_out_shape.push(co);
+            let val = tr
+                .graph
+                .emit(op, vec![lhs_val.id, rhs_val.id], batch_out_shape, out_dtype);
             if has_explicit_batch {
-                let shape = vec![b, oh, ow, co];
-                let val = tr.graph.emit(op, vec![x.val.id, k.val.id], shape, x.val.dtype);
                 Ok(BVal {
                     val,
                     bdims: x.bdims,
                 })
             } else {
-                let lifted = tr.graph.reshape(&x.val, vec![1, h, w, ci]);
-                let val = tr
-                    .graph
-                    .emit(op, vec![lifted.id, k.val.id], vec![1, oh, ow, co], x.val.dtype);
-                let val = tr.graph.reshape(&val, vec![oh, ow, co]);
+                let mut unbatched = spatial_out;
+                unbatched.push(co);
+                let val = tr.graph.reshape(&val, unbatched);
                 Ok(BVal { val, bdims: 0 })
             }
         })
@@ -1763,6 +1996,150 @@ impl Tensor {
     /// Crop an image tensor `[h, w]` or `[h, w, c]`.
     pub fn crop(&self, top: usize, left: usize, h: usize, w: usize) -> Self {
         self.slice_axis(0, top, top + h).slice_axis(1, left, left + w)
+    }
+}
+
+fn build_flat_gather_indices(
+    graph: &mut crate::graph::Graph,
+    x_shape: &[usize],
+    indices: &Val,
+    axis: usize,
+) -> Result<Val> {
+    let rank = x_shape.len();
+    let idx_shape = &indices.shape;
+    let mut strides = vec![1usize; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        strides[d] = strides[d + 1] * x_shape[d + 1];
+    }
+    let mut acc: Option<Val> = None;
+    for d in 0..rank {
+        let coord = if d == axis {
+            graph.convert(indices, Dtype::I64)
+        } else {
+            graph.iota_along(idx_shape, d, Dtype::I64)
+        };
+        let term = if strides[d] == 1 {
+            coord
+        } else {
+            let st = graph.constant(strides[d] as f64, Dtype::I64);
+            graph.ewise("multiply", coord, st)?
+        };
+        acc = Some(match acc {
+            Some(prev) => graph.ewise("add", prev, term)?,
+            None => term,
+        });
+    }
+    let flat_n: usize = idx_shape.iter().product();
+    Ok(graph.reshape(&acc.unwrap(), vec![flat_n]))
+}
+
+/// Work-efficient recursive Blelloch parallel prefix scan (`O(n)` work, `O(log n)` depth)
+/// supporting arbitrary sequence length `n` (even or odd) and arbitrary rank/axis.
+fn blelloch_scan(graph: &mut crate::graph::Graph, x: &Val, axis: usize) -> Result<Val> {
+    let n = x.shape[axis];
+    if n <= 1 {
+        return Ok(x.clone());
+    }
+    let m = n / 2;
+    let even_len = m * 2;
+    let x_even_part = if even_len < n {
+        let mut s = x.shape.clone();
+        s[axis] = even_len;
+        graph.emit(OpKind::Slice(axis, 0, even_len), vec![x.id], s, x.dtype)
+    } else {
+        x.clone()
+    };
+
+    // Reshape [..., 2*m, ...] -> [..., m, 2, ...]
+    let mut paired_shape = Vec::with_capacity(x.shape.len() + 1);
+    paired_shape.extend_from_slice(&x.shape[..axis]);
+    paired_shape.push(m);
+    paired_shape.push(2);
+    paired_shape.extend_from_slice(&x.shape[axis + 1..]);
+    let paired = graph.reshape(&x_even_part, paired_shape.clone());
+
+    let mut half_shape = x.shape.clone();
+    half_shape[axis] = m;
+    let mut half_u_shape = paired_shape.clone();
+    half_u_shape[axis + 1] = 1;
+
+    let even_u = graph.emit(
+        OpKind::Slice(axis + 1, 0, 1),
+        vec![paired.id],
+        half_u_shape.clone(),
+        x.dtype,
+    );
+    let odd_u = graph.emit(
+        OpKind::Slice(axis + 1, 1, 2),
+        vec![paired.id],
+        half_u_shape.clone(),
+        x.dtype,
+    );
+    let even = graph.reshape(&even_u, half_shape.clone());
+    let odd = graph.reshape(&odd_u, half_shape.clone());
+
+    let pair_sums = graph.ewise("add", even.clone(), odd)?;
+    let scanned_pairs = blelloch_scan(graph, &pair_sums, axis)?;
+
+    let new_even = if m > 1 {
+        let mut z_shape = x.shape.clone();
+        z_shape[axis] = 1;
+        let zero_head = graph.zeros(&z_shape, x.dtype);
+        let mut pref_shape = x.shape.clone();
+        pref_shape[axis] = m - 1;
+        let prev_pairs = graph.emit(
+            OpKind::Slice(axis, 0, m - 1),
+            vec![scanned_pairs.id],
+            pref_shape,
+            x.dtype,
+        );
+        let shifted = graph.emit(
+            OpKind::Concat(axis),
+            vec![zero_head.id, prev_pairs.id],
+            half_shape.clone(),
+            x.dtype,
+        );
+        graph.ewise("add", even, shifted)?
+    } else {
+        even
+    };
+
+    let ne_u = graph.reshape(&new_even, half_u_shape.clone());
+    let no_u = graph.reshape(&scanned_pairs, half_u_shape);
+    let merged = graph.emit(
+        OpKind::Concat(axis + 1),
+        vec![ne_u.id, no_u.id],
+        paired_shape,
+        x.dtype,
+    );
+    let mut even_out_shape = x.shape.clone();
+    even_out_shape[axis] = even_len;
+    let interleaved = graph.reshape(&merged, even_out_shape);
+
+    if even_len == n {
+        Ok(interleaved)
+    } else {
+        let mut one_shape = x.shape.clone();
+        one_shape[axis] = 1;
+        let last_in = graph.emit(
+            OpKind::Slice(axis, n - 1, n),
+            vec![x.id],
+            one_shape.clone(),
+            x.dtype,
+        );
+        let last_pref = graph.emit(
+            OpKind::Slice(axis, m - 1, m),
+            vec![scanned_pairs.id],
+            one_shape,
+            x.dtype,
+        );
+        let last_out = graph.ewise("add", last_in, last_pref)?;
+        Ok(graph.emit(
+            OpKind::Concat(axis),
+            vec![interleaved.id, last_out.id],
+            x.shape.clone(),
+            x.dtype,
+        ))
     }
 }
 

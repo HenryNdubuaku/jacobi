@@ -3,14 +3,14 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use crate::emit::build_module;
+use crate::emit::{build_module, build_module_with_aliasing};
 use crate::error::{Error, Result};
 use crate::graph::{per_shape, BVal, Dtype, OpKind, Val};
 use crate::module::{leaves, unflatten, Module};
-use crate::pjrt::LoadedExecutable;
+use crate::pjrt::{Buffer, LoadedExecutable, PendingEvent};
 use crate::runtime::{default_engine, Engine};
 use crate::tensor::{ConcreteTensor, Tensor};
-use crate::trace::{find_engine, is_tracing, with_active_trace, with_new_trace};
+use crate::trace::{find_engine, is_tracing, with_active_trace, with_autocast, with_new_trace};
 
 type SigKey = Vec<(Vec<usize>, Dtype)>;
 
@@ -23,6 +23,51 @@ struct CompiledEntry<O> {
     uses_rng: bool,
 }
 
+/// Handle to an asynchronously dispatched [`JitFn::call_async`] execution.
+///
+/// While the device executes in the background, the host thread can prepare or prefetch the next
+/// batch, then call [`PendingCall::wait`] to materialize the output [`Module`].
+pub struct PendingCall<O> {
+    engine: Engine,
+    _input_buffers: Vec<Buffer>,
+    out_buffers: Vec<Buffer>,
+    event: Option<PendingEvent>,
+    out_template: O,
+    out_meta: Vec<(Vec<usize>, Dtype)>,
+    uses_rng: bool,
+}
+
+impl<O: Module> PendingCall<O> {
+    /// Non-blocking check for whether the device execution has finished.
+    pub fn is_ready(&self) -> Result<bool> {
+        match &self.event {
+            Some(ev) => ev.is_ready(),
+            None => Ok(true),
+        }
+    }
+
+    /// Block until device execution finishes and return the output [`Module`].
+    pub fn wait(mut self) -> Result<O> {
+        if let Some(ev) = self.event.take() {
+            ev.wait()?;
+        }
+        if self.uses_rng {
+            if let Some(next_rng_buf) = self.out_buffers.pop() {
+                crate::rng::store_rng_device_buffer(self.engine.clone(), next_rng_buf);
+            }
+        }
+        let out_tensors: Vec<Tensor> = self
+            .out_buffers
+            .into_iter()
+            .zip(&self.out_meta)
+            .map(|(buf, (shape, dtype))| {
+                Tensor::from_device_buffer(self.engine.clone(), buf, shape.clone(), *dtype)
+            })
+            .collect();
+        unflatten(&self.out_template, &out_tensors)
+    }
+}
+
 /// A JIT-compiled function backed by XLA/PJRT.
 ///
 /// Traces and compiles once per unique input `(shape, dtype)` signature and caches
@@ -31,6 +76,8 @@ pub struct JitFn<I, O, F> {
     engine: Option<Engine>,
     func: F,
     cache: RefCell<HashMap<SigKey, CompiledEntry<O>>>,
+    donate_buffers: bool,
+    autocast_dtype: Option<Dtype>,
     _marker: PhantomData<fn(I) -> O>,
 }
 
@@ -46,8 +93,23 @@ where
         engine: None,
         func,
         cache: RefCell::new(HashMap::new()),
+        donate_buffers: true,
+        autocast_dtype: None,
         _marker: PhantomData,
     }
+}
+
+/// Compile a closure with automatic mixed precision (`Dtype::BF16` or `Dtype::F16`).
+///
+/// Parameters, reductions, norms, and losses stay in `f32` while matmuls and convolutions
+/// cast `f32` inputs to `dtype` with `f32` accumulation.
+pub fn jit_autocast<I, O, F>(dtype: Dtype, func: F) -> JitFn<I, O, F>
+where
+    I: Module,
+    O: Module,
+    F: Fn(I) -> O,
+{
+    jit(func).autocast(dtype)
 }
 
 /// Compile a closure onto an explicit [`Engine`] instance.
@@ -61,6 +123,8 @@ where
         engine: Some(engine.clone()),
         func,
         cache: RefCell::new(HashMap::new()),
+        donate_buffers: true,
+        autocast_dtype: None,
         _marker: PhantomData,
     }
 }
@@ -71,6 +135,20 @@ where
     O: Module,
     F: Fn(I) -> O,
 {
+    /// Enable or disable PJRT buffer donation (`tf.aliasing_output`) for matching uniquely-owned
+    /// input/output buffers (enabled by default).
+    pub fn donate(mut self, enabled: bool) -> Self {
+        self.donate_buffers = enabled;
+        self
+    }
+
+    /// Enable an automatic mixed-precision policy (`Dtype::BF16` or `Dtype::F16`) for this compiled
+    /// function, keeping parameters and reductions in `f32` while lowering matmuls/convs to `dtype`.
+    pub fn autocast(mut self, dtype: Dtype) -> Self {
+        self.autocast_dtype = Some(dtype);
+        self
+    }
+
     fn resolve_engine(&self, in_leaves: &[Tensor]) -> Result<Engine> {
         if let Some(ref e) = self.engine {
             return Ok(e.clone());
@@ -110,7 +188,12 @@ where
                     return None;
                 }
             };
-            Some((self.func)(traced_in))
+            let run = || (self.func)(traced_in);
+            let out = match self.autocast_dtype {
+                Some(dt) => with_autocast(dt, run),
+                None => run(),
+            };
+            Some(out)
         });
 
         if let Some(err) = trace.error {
@@ -129,6 +212,7 @@ where
         }
 
         let uses_rng = trace.rng_param_id.is_some();
+        let user_out_count = out_vals.len();
         let out_meta = out_vals
             .iter()
             .map(|v| (v.shape.clone(), v.dtype))
@@ -140,7 +224,31 @@ where
         }
 
         let param_ids = trace.all_param_ids();
-        let mlir = build_module(&trace.graph.nodes, &param_ids, &out_vals);
+        let mut aliases: Vec<(usize, usize)> = Vec::new();
+        if self.donate_buffers && !engine.is_metal() {
+            let mut used_out = vec![false; out_vals.len()];
+            // Alias matching user input params (never captured constants) to outputs of identical
+            // shape & dtype so weight/optimizer updates reuse device memory in-place.
+            for p_idx in 0..in_leaves.len() {
+                let pnode = &trace.graph.nodes[param_ids[p_idx]];
+                for o_idx in 0..user_out_count {
+                    if !used_out[o_idx]
+                        && out_vals[o_idx].shape == pnode.shape
+                        && out_vals[o_idx].dtype == pnode.dtype
+                    {
+                        aliases.push((p_idx, o_idx));
+                        used_out[o_idx] = true;
+                        break;
+                    }
+                }
+            }
+            // Hidden RNG state parameter is always uniquely owned and updated in-place.
+            if uses_rng && out_vals.len() > user_out_count {
+                aliases.push((param_ids.len() - 1, out_vals.len() - 1));
+            }
+        }
+
+        let mlir = build_module_with_aliasing(&trace.graph.nodes, &param_ids, &out_vals, &aliases);
         let executable = engine.compile(&mlir)?;
         let captured = trace.captured.into_iter().map(|(_, c)| c).collect();
 
@@ -158,8 +266,9 @@ where
         Ok(key)
     }
 
-    /// Execute the compiled function on concrete [`Module`] inputs, keeping buffers on device.
-    pub fn call(&self, input: I) -> Result<O> {
+    /// Dispatch the compiled function asynchronously on device, returning a [`PendingCall`] so
+    /// host data loading or prefetching can overlap with device execution.
+    pub fn call_async(&self, input: I) -> Result<PendingCall<O>> {
         let in_leaves_check = leaves(&input);
         let engine = self.resolve_engine(&in_leaves_check)?;
         let key = self.get_or_compile(&engine, &input)?;
@@ -181,20 +290,21 @@ where
             buffers.push(crate::rng::take_rng_device_buffer(&engine)?);
         }
 
-        let mut out_buffers = engine.run_buffers(&entry.executable, buffers)?;
-        if entry.uses_rng {
-            if let Some(next_rng_buf) = out_buffers.pop() {
-                crate::rng::store_rng_device_buffer(engine.clone(), next_rng_buf);
-            }
-        }
-        let out_tensors: Vec<Tensor> = out_buffers
-            .into_iter()
-            .zip(&entry.out_meta)
-            .map(|(buf, (shape, dtype))| {
-                Tensor::from_device_buffer(engine.clone(), buf, shape.clone(), *dtype)
-            })
-            .collect();
-        unflatten(&entry.out_template, &out_tensors)
+        let (out_buffers, event) = engine.run_buffers_async(&entry.executable, &buffers)?;
+        Ok(PendingCall {
+            engine,
+            _input_buffers: buffers,
+            out_buffers,
+            event,
+            out_template: entry.out_template.clone_via_leaves(),
+            out_meta: entry.out_meta.clone(),
+            uses_rng: entry.uses_rng,
+        })
+    }
+
+    /// Execute the compiled function on concrete [`Module`] inputs, keeping buffers on device.
+    pub fn call(&self, input: I) -> Result<O> {
+        self.call_async(input)?.wait()
     }
 
     /// Return the StableHLO MLIR module generated for the given example input shapes/dtypes.
@@ -576,7 +686,9 @@ fn vmap_traced<I: Module, O: Module>(f: &dyn Fn(I) -> O, inputs: &I) -> O {
 
 /// Fused fixed-count loop compiled to a single `stablehlo.while` op on device.
 ///
-/// Inside `grad(...)`, automatically unrolls so gradients flow cleanly through the loop.
+/// Inside `grad(...)`, uses compiled reverse-mode differentiation with gradient checkpointing
+/// (rematerializing step activations in a reverse `stablehlo.while` loop without unrolling),
+/// keeping compiled graph size `O(1)` regardless of `steps`.
 pub fn for_loop<S: Module>(steps: usize, init: S, body: impl Fn(Tensor, S) -> S) -> S {
     if !is_tracing() {
         return match eval(|| for_loop_traced(steps, init.clone_via_leaves(), &body)) {
@@ -587,9 +699,144 @@ pub fn for_loop<S: Module>(steps: usize, init: S, body: impl Fn(Tensor, S) -> S)
     for_loop_traced(steps, init, &body)
 }
 
+/// Fused sequence scan over axis 0 of `xs` (like `jax.lax.scan`), compiled without unrolling.
+///
+/// Runs `(carry, y_t) = body(carry, x_t)` for `t = 0..T` and returns `(final_carry, ys)` where
+/// every leaf in `ys` has leading dimension `T`. Fully differentiable via checkpointed `for_loop`.
+pub fn scan<S, X, Y>(xs: &X, init: S, body: impl Fn(S, X) -> (S, Y)) -> (S, Y)
+where
+    S: Module,
+    X: Module,
+    Y: Module,
+{
+    if !is_tracing() {
+        let init_c = init.clone_via_leaves();
+        return match eval(|| scan_traced(xs, init_c, &body)) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let dummy_x_leaves: Vec<Tensor> = leaves(xs)
+                    .iter()
+                    .map(|t| Tensor::zeros(&t.shape()[1..]).to_dtype(t.dtype()))
+                    .collect();
+                let dummy_x = unflatten(xs, &dummy_x_leaves).unwrap();
+                let (_, y_tpl) = body(init.clone_via_leaves(), dummy_x);
+                (module_error_like(&init, &e), module_error_like(&y_tpl, &e))
+            }
+        };
+    }
+    scan_traced(xs, init, &body)
+}
+
+fn scan_traced<S, X, Y>(xs: &X, init: S, body: &dyn Fn(S, X) -> (S, Y)) -> (S, Y)
+where
+    S: Module,
+    X: Module,
+    Y: Module,
+{
+    let x_leaves = leaves(xs);
+    let steps = match x_leaves.first() {
+        Some(t) if !t.shape().is_empty() => t.shape()[0],
+        _ => {
+            let err = Error::msg("scan requires at least one tensor with rank >= 1");
+            with_active_trace(|tr| tr.record_error(err.clone()));
+            let (_, y_tpl) = body(init.clone_via_leaves(), xs.clone_via_leaves());
+            return (module_error_like(&init, &err), module_error_like(&y_tpl, &err));
+        }
+    };
+    for t in &x_leaves {
+        if t.shape().first().copied() != Some(steps) {
+            let err = Error::msg(format!(
+                "scan inputs must share leading length {}, got {:?}",
+                steps,
+                t.shape()
+            ));
+            with_active_trace(|tr| tr.record_error(err.clone()));
+            let (_, y_tpl) = body(init.clone_via_leaves(), xs.clone_via_leaves());
+            return (module_error_like(&init, &err), module_error_like(&y_tpl, &err));
+        }
+    }
+
+    // Determine output template and shapes from a lightweight dry-run slice at index 0.
+    let probe_x_leaves: Vec<Tensor> = x_leaves.iter().map(|t| t.index(0)).collect();
+    let probe_x = unflatten(xs, &probe_x_leaves).unwrap();
+    let (_, y_probe) = body(init.clone_via_leaves(), probe_x);
+    let y_probe_leaves = leaves(&y_probe);
+    let y_buf_leaves: Vec<Tensor> = y_probe_leaves
+        .iter()
+        .map(|yt| {
+            let mut sh = vec![steps];
+            sh.extend(yt.shape());
+            Tensor::zeros(&sh).to_dtype(yt.dtype())
+        })
+        .collect();
+    let ys_init = unflatten(&y_probe, &y_buf_leaves).unwrap();
+
+    for_loop_traced(steps, (init, ys_init), &|step, (carry, ys)| {
+        let cur_x_leaves: Vec<Tensor> = x_leaves
+            .iter()
+            .map(|xt| {
+                let mut elem_shape = xt.shape();
+                elem_shape.remove(0);
+                xt.dynamic_slice(&step, 1).reshape(&elem_shape)
+            })
+            .collect();
+        let cur_x = unflatten(xs, &cur_x_leaves).unwrap();
+        let (next_carry, y_step) = body(carry, cur_x);
+        let y_step_leaves = leaves(&y_step);
+        let ys_leaves = leaves(&ys);
+        let next_ys_leaves: Vec<Tensor> = ys_leaves
+            .iter()
+            .zip(&y_step_leaves)
+            .map(|(buf, yt)| dynamic_update_row(buf, yt, &step))
+            .collect();
+        let next_ys = unflatten(&ys, &next_ys_leaves).unwrap();
+        (next_carry, next_ys)
+    })
+}
+
+fn dynamic_update_row(buf: &Tensor, row: &Tensor, idx: &Tensor) -> Tensor {
+    with_active_trace(|tr| {
+        let res = (|| -> Result<BVal> {
+            let b = tr.lift(buf)?;
+            let r = tr.lift(row)?;
+            let k = tr.lift(idx)?;
+            let mut upd_shape = vec![1];
+            upd_shape.extend_from_slice(&r.val.shape);
+            let upd = tr.graph.reshape(&r.val, upd_shape);
+            let k_i64 = tr.graph.convert(&k.val, Dtype::I64);
+            let zero_i64 = tr.graph.constant(0.0, Dtype::I64);
+            let mut inputs = vec![b.val.id, upd.id, k_i64.id];
+            for _ in 1..b.val.shape.len() {
+                inputs.push(zero_i64.id);
+            }
+            let out = tr
+                .graph
+                .emit(OpKind::DynUpdateSlice, inputs, b.val.shape.clone(), b.val.dtype);
+            Ok(BVal {
+                val: out,
+                bdims: b.bdims,
+            })
+        })();
+        match res {
+            Ok(bv) => tr.wrap(bv),
+            Err(e) => {
+                tr.record_error(e);
+                let d = tr.dummy();
+                tr.wrap(d)
+            }
+        }
+    })
+    .unwrap()
+}
+
 fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) -> S) -> S {
+    if steps == 0 {
+        return init;
+    }
     let grad_depth = with_active_trace(|tr| tr.grad_depth).unwrap();
-    if grad_depth > 0 {
+    // Higher-order derivatives (grad(grad(...))) still unroll cleanly; first-order grad uses
+    // compiled gradient-checkpointed While VJP with O(1) graph size (no unrolling!).
+    if grad_depth > 1 {
         let mut state = init;
         for k in 0..steps {
             let step_t = with_active_trace(|tr| {
@@ -602,50 +849,94 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
         return state;
     }
 
+    let checkpoint = grad_depth == 1;
     let init_leaves = leaves(&init);
-    let setup: Result<(usize, Val, Val, Val, Vec<BVal>, Vec<BVal>, Vec<Tensor>)> =
-        with_active_trace(|tr| {
-            let mut lifted_init = Vec::with_capacity(init_leaves.len());
-            for t in &init_leaves {
-                lifted_init.push(tr.lift(t)?);
-            }
-            let limit = tr.graph.constant(steps as f64, Dtype::I64);
-            let counter_init = tr.graph.constant(0.0, Dtype::I64);
-            let body_start = tr.graph.nodes.len();
-            tr.graph.push_scope();
-            let counter_arg = tr.graph.emit(OpKind::IterArg, vec![], vec![], Dtype::I64);
-            let arg_bvals: Vec<BVal> = lifted_init
-                .iter()
-                .map(|b| {
-                    let val = tr
-                        .graph
-                        .emit(OpKind::IterArg, vec![], b.val.shape.clone(), b.val.dtype);
-                    BVal { val, bdims: b.bdims }
-                })
-                .collect();
-            let arg_tensors: Vec<Tensor> = arg_bvals.iter().map(|b| tr.wrap(b.clone())).collect();
-            tr.region_depth += 1;
-            tr.push_loop_rng();
-            Ok((
-                body_start,
-                limit,
-                counter_init,
-                counter_arg,
-                lifted_init,
-                arg_bvals,
-                arg_tensors,
-            ))
-        })
-        .unwrap();
+    let setup: Result<(
+        usize,
+        Val,
+        Val,
+        Val,
+        Vec<BVal>,
+        Vec<BVal>,
+        Vec<Tensor>,
+        Vec<Val>,
+        Vec<Val>,
+        usize,
+    )> = with_active_trace(|tr| {
+        let mut lifted_init = Vec::with_capacity(init_leaves.len());
+        for t in &init_leaves {
+            lifted_init.push(tr.lift(t)?);
+        }
+        let limit = tr.graph.constant(steps as f64, Dtype::I64);
+        let counter_init = tr.graph.constant(0.0, Dtype::I64);
 
-    let (body_start, limit, counter_init, counter_arg, lifted_init, arg_bvals, arg_tensors) =
-        match setup {
-            Ok(v) => v,
-            Err(e) => {
-                with_active_trace(|tr| tr.record_error(e.clone()));
-                return module_error_like(&init, &e);
+        let mut tape_inits = Vec::new();
+        if checkpoint {
+            for b in &lifted_init {
+                let mut tshape = vec![steps];
+                tshape.extend_from_slice(&b.val.shape);
+                tape_inits.push(tr.graph.zeros(&tshape, b.val.dtype));
             }
-        };
+        }
+
+        let body_start = tr.graph.nodes.len();
+        tr.graph.push_scope();
+        let counter_arg = tr.graph.emit(OpKind::IterArg, vec![], vec![], Dtype::I64);
+        let arg_bvals: Vec<BVal> = lifted_init
+            .iter()
+            .map(|b| {
+                let val = tr
+                    .graph
+                    .emit(OpKind::IterArg, vec![], b.val.shape.clone(), b.val.dtype);
+                BVal { val, bdims: b.bdims }
+            })
+            .collect();
+        let mut tape_args = Vec::new();
+        if checkpoint {
+            for ti in &tape_inits {
+                tape_args.push(
+                    tr.graph
+                        .emit(OpKind::IterArg, vec![], ti.shape.clone(), ti.dtype),
+                );
+            }
+        }
+        let arg_tensors: Vec<Tensor> = arg_bvals.iter().map(|b| tr.wrap(b.clone())).collect();
+        tr.region_depth += 1;
+        tr.push_loop_rng();
+        let compute_start = tr.graph.nodes.len();
+        Ok((
+            body_start,
+            limit,
+            counter_init,
+            counter_arg,
+            lifted_init,
+            arg_bvals,
+            arg_tensors,
+            tape_inits,
+            tape_args,
+            compute_start,
+        ))
+    })
+    .unwrap();
+
+    let (
+        body_start,
+        limit,
+        counter_init,
+        counter_arg,
+        lifted_init,
+        arg_bvals,
+        arg_tensors,
+        tape_inits,
+        tape_args,
+        compute_start,
+    ) = match setup {
+        Ok(v) => v,
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e.clone()));
+            return module_error_like(&init, &e);
+        }
+    };
 
     let counter_t = with_active_trace(|tr| {
         tr.wrap(BVal {
@@ -659,6 +950,7 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
     let out_leaves = leaves(&state_out);
 
     let finish: Result<Vec<Tensor>> = with_active_trace(|tr| {
+        let compute_end = tr.graph.nodes.len();
         tr.region_depth -= 1;
         let loop_rng = tr.pop_loop_rng();
         if out_leaves.len() != arg_bvals.len() {
@@ -669,9 +961,8 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
                 arg_bvals.len()
             )));
         }
-        let one = tr.graph.constant(1.0, Dtype::I64);
-        let next_counter = tr.graph.ewise("add", counter_arg.clone(), one)?;
-        let mut results = vec![next_counter.id];
+
+        let mut compute_results = Vec::with_capacity(arg_bvals.len());
         for (i, (t, expected)) in out_leaves.iter().zip(&arg_bvals).enumerate() {
             let b = tr.lift(t)?;
             if b.val.shape != expected.val.shape || b.val.dtype != expected.val.dtype {
@@ -681,8 +972,62 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
                     i, expected.val.shape, expected.val.dtype, b.val.shape, b.val.dtype
                 )));
             }
-            results.push(b.val.id);
+            compute_results.push(b.val.id);
         }
+
+        // Capture pure computation nodes (excluding tape bookkeeping and counter increment).
+        let compute_body: Vec<usize> = (compute_start..compute_end)
+            .filter(|id| {
+                !tr.graph.claimed.contains(id)
+                    && !matches!(tr.graph.nodes[*id].kind, OpKind::IterArg)
+            })
+            .collect();
+
+        // Emit checkpoint tape updates inside the loop body when checkpointing.
+        let mut tape_results = Vec::new();
+        if checkpoint {
+            let zero_i64 = tr.graph.constant(0.0, Dtype::I64);
+            for (arg_b, tape_arg) in arg_bvals.iter().zip(&tape_args) {
+                let mut upd_shape = vec![1];
+                upd_shape.extend_from_slice(&arg_b.val.shape);
+                let upd = tr.graph.reshape(&arg_b.val, upd_shape);
+                let mut dus_in = vec![tape_arg.id, upd.id, counter_arg.id];
+                for _ in 1..tape_arg.shape.len() {
+                    dus_in.push(zero_i64.id);
+                }
+                let next_tape = tr.graph.emit(
+                    OpKind::DynUpdateSlice,
+                    dus_in,
+                    tape_arg.shape.clone(),
+                    tape_arg.dtype,
+                );
+                tape_results.push(next_tape.id);
+            }
+        }
+
+        let mut rng_tape_arg: Option<Val> = None;
+        let mut rng_tape_result: Option<usize> = None;
+        if checkpoint {
+            if let Some((ref rng_iter_arg, _)) = loop_rng {
+                let rt_arg =
+                    tr.graph
+                        .emit(OpKind::IterArg, vec![], vec![steps, 2], Dtype::U32);
+                let upd = tr.graph.reshape(rng_iter_arg, vec![1, 2]);
+                let zero_i64 = tr.graph.constant(0.0, Dtype::I64);
+                let next_rt = tr.graph.emit(
+                    OpKind::DynUpdateSlice,
+                    vec![rt_arg.id, upd.id, counter_arg.id, zero_i64.id],
+                    vec![steps, 2],
+                    Dtype::U32,
+                );
+                rng_tape_arg = Some(rt_arg);
+                rng_tape_result = Some(next_rt.id);
+            }
+        }
+
+        let one = tr.graph.constant(1.0, Dtype::I64);
+        let next_counter = tr.graph.ewise("add", counter_arg.clone(), one)?;
+
         let body_nodes: Vec<usize> = (body_start..tr.graph.nodes.len())
             .filter(|id| !tr.graph.claimed.contains(id))
             .collect();
@@ -691,15 +1036,47 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
 
         let mut iter_args = vec![counter_arg.id];
         iter_args.extend(arg_bvals.iter().map(|b| b.val.id));
+        iter_args.extend(tape_args.iter().map(|v| v.id));
+
         let mut inputs = vec![counter_init.id];
         inputs.extend(lifted_init.iter().map(|b| b.val.id));
+        inputs.extend(tape_inits.iter().map(|v| v.id));
+
+        let mut results = vec![next_counter.id];
+        results.extend_from_slice(&compute_results);
+        results.extend_from_slice(&tape_results);
+
+        let mut rng_iter_idx = None;
+        let mut rng_tape_idx = None;
         let rng_out_idx = if let Some((rng_iter_arg, body_rng_out)) = loop_rng {
             let outer_rng_in = tr.ensure_rng_key();
             let idx = iter_args.len();
             iter_args.push(rng_iter_arg.id);
             inputs.push(outer_rng_in.id);
             results.push(body_rng_out.id);
+            rng_iter_idx = Some(idx);
+            if let (Some(rt_arg), Some(rt_res)) = (rng_tape_arg, rng_tape_result) {
+                let rt_init = tr.graph.zeros(&[steps, 2], Dtype::U32);
+                let tidx = iter_args.len();
+                iter_args.push(rt_arg.id);
+                inputs.push(rt_init.id);
+                results.push(rt_res);
+                rng_tape_idx = Some(tidx);
+            }
             Some(idx)
+        } else {
+            None
+        };
+
+        let cp_meta = if checkpoint {
+            Some(Box::new(crate::graph::CheckpointedLoop {
+                steps,
+                state_count: arg_bvals.len(),
+                compute_body,
+                compute_results,
+                rng_iter_idx,
+                rng_tape_idx,
+            }))
         } else {
             None
         };
@@ -711,6 +1088,7 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
                 body: body_nodes,
                 limit: limit.id,
                 cond: None,
+                checkpoint: cp_meta,
             },
             inputs,
             vec![],
@@ -718,9 +1096,9 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
         );
         let mut proj = Vec::with_capacity(arg_bvals.len());
         for (k, b) in arg_bvals.iter().enumerate() {
-            let val =
-                tr.graph
-                    .emit(OpKind::Proj(k + 1), vec![w.id], b.val.shape.clone(), b.val.dtype);
+            let val = tr
+                .graph
+                .emit(OpKind::Proj(k + 1), vec![w.id], b.val.shape.clone(), b.val.dtype);
             proj.push(tr.wrap(BVal { val, bdims: b.bdims }));
         }
         if let Some(idx) = rng_out_idx {
@@ -872,6 +1250,7 @@ fn while_loop_traced<S: Module>(
                 body: body_nodes,
                 limit: 0,
                 cond: Some((cond_nodes, cond_val_id)),
+                checkpoint: None,
             },
             inputs,
             vec![],

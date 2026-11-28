@@ -4,14 +4,21 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 
 use crate::error::{Error, Result};
 use crate::graph::Dtype;
-use crate::pjrt::{Api, Buffer, BufferType, Client, LoadedExecutable};
+use crate::pjrt::{Api, Buffer, BufferType, Client, LoadedExecutable, PendingEvent};
 use crate::setup::{
     backend_path, detect_backends, install_backend, installed_accelerator, jacobi_home,
     missing_libs,
 };
+
+static METAL_COMPILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static METAL_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backend {
@@ -124,7 +131,7 @@ struct EngineInner {
     backend_name: String,
     cache_dir: Option<PathBuf>,
     api: Api,
-    client: Client,
+    client: RefCell<Client>,
     exec_cache: RefCell<HashMap<u64, Rc<LoadedExecutable>>>,
 }
 
@@ -299,7 +306,7 @@ impl Engine {
                 backend_name,
                 cache_dir,
                 api,
-                client,
+                client: RefCell::new(client),
                 exec_cache: RefCell::new(HashMap::new()),
             }),
         })
@@ -332,35 +339,54 @@ impl Engine {
         }
 
         if let Some(dir) = &self.inner.cache_dir {
-            if let Some(exec) = load_cached(&self.inner.client, dir, hash, &keyed) {
+            let client = self.inner.client.borrow().clone();
+            if let Some(exec) = load_cached(&client, dir, hash, &keyed) {
                 let rc = Rc::new(exec);
                 self.inner.exec_cache.borrow_mut().insert(hash, rc.clone());
                 return Ok(rc);
             }
         }
 
-        // Metal PJRT plugin misparses large MLIR modules unless read into a fresh allocation.
-        let owned;
-        let mlir_text = if self.is_metal() {
-            let path = std::env::temp_dir().join(format!("vector_metal_{}.mlir", std::process::id()));
+        let executable = if self.is_metal() {
+            // Apple's jax-metal PJRT plugin can corrupt internal MPSGraph/LLVM state across
+            // rapid sequential compiles in one client. Serialize compiles, read from a unique
+            // fresh buffer, and recover automatically by recreating the Metal client if needed.
+            let _lock = METAL_COMPILE_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .map_err(|_| Error::msg("Metal compile lock poisoned"))?;
+            let seq = METAL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("jacobi_metal_{}_{}.mlir", std::process::id(), seq));
             fs::write(&path, mlir)?;
-            owned = fs::read_to_string(&path)?;
+            let owned = fs::read_to_string(&path)?;
             let _ = fs::remove_file(&path);
-            owned.as_str()
-        } else {
-            mlir
-        };
 
-        let mut built = self.inner.client.compile_mlir(mlir_text.as_bytes());
-        if self.is_metal() {
-            for _ in 0..4 {
+            let client = self.inner.client.borrow().clone();
+            let mut built = client.compile_mlir(owned.as_bytes());
+            for _ in 0..2 {
                 if built.is_ok() {
                     break;
                 }
-                built = self.inner.client.compile_mlir(mlir_text.as_bytes());
+                built = client.compile_mlir(owned.as_bytes());
             }
-        }
-        let executable = built.map_err(|e| Error::msg(format!("XLA compilation failed: {}", e)))?;
+            if built.is_err() {
+                if let Ok(fresh) = self.inner.api.create_client() {
+                    let retry = fresh.compile_mlir(owned.as_bytes());
+                    if retry.is_ok() {
+                        self.inner.exec_cache.borrow_mut().clear();
+                        *self.inner.client.borrow_mut() = fresh;
+                        built = retry;
+                    }
+                }
+            }
+            built.map_err(|e| Error::msg(format!("XLA Metal compilation failed: {}", e)))?
+        } else {
+            let client = self.inner.client.borrow().clone();
+            client
+                .compile_mlir(mlir.as_bytes())
+                .map_err(|e| Error::msg(format!("XLA compilation failed: {}", e)))?
+        };
 
         if let Some(dir) = &self.inner.cache_dir {
             store_cache(&executable, dir, hash, &keyed);
@@ -373,6 +399,7 @@ impl Engine {
 
     pub fn upload(&self, host: &HostTensor) -> Result<Buffer> {
         let dims: Vec<i64> = host.shape().iter().map(|&d| d as i64).collect();
+        let client = self.inner.client.borrow().clone();
         let (ty, bytes) = match host.data() {
             HostData::F32(v) => (BufferType::F32, slice_as_bytes(v)),
             HostData::F64(v) => (BufferType::F64, slice_as_bytes(v)),
@@ -381,15 +408,12 @@ impl Engine {
             HostData::U32(v) => (BufferType::U32, slice_as_bytes(v)),
             HostData::Bool(v) => {
                 let raw: Vec<u8> = v.iter().map(|&b| b as u8).collect();
-                return self
-                    .inner
-                    .client
+                return client
                     .buffer_from_host(&raw, BufferType::Pred, &dims)
                     .map_err(|e| Error::msg(format!("host-to-device transfer failed: {}", e)));
             }
         };
-        self.inner
-            .client
+        client
             .buffer_from_host(bytes, ty, &dims)
             .map_err(|e| Error::msg(format!("host-to-device transfer failed: {}", e)))
     }
@@ -493,6 +517,18 @@ impl Engine {
         }
     }
 
+    /// Dispatch execution asynchronously on the PJRT device, returning output buffers and
+    /// an optional [`PendingEvent`] so host preprocessing or prefetching can overlap with execution.
+    pub fn run_buffers_async(
+        &self,
+        executable: &LoadedExecutable,
+        inputs: &[Buffer],
+    ) -> Result<(Vec<Buffer>, Option<PendingEvent>)> {
+        executable
+            .execute_async(inputs)
+            .map_err(|e| Error::msg(format!("XLA async execution failed: {}", e)))
+    }
+
     pub fn run_buffers(
         &self,
         executable: &LoadedExecutable,
@@ -514,6 +550,50 @@ impl Engine {
         }
         let outputs = self.run_buffers(executable, buffers)?;
         outputs.iter().map(|b| self.download(b)).collect()
+    }
+}
+
+/// Background host-side prefetcher backed by a bounded channel so data loading and
+/// host preprocessing overlap with asynchronous device execution (`JitFn::call_async`).
+pub struct Prefetcher<T> {
+    rx: Receiver<T>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> Prefetcher<T> {
+    /// Spawn a background worker that stays up to `depth` items ahead of the consumer.
+    pub fn new<I>(iter: I, depth: usize) -> Self
+    where
+        I: IntoIterator<Item = T> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel(depth.max(1));
+        let handle = thread::spawn(move || {
+            for item in iter {
+                if tx.send(item).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            rx,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl<T> Iterator for Prefetcher<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.rx.recv().ok()
+    }
+}
+
+impl<T> Drop for Prefetcher<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 

@@ -212,6 +212,14 @@ struct PJRT_Event_Destroy_Args {
 }
 
 #[repr(C)]
+struct PJRT_Event_IsReady_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    event: *mut PJRT_Event,
+    is_ready: bool,
+}
+
+#[repr(C)]
 struct PJRT_Event_Error_Args {
     struct_size: usize,
     extension_start: *mut PJRT_Extension_Base,
@@ -456,7 +464,8 @@ struct PJRT_Api {
     _plugin_attributes: *const c_void,
     PJRT_Event_Destroy:
         Option<unsafe extern "C" fn(*mut PJRT_Event_Destroy_Args) -> *mut PJRT_Error>,
-    _event_is_ready: *const c_void,
+    PJRT_Event_IsReady:
+        Option<unsafe extern "C" fn(*mut PJRT_Event_IsReady_Args) -> *mut PJRT_Error>,
     PJRT_Event_Error: Option<unsafe extern "C" fn(*mut PJRT_Event_Error_Args) -> *mut PJRT_Error>,
     PJRT_Event_Await: Option<unsafe extern "C" fn(*mut PJRT_Event_Await_Args) -> *mut PJRT_Error>,
     _event_on_ready: *const c_void,
@@ -549,6 +558,8 @@ struct PJRT_Api {
 /// Exact PJRT `STRUCT_SIZE` without trailing padding (`offset_of!(T, last) + size_of(last)`).
 const PJRT_BUFFER_ELEMENT_TYPE_ARGS_STRUCT_SIZE: usize =
     std::mem::offset_of!(PJRT_Buffer_ElementType_Args, type_) + std::mem::size_of::<c_uint>();
+const PJRT_EVENT_IS_READY_ARGS_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_Event_IsReady_Args, is_ready) + std::mem::size_of::<bool>();
 
 /// `PJRT_HostBufferSemantics::kImmutableUntilTransferCompletes`
 const HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES: c_uint = 1;
@@ -1022,6 +1033,51 @@ impl Drop for LoadedExecutable {
     }
 }
 
+/// Asynchronous device completion handle backed by a PJRT event.
+pub struct PendingEvent {
+    api: Api,
+    ptr: *mut PJRT_Event,
+}
+
+impl PendingEvent {
+    /// Non-blocking check for whether the device execution has finished.
+    pub fn is_ready(&self) -> Result<bool> {
+        if self.ptr.is_null() {
+            return Ok(true);
+        }
+        unsafe {
+            let Some(ready_fn) = self.api.raw().PJRT_Event_IsReady else {
+                return Ok(false);
+            };
+            let mut args = PJRT_Event_IsReady_Args {
+                struct_size: PJRT_EVENT_IS_READY_ARGS_STRUCT_SIZE,
+                extension_start: ptr::null_mut(),
+                event: self.ptr,
+                is_ready: false,
+            };
+            self.api.check_err(ready_fn(&mut args))?;
+            Ok(args.is_ready)
+        }
+    }
+
+    /// Block until the device execution completes and surface any runtime error.
+    pub fn wait(mut self) -> Result<()> {
+        let ev = std::mem::replace(&mut self.ptr, ptr::null_mut());
+        unsafe { self.api.await_event(ev) }
+    }
+}
+
+impl Drop for PendingEvent {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let ev = std::mem::replace(&mut self.ptr, ptr::null_mut());
+            unsafe {
+                let _ = self.api.await_event(ev);
+            }
+        }
+    }
+}
+
 impl LoadedExecutable {
     fn executable(&self) -> Result<Executable> {
         unsafe {
@@ -1054,7 +1110,9 @@ impl LoadedExecutable {
         self.executable()?.serialize()
     }
 
-    pub fn execute(&self, inputs: &[Buffer]) -> Result<Vec<Buffer>> {
+    /// Dispatch execution asynchronously on the PJRT device, returning output buffer handles
+    /// immediately alongside a [`PendingEvent`] that signals completion.
+    pub fn execute_async(&self, inputs: &[Buffer]) -> Result<(Vec<Buffer>, Option<PendingEvent>)> {
         let num_outputs = self.executable()?.num_outputs()?;
         let arg_ptrs: Vec<*mut PJRT_Buffer> = inputs.iter().map(|b| b.ptr).collect();
         let arg_lists: [*const *mut PJRT_Buffer; 1] = [arg_ptrs.as_ptr()];
@@ -1086,7 +1144,14 @@ impl LoadedExecutable {
             };
             self.client.api().check_err(exec_fn(&mut args))?;
 
-            let event_res = self.client.api().await_event(complete_events[0]);
+            let event = if complete_events[0].is_null() {
+                None
+            } else {
+                Some(PendingEvent {
+                    api: self.client.api(),
+                    ptr: complete_events[0],
+                })
+            };
             let mut buffers = Vec::with_capacity(num_outputs);
             for p in out_ptrs {
                 if !p.is_null() {
@@ -1096,12 +1161,20 @@ impl LoadedExecutable {
                     });
                 }
             }
-            event_res?;
             if buffers.len() != num_outputs {
+                drop(event);
                 return Err(Error::msg("PJRT execution returned null output buffer"));
             }
-            Ok(buffers)
+            Ok((buffers, event))
         }
+    }
+
+    pub fn execute(&self, inputs: &[Buffer]) -> Result<Vec<Buffer>> {
+        let (buffers, event) = self.execute_async(inputs)?;
+        if let Some(ev) = event {
+            ev.wait()?;
+        }
+        Ok(buffers)
     }
 }
 

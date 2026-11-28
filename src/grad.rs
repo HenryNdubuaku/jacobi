@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
-use crate::graph::{Dtype, Graph, OpKind, Val};
+use crate::graph::{CheckpointedLoop, Dtype, Graph, OpKind, Val};
 
 impl Graph {
     pub fn backward(&mut self, y: &Val, targets: &[Val], seed: Val) -> Result<Vec<Val>> {
@@ -9,13 +9,42 @@ impl Graph {
             return Ok(Vec::new());
         }
         let mut cot: HashMap<usize, Val> = HashMap::new();
+        let mut while_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         cot.insert(y.id, seed);
         let stop = targets.iter().map(|t| t.id).min().unwrap();
         if y.id > stop {
             for id in (stop + 1..=y.id).rev() {
+                if let Some(cots) = while_cots.remove(&id) {
+                    for (input_id, contribution) in self.vjp_checkpointed_while(id, &cots)? {
+                        let merged = match cot.remove(&input_id) {
+                            Some(prev) => self.ewise("add", prev, contribution)?,
+                            None => contribution,
+                        };
+                        cot.insert(input_id, merged);
+                    }
+                    continue;
+                }
                 let Some(g) = cot.get(&id).cloned() else {
                     continue;
                 };
+                if let OpKind::Proj(k) = self.nodes[id].kind {
+                    let parent = self.nodes[id].inputs[0];
+                    if matches!(
+                        self.nodes[parent].kind,
+                        OpKind::While {
+                            checkpoint: Some(_),
+                            ..
+                        }
+                    ) {
+                        let entry = while_cots.entry(parent).or_default();
+                        let merged = match entry.remove(&k) {
+                            Some(prev) => self.ewise("add", prev, g)?,
+                            None => g,
+                        };
+                        entry.insert(k, merged);
+                        continue;
+                    }
+                }
                 for (input_id, contribution) in self.vjp(id, &g)? {
                     let merged = match cot.remove(&input_id) {
                         Some(prev) => self.ewise("add", prev, contribution)?,
@@ -38,6 +67,301 @@ impl Graph {
                 None => self.zeros_like(t),
             })
             .collect())
+    }
+
+    /// Reverse-mode VJP through a compiled checkpointed `for_loop` `While` node without unrolling.
+    ///
+    /// Reads saved per-step states from the forward trajectory tapes inside a compiled reverse
+    /// `stablehlo.while`, rematerializes step activations on the fly (gradient checkpointing),
+    /// and accumulates gradients for both initial carried states and outer captured tensors.
+    fn vjp_checkpointed_while(
+        &mut self,
+        w_id: usize,
+        cots: &HashMap<usize, Val>,
+    ) -> Result<Vec<(usize, Val)>> {
+        let (fwd_iter_args, fwd_inputs, cp): (Vec<usize>, Vec<usize>, CheckpointedLoop) =
+            match &self.nodes[w_id].kind {
+                OpKind::While {
+                    iter_args,
+                    checkpoint: Some(cp),
+                    ..
+                } => (
+                    iter_args.clone(),
+                    self.nodes[w_id].inputs.clone(),
+                    (**cp).clone(),
+                ),
+                _ => {
+                    return Err(Error::msg(
+                        "differentiating across an uncheckpointed while loop isn't supported",
+                    ))
+                }
+            };
+
+        let steps = cp.steps;
+        let m = cp.state_count;
+        let compute_body = cp.compute_body;
+        let compute_results = cp.compute_results;
+
+        let body_set: HashSet<usize> = compute_body.iter().copied().collect();
+        let iter_set: HashSet<usize> = fwd_iter_args.iter().copied().collect();
+
+        // Collect all outer float tensors referenced by the loop body (e.g. model weights or scan inputs).
+        let mut outer_seen = HashSet::new();
+        let mut outer_ids: Vec<usize> = Vec::new();
+        for &nid in &compute_body {
+            for &inp in &self.nodes[nid].inputs {
+                if !body_set.contains(&inp)
+                    && !iter_set.contains(&inp)
+                    && self.nodes[inp].dtype.is_float()
+                    && outer_seen.insert(inp)
+                {
+                    outer_ids.push(inp);
+                }
+            }
+        }
+
+        // Project saved checkpoint tapes from the forward While node.
+        let mut tape_vals: Vec<Val> = Vec::with_capacity(m);
+        for i in 0..m {
+            let tape_slot = 1 + m + i;
+            let tnode = &self.nodes[fwd_iter_args[tape_slot]];
+            let tv = self.emit(
+                OpKind::Proj(tape_slot),
+                vec![w_id],
+                tnode.shape.clone(),
+                tnode.dtype,
+            );
+            tape_vals.push(tv);
+        }
+        let rng_tape_val = cp.rng_tape_idx.map(|slot| {
+            let tnode = &self.nodes[fwd_iter_args[slot]];
+            self.emit(
+                OpKind::Proj(slot),
+                vec![w_id],
+                tnode.shape.clone(),
+                tnode.dtype,
+            )
+        });
+
+        // Only propagate cotangents for floating-point carried state leaves.
+        let float_state_indices: Vec<usize> = (0..m)
+            .filter(|&i| self.nodes[fwd_iter_args[1 + i]].dtype.is_float())
+            .collect();
+
+        // Prepare initial values for the reverse While loop.
+        let rev_limit = self.constant(steps as f64, Dtype::I64);
+        let rev_counter_init = self.constant(0.0, Dtype::I64);
+        let mut g_state_inits: Vec<Val> = Vec::with_capacity(float_state_indices.len());
+        for &i in &float_state_indices {
+            let slot = 1 + i;
+            let st_val = self.val(fwd_iter_args[slot]);
+            let g0 = match cots.get(&slot) {
+                Some(g) => g.clone(),
+                None => self.zeros_like(&st_val),
+            };
+            g_state_inits.push(g0);
+        }
+        let mut g_outer_inits: Vec<Val> = Vec::with_capacity(outer_ids.len());
+        for &oid in &outer_ids {
+            let ov = self.val(oid);
+            g_outer_inits.push(self.zeros_like(&ov));
+        }
+
+        // Build reverse While loop body.
+        let rev_body_start = self.nodes.len();
+        self.push_scope();
+        let rev_counter_arg = self.emit(OpKind::IterArg, vec![], vec![], Dtype::I64);
+        let mut g_state_args: Vec<Val> = Vec::with_capacity(float_state_indices.len());
+        for g0 in &g_state_inits {
+            g_state_args.push(self.emit(
+                OpKind::IterArg,
+                vec![],
+                g0.shape.clone(),
+                g0.dtype,
+            ));
+        }
+        let mut g_outer_args: Vec<Val> = Vec::with_capacity(outer_ids.len());
+        for g0 in &g_outer_inits {
+            g_outer_args.push(self.emit(
+                OpKind::IterArg,
+                vec![],
+                g0.shape.clone(),
+                g0.dtype,
+            ));
+        }
+
+        // Compute forward step index: fwd_k = (steps - 1) - rev_counter_arg.
+        let last_step = self.constant((steps - 1) as f64, Dtype::I64);
+        let fwd_k = self.ewise("subtract", last_step, rev_counter_arg.clone())?;
+        let fwd_k_1d = self.reshape(&fwd_k, vec![1]);
+
+        // Load checkpointed s_k[i] from tape_vals[i][fwd_k].
+        let mut s_k_vals: Vec<Val> = Vec::with_capacity(m);
+        for i in 0..m {
+            let st_node = self.nodes[fwd_iter_args[1 + i]].clone();
+            let mut gathered_shape = vec![1];
+            gathered_shape.extend_from_slice(&st_node.shape);
+            let gathered = self.emit(
+                OpKind::Gather(1),
+                vec![tape_vals[i].id, fwd_k_1d.id],
+                gathered_shape,
+                st_node.dtype,
+            );
+            let s_k = self.reshape(&gathered, st_node.shape);
+            s_k_vals.push(s_k);
+        }
+        let rng_k_val = rng_tape_val.as_ref().map(|rt| {
+            let gathered = self.emit(
+                OpKind::Gather(1),
+                vec![rt.id, fwd_k_1d.id],
+                vec![1, 2],
+                Dtype::U32,
+            );
+            self.reshape(&gathered, vec![2])
+        });
+
+        // Rematerialize the forward compute_body nodes for step fwd_k.
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        remap.insert(fwd_iter_args[0], fwd_k.id);
+        for i in 0..m {
+            remap.insert(fwd_iter_args[1 + i], s_k_vals[i].id);
+        }
+        if let (Some(rng_slot), Some(rk)) = (cp.rng_iter_idx, rng_k_val) {
+            remap.insert(fwd_iter_args[rng_slot], rk.id);
+        }
+
+        let mut remat_ids: Vec<usize> = Vec::with_capacity(compute_body.len());
+        for &old_id in &compute_body {
+            let old_node = self.nodes[old_id].clone();
+            if matches!(old_node.kind, OpKind::While { .. }) {
+                self.pop_scope();
+                return Err(Error::msg(
+                    "nested compiled while loops inside checkpointed for_loop VJP aren't supported yet",
+                ));
+            }
+            let new_inputs: Vec<usize> = old_node
+                .inputs
+                .iter()
+                .map(|&inp| *remap.get(&inp).unwrap_or(&inp))
+                .collect();
+            let new_val = self.emit(old_node.kind, new_inputs, old_node.shape, old_node.dtype);
+            remap.insert(old_id, new_val.id);
+            remat_ids.push(new_val.id);
+        }
+
+        // Single-step reverse-mode VJP over the rematerialized nodes.
+        let mut step_cot: HashMap<usize, Val> = HashMap::new();
+        for (pos, &i) in float_state_indices.iter().enumerate() {
+            let old_res = compute_results[i];
+            let new_res = *remap.get(&old_res).unwrap_or(&old_res);
+            let g_in = g_state_args[pos].clone();
+            let merged = match step_cot.remove(&new_res) {
+                Some(prev) => self.ewise("add", prev, g_in)?,
+                None => g_in,
+            };
+            step_cot.insert(new_res, merged);
+        }
+        for &nid in remat_ids.iter().rev() {
+            let Some(g) = step_cot.get(&nid).cloned() else {
+                continue;
+            };
+            for (input_id, contribution) in self.vjp(nid, &g)? {
+                let merged = match step_cot.remove(&input_id) {
+                    Some(prev) => self.ewise("add", prev, contribution)?,
+                    None => contribution,
+                };
+                step_cot.insert(input_id, merged);
+            }
+        }
+
+        let one = self.constant(1.0, Dtype::I64);
+        let next_rev_counter = self.ewise("add", rev_counter_arg.clone(), one)?;
+
+        let mut rev_results: Vec<usize> = vec![next_rev_counter.id];
+        for (pos, &i) in float_state_indices.iter().enumerate() {
+            let next_g = match step_cot.get(&s_k_vals[i].id) {
+                Some(v) => {
+                    let target_dt = g_state_args[pos].dtype;
+                    if v.dtype != target_dt && target_dt.is_float() && !target_dt.is_fp8_or_fp4() {
+                        self.convert(v, target_dt)
+                    } else {
+                        v.clone()
+                    }
+                }
+                None => self.zeros_like(&g_state_args[pos]),
+            };
+            rev_results.push(next_g.id);
+        }
+        for (j, &oid) in outer_ids.iter().enumerate() {
+            let next_g = match step_cot.get(&oid) {
+                Some(contrib) => {
+                    let target_dt = g_outer_args[j].dtype;
+                    let c = if contrib.dtype != target_dt
+                        && target_dt.is_float()
+                        && !target_dt.is_fp8_or_fp4()
+                    {
+                        self.convert(contrib, target_dt)
+                    } else {
+                        contrib.clone()
+                    };
+                    self.ewise("add", g_outer_args[j].clone(), c)?
+                }
+                None => g_outer_args[j].clone(),
+            };
+            rev_results.push(next_g.id);
+        }
+
+        let rev_body_nodes: Vec<usize> = (rev_body_start..self.nodes.len())
+            .filter(|id| !self.claimed.contains(id))
+            .collect();
+        self.claimed.extend(rev_body_nodes.iter().copied());
+        self.pop_scope();
+
+        let mut rev_iter_args = vec![rev_counter_arg.id];
+        rev_iter_args.extend(g_state_args.iter().map(|v| v.id));
+        rev_iter_args.extend(g_outer_args.iter().map(|v| v.id));
+
+        let mut rev_inputs = vec![rev_counter_init.id];
+        rev_inputs.extend(g_state_inits.iter().map(|v| v.id));
+        rev_inputs.extend(g_outer_inits.iter().map(|v| v.id));
+
+        let rev_w = self.emit(
+            OpKind::While {
+                iter_args: rev_iter_args,
+                results: rev_results,
+                body: rev_body_nodes,
+                limit: rev_limit.id,
+                cond: None,
+                checkpoint: None,
+            },
+            rev_inputs,
+            vec![],
+            Dtype::I64,
+        );
+
+        let mut contribs: Vec<(usize, Val)> =
+            Vec::with_capacity(float_state_indices.len() + outer_ids.len());
+        for (pos, &i) in float_state_indices.iter().enumerate() {
+            let g0 = &g_state_inits[pos];
+            let d_init = self.emit(
+                OpKind::Proj(1 + pos),
+                vec![rev_w.id],
+                g0.shape.clone(),
+                g0.dtype,
+            );
+            contribs.push((fwd_inputs[1 + i], d_init));
+        }
+        for (j, &oid) in outer_ids.iter().enumerate() {
+            let g0 = &g_outer_inits[j];
+            let d_outer = self.emit(
+                OpKind::Proj(1 + float_state_indices.len() + j),
+                vec![rev_w.id],
+                g0.shape.clone(),
+                g0.dtype,
+            );
+            contribs.push((oid, d_outer));
+        }
+        Ok(contribs)
     }
 
     fn vjp(&mut self, id: usize, g: &Val) -> Result<Vec<(usize, Val)>> {
@@ -89,8 +413,40 @@ impl Graph {
                 );
                 Ok(vec![(ins[0].id, dx)])
             }
-            OpKind::Gather(_) => Err(Error::msg("differentiating through windowed gather isn't supported yet")),
-            OpKind::Scatter => Err(Error::msg("differentiating through scatter isn't supported yet")),
+            OpKind::Gather(window) => {
+                // y = gather(x, idx, window) has shape [N, window, trailing...].
+                // Scatter g back to x at flattened indices idx[:, None] + [0..window].
+                let n = ins[1].shape[0];
+                let w = *window;
+                let iota = self.emit(OpKind::Iota, vec![], vec![w], Dtype::I32);
+                let offsets = self.convert(&iota, Dtype::I64);
+                let offsets_2d = self.reshape(&offsets, vec![1, w]);
+                let idx_2d = self.reshape(&ins[1], vec![n, 1]);
+                let full_2d = self.ewise("add", idx_2d, offsets_2d)?;
+                let full_idx = self.reshape(&full_2d, vec![n * w]);
+                let mut flat_g_shape = vec![n * w];
+                flat_g_shape.extend(&g.shape[2..]);
+                let flat_g = self.reshape(g, flat_g_shape);
+                let zeros = self.zeros_like(&ins[0]);
+                let dx = self.emit(
+                    OpKind::Scatter,
+                    vec![zeros.id, full_idx.id, flat_g.id],
+                    ins[0].shape.clone(),
+                    ins[0].dtype,
+                );
+                Ok(vec![(ins[0].id, dx)])
+            }
+            OpKind::Scatter => {
+                // out = operand + scatter_add(indices, updates)
+                // d(operand) = g, d(updates) = gather(g, indices)
+                let d_updates = self.emit(
+                    OpKind::Gather(1),
+                    vec![g.id, ins[1].id],
+                    ins[2].shape.clone(),
+                    ins[2].dtype,
+                );
+                Ok(vec![(ins[0].id, g.clone()), (ins[2].id, d_updates)])
+            }
             OpKind::Reverse(dims) => {
                 let da = self.emit(
                     OpKind::Reverse(dims.clone()),
@@ -156,13 +512,14 @@ impl Graph {
                             let ones_k = self.broadcast(&one, &[kh, kw, 1, 1]);
                             let dflat = self.emit(
                                 OpKind::Conv {
-                                    stride: [1, 1],
-                                    pad: [
+                                    stride: vec![1, 1],
+                                    pad: vec![
                                         (kh as i64 - 1 - ph_lo, kh as i64 - 1 - ph_hi + adj_h),
                                         (kw as i64 - 1 - pw_lo, kw as i64 - 1 - pw_hi + adj_w),
                                     ],
-                                    lhs_dilation: [sh, sw],
-                                    rhs_dilation: [1, 1],
+                                    lhs_dilation: vec![sh, sw],
+                                    rhs_dilation: vec![1, 1],
+                                    feature_group_count: 1,
                                 },
                                 vec![gflat.id, ones_k.id],
                                 vec![b * c, h, w, 1],
@@ -181,74 +538,198 @@ impl Graph {
             OpKind::SelectAndScatter { .. } => {
                 Err(Error::msg("higher-order gradients through max_pool aren't supported yet"))
             }
-            OpKind::Conv { stride, pad, lhs_dilation, rhs_dilation } => {
-                if *lhs_dilation != [1, 1] || *rhs_dilation != [1, 1] {
-                    return Err(Error::msg("differentiating through dilated convolution isn't supported yet"));
+            OpKind::Conv {
+                stride,
+                pad,
+                lhs_dilation,
+                rhs_dilation,
+                feature_group_count,
+            } => {
+                if lhs_dilation.iter().any(|&d| d != 1) || rhs_dilation.iter().any(|&d| d != 1) {
+                    return Err(Error::msg(
+                        "differentiating through dilated convolution isn't supported yet",
+                    ));
                 }
-                let [sh, sw] = *stride;
-                let [(ph_lo, ph_hi), (pw_lo, pw_hi)] = *pad;
+                let d = stride.len();
+                let groups = *feature_group_count;
                 let (x, k) = (&ins[0], &ins[1]);
-                let (kh, kw, ci, co) = (k.shape[0], k.shape[1], k.shape[2], k.shape[3]);
-                let (h, w) = (x.shape[1] as i64, x.shape[2] as i64);
-                let (oh, ow) = (out.shape[1] as i64, out.shape[2] as i64);
-                let adj_h = (h + ph_lo + ph_hi - kh as i64) - (oh - 1) * sh as i64;
-                let adj_w = (w + pw_lo + pw_hi - kw as i64) - (ow - 1) * sw as i64;
+                let ci_g = k.shape[d];
+                let co = k.shape[d + 1];
+                let ci = x.shape[d + 1];
+                let co_g = co / groups;
 
-                let rev = self.emit(OpKind::Reverse(vec![0, 1]), vec![k.id], k.shape.clone(), k.dtype);
-                let swapped = self.emit(
-                    OpKind::Transpose(vec![0, 1, 3, 2]),
-                    vec![rev.id],
-                    vec![kh, kw, co, ci],
-                    k.dtype,
-                );
-                let dx = self.emit(
-                    OpKind::Conv {
-                        stride: [1, 1],
-                        pad: [
-                            (kh as i64 - 1 - ph_lo, kh as i64 - 1 - ph_hi + adj_h),
-                            (kw as i64 - 1 - pw_lo, kw as i64 - 1 - pw_hi + adj_w),
-                        ],
-                        lhs_dilation: [sh, sw],
-                        rhs_dilation: [1, 1],
-                    },
-                    vec![g.id, swapped.id],
-                    x.shape.clone(),
-                    x.dtype,
-                );
-                let xt = self.emit(
-                    OpKind::Transpose(vec![3, 1, 2, 0]),
-                    vec![x.id],
-                    vec![x.shape[3], x.shape[1], x.shape[2], x.shape[0]],
-                    x.dtype,
-                );
-                let gt = self.emit(
-                    OpKind::Transpose(vec![1, 2, 0, 3]),
-                    vec![g.id],
-                    vec![g.shape[1], g.shape[2], g.shape[0], g.shape[3]],
-                    g.dtype,
-                );
-                let dkt = self.emit(
-                    OpKind::Conv {
-                        stride: [1, 1],
-                        pad: [(ph_lo, ph_hi - adj_h), (pw_lo, pw_hi - adj_w)],
-                        lhs_dilation: [1, 1],
-                        rhs_dilation: [sh, sw],
-                    },
-                    vec![xt.id, gt.id],
-                    vec![ci, kh, kw, co],
-                    x.dtype,
-                );
-                let dk = self.emit(
-                    OpKind::Transpose(vec![1, 2, 0, 3]),
-                    vec![dkt.id],
+                // Match operand precision when autocast ran mixed-precision conv (e.g. bf16 x bf16 -> f32).
+                let g_in = if g.dtype != k.dtype {
+                    self.convert(g, k.dtype)
+                } else {
+                    g.clone()
+                };
+                let bwd_out_dtype = g.dtype;
+
+                let mut adj = Vec::with_capacity(d);
+                let mut dx_pad = Vec::with_capacity(d);
+                let mut dk_pad = Vec::with_capacity(d);
+                for i in 0..d {
+                    let s_in = x.shape[1 + i] as i64;
+                    let k_sz = k.shape[i] as i64;
+                    let s_out = out.shape[1 + i] as i64;
+                    let (p_lo, p_hi) = pad[i];
+                    let st = stride[i] as i64;
+                    let a = (s_in + p_lo + p_hi - k_sz) - (s_out - 1) * st;
+                    adj.push(a);
+                    dx_pad.push((k_sz - 1 - p_lo, k_sz - 1 - p_hi + a));
+                    dk_pad.push((p_lo, p_hi - a));
+                }
+
+                // 1) Input gradient dx: reverse spatial kernel axes, swap group in/out channels.
+                let spatial_axes: Vec<usize> = (0..d).collect();
+                let rev = self.emit(
+                    OpKind::Reverse(spatial_axes),
+                    vec![k.id],
                     k.shape.clone(),
                     k.dtype,
                 );
+                let k_bwd = if groups == 1 {
+                    let mut perm: Vec<usize> = (0..d).collect();
+                    perm.push(d + 1);
+                    perm.push(d);
+                    let mut shape: Vec<usize> = k.shape[..d].to_vec();
+                    shape.push(co);
+                    shape.push(ci);
+                    self.emit(OpKind::Transpose(perm), vec![rev.id], shape, k.dtype)
+                } else {
+                    // rev: [K..., ci_g, G * co_g] -> [K..., ci_g, G, co_g] -> [K..., co_g, G, ci_g] -> [K..., co_g, C_in]
+                    let mut split_shape = k.shape[..d].to_vec();
+                    split_shape.extend_from_slice(&[ci_g, groups, co_g]);
+                    let split = self.reshape(&rev, split_shape);
+                    let mut perm: Vec<usize> = (0..d).collect();
+                    perm.extend_from_slice(&[d + 2, d + 1, d]);
+                    let mut tr_shape = k.shape[..d].to_vec();
+                    tr_shape.extend_from_slice(&[co_g, groups, ci_g]);
+                    let tr = self.emit(OpKind::Transpose(perm), vec![split.id], tr_shape, k.dtype);
+                    let mut final_shape = k.shape[..d].to_vec();
+                    final_shape.extend_from_slice(&[co_g, ci]);
+                    self.reshape(&tr, final_shape)
+                };
+                let dx_raw = self.emit(
+                    OpKind::Conv {
+                        stride: vec![1; d],
+                        pad: dx_pad,
+                        lhs_dilation: stride.clone(),
+                        rhs_dilation: vec![1; d],
+                        feature_group_count: groups,
+                    },
+                    vec![g_in.id, k_bwd.id],
+                    x.shape.clone(),
+                    bwd_out_dtype,
+                );
+                let dx = if dx_raw.dtype != x.dtype {
+                    self.convert(&dx_raw, x.dtype)
+                } else {
+                    dx_raw
+                };
+
+                // 2) Kernel gradient dk: contract over batch B with spatial rhs_dilation = stride.
+                let b = x.shape[0];
+                let xt = if groups == 1 {
+                    // [B, S..., C_in] -> [C_in, S..., B]
+                    let mut perm = vec![d + 1];
+                    perm.extend(1..=d);
+                    perm.push(0);
+                    let mut shape = vec![ci];
+                    shape.extend_from_slice(&x.shape[1..=d]);
+                    shape.push(b);
+                    self.emit(OpKind::Transpose(perm), vec![x.id], shape, x.dtype)
+                } else {
+                    // [B, S..., G, ci_g] -> [ci_g, S..., G, B] -> [ci_g, S..., G * B]
+                    let mut split_shape = vec![b];
+                    split_shape.extend_from_slice(&x.shape[1..=d]);
+                    split_shape.extend_from_slice(&[groups, ci_g]);
+                    let split = self.reshape(x, split_shape);
+                    let mut perm = vec![d + 2];
+                    perm.extend(1..=d);
+                    perm.push(d + 1);
+                    perm.push(0);
+                    let mut tr_shape = vec![ci_g];
+                    tr_shape.extend_from_slice(&x.shape[1..=d]);
+                    tr_shape.extend_from_slice(&[groups, b]);
+                    let tr = self.emit(OpKind::Transpose(perm), vec![split.id], tr_shape, x.dtype);
+                    let mut final_shape = vec![ci_g];
+                    final_shape.extend_from_slice(&x.shape[1..=d]);
+                    final_shape.push(groups * b);
+                    self.reshape(&tr, final_shape)
+                };
+                // gt: [B, O..., C_out] -> [O..., B, C_out]
+                let mut g_perm: Vec<usize> = (1..=d).collect();
+                g_perm.push(0);
+                g_perm.push(d + 1);
+                let mut gt_shape: Vec<usize> = g_in.shape[1..=d].to_vec();
+                gt_shape.push(b);
+                gt_shape.push(co);
+                let gt = self.emit(OpKind::Transpose(g_perm), vec![g_in.id], gt_shape, g_in.dtype);
+
+                let mut dkt_shape = vec![ci_g];
+                dkt_shape.extend_from_slice(&k.shape[..d]);
+                dkt_shape.push(co);
+                let dkt = self.emit(
+                    OpKind::Conv {
+                        stride: vec![1; d],
+                        pad: dk_pad,
+                        lhs_dilation: vec![1; d],
+                        rhs_dilation: stride.clone(),
+                        feature_group_count: groups,
+                    },
+                    vec![xt.id, gt.id],
+                    dkt_shape,
+                    bwd_out_dtype,
+                );
+                // dkt: [ci_g, K..., C_out] -> [K..., ci_g, C_out]
+                let mut dk_perm: Vec<usize> = (1..=d).collect();
+                dk_perm.push(0);
+                dk_perm.push(d + 1);
+                let dk_raw = self.emit(
+                    OpKind::Transpose(dk_perm),
+                    vec![dkt.id],
+                    k.shape.clone(),
+                    bwd_out_dtype,
+                );
+                let dk = if dk_raw.dtype != k.dtype {
+                    self.convert(&dk_raw, k.dtype)
+                } else {
+                    dk_raw
+                };
                 Ok(vec![(x.id, dx), (k.id, dk)])
             }
-            OpKind::DynUpdateSlice => Err(Error::msg(
-                "differentiating through dynamic_update_slice isn't supported yet",
-            )),
+            OpKind::DynUpdateSlice => {
+                // out = dynamic_update_slice(base, update, idx0, idx1, ...)
+                // Supported when updating a leading-axis slice of length 1 at idx0 with zero trailing offsets.
+                let base = &ins[0];
+                let update = &ins[1];
+                let idx0 = &ins[2];
+                if update.shape.is_empty() || update.shape[0] != 1 {
+                    return Err(Error::msg(
+                        "differentiating through multi-row dynamic_update_slice isn't supported yet",
+                    ));
+                }
+                let zero_upd = self.zeros_like(update);
+                let mut dus_inputs = vec![g.id, zero_upd.id];
+                dus_inputs.extend(ins[2..].iter().map(|v| v.id));
+                let d_base = self.emit(
+                    OpKind::DynUpdateSlice,
+                    dus_inputs,
+                    base.shape.clone(),
+                    base.dtype,
+                );
+                let idx0_i64 = self.convert(idx0, Dtype::I64);
+                let idx0_1d = self.reshape(&idx0_i64, vec![1]);
+                let d_update = self.emit(
+                    OpKind::Gather(1),
+                    vec![g.id, idx0_1d.id],
+                    update.shape.clone(),
+                    update.dtype,
+                );
+                Ok(vec![(base.id, d_base), (update.id, d_update)])
+            }
             OpKind::Ewise(name) => match name.as_str() {
                 "add" => Ok(vec![(ins[0].id, g.clone()), (ins[1].id, g.clone())]),
                 "subtract" => {

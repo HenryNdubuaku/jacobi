@@ -116,11 +116,81 @@ impl Embedding {
     }
 }
 
-/// 2D convolution layer (`NHWC` / `HWC` layout, kernel `[KH, KW, C_in, C_out]`).
+/// 1D convolution layer (`NLC` / `LC` layout, kernel `[KL, C_in / groups, C_out]`).
+///
+/// Supports standard, grouped (`.groups(g)`), and depthwise (`Conv1d::depthwise(...)`) convolutions.
+#[module]
+#[derive(Debug)]
+pub struct Conv1d {
+    pub kernel: Tensor,
+    pub bias: Tensor,
+    pub stride: usize,
+    pub pad: (i64, i64),
+    pub groups: usize,
+}
+
+impl Conv1d {
+    pub fn new(in_channels: usize, out_channels: usize, kernel_size: usize) -> Self {
+        with_default_rng(|rng| Self::with_rng_grouped(rng, in_channels, out_channels, kernel_size, 1))
+    }
+
+    pub fn grouped(
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: usize,
+        groups: usize,
+    ) -> Self {
+        with_default_rng(|rng| {
+            Self::with_rng_grouped(rng, in_channels, out_channels, kernel_size, groups)
+        })
+    }
+
+    pub fn depthwise(channels: usize, kernel_size: usize) -> Self {
+        Self::grouped(channels, channels, kernel_size, channels)
+    }
+
+    pub fn with_rng_grouped(
+        rng: &mut InitRng,
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: usize,
+        groups: usize,
+    ) -> Self {
+        let p = ((kernel_size.saturating_sub(1)) / 2) as i64;
+        let ci_g = in_channels / groups.max(1);
+        let fan_in = kernel_size * ci_g;
+        let kernel = rng
+            .glorot_uniform(fan_in, out_channels)
+            .reshape(&[kernel_size, ci_g, out_channels]);
+        Self {
+            kernel,
+            bias: Tensor::zeros(&[out_channels]),
+            stride: 1,
+            pad: (p, p),
+            groups,
+        }
+    }
+
+    pub fn stride(mut self, s: usize) -> Self {
+        self.stride = s;
+        self
+    }
+
+    pub fn padding(mut self, p: i64) -> Self {
+        self.pad = (p, p);
+        self
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        x.conv1d_grouped(&self.kernel, self.stride, self.pad, self.groups) + &self.bias
+    }
+}
+
+/// 2D convolution layer (`NHWC` / `HWC` layout, kernel `[KH, KW, C_in / groups, C_out]`).
 ///
 /// Constructor follows PyTorch argument order: `Conv2d::new(in_channels, out_channels, kernel_size)`.
-/// Defaults to `stride = 1` and symmetric same-padding `(kernel_size - 1) / 2`.
-/// Customize with `.stride(s)`, `.stride_2d([sh, sw])`, `.padding(p)`, or `.padding_2d(...)`.
+/// Defaults to `stride = 1`, `groups = 1`, and symmetric same-padding `(kernel_size - 1) / 2`.
+/// Supports grouped (`Conv2d::grouped`) and depthwise (`Conv2d::depthwise`) convolutions.
 #[module]
 #[derive(Debug)]
 pub struct Conv2d {
@@ -128,17 +198,43 @@ pub struct Conv2d {
     pub bias: Tensor,
     pub stride: [usize; 2],
     pub pad: [(i64, i64); 2],
+    pub groups: usize,
 }
 
 impl Conv2d {
     /// Create a square `kernel_size x kernel_size` Conv2d (`in_channels -> out_channels`).
     pub fn new(in_channels: usize, out_channels: usize, kernel_size: usize) -> Self {
-        with_default_rng(|rng| Self::with_rng(rng, in_channels, out_channels, [kernel_size, kernel_size]))
+        with_default_rng(|rng| {
+            Self::with_rng_grouped(rng, in_channels, out_channels, [kernel_size, kernel_size], 1)
+        })
+    }
+
+    /// Create a grouped `kernel_size x kernel_size` Conv2d.
+    pub fn grouped(
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: usize,
+        groups: usize,
+    ) -> Self {
+        with_default_rng(|rng| {
+            Self::with_rng_grouped(
+                rng,
+                in_channels,
+                out_channels,
+                [kernel_size, kernel_size],
+                groups,
+            )
+        })
+    }
+
+    /// Create a depthwise `kernel_size x kernel_size` Conv2d (`groups = channels`).
+    pub fn depthwise(channels: usize, kernel_size: usize) -> Self {
+        Self::grouped(channels, channels, kernel_size, channels)
     }
 
     /// Create a non-square `[kh, kw]` Conv2d (`in_channels -> out_channels`).
     pub fn new_2d(in_channels: usize, out_channels: usize, kernel_size: [usize; 2]) -> Self {
-        with_default_rng(|rng| Self::with_rng(rng, in_channels, out_channels, kernel_size))
+        with_default_rng(|rng| Self::with_rng_grouped(rng, in_channels, out_channels, kernel_size, 1))
     }
 
     pub fn with_rng(
@@ -147,17 +243,29 @@ impl Conv2d {
         out_channels: usize,
         kernel_size: [usize; 2],
     ) -> Self {
+        Self::with_rng_grouped(rng, in_channels, out_channels, kernel_size, 1)
+    }
+
+    pub fn with_rng_grouped(
+        rng: &mut InitRng,
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: [usize; 2],
+        groups: usize,
+    ) -> Self {
         let ph = ((kernel_size[0].saturating_sub(1)) / 2) as i64;
         let pw = ((kernel_size[1].saturating_sub(1)) / 2) as i64;
-        let fan_in = kernel_size[0] * kernel_size[1] * in_channels;
+        let ci_g = in_channels / groups.max(1);
+        let fan_in = kernel_size[0] * kernel_size[1] * ci_g;
         let kernel = rng
             .glorot_uniform(fan_in, out_channels)
-            .reshape(&[kernel_size[0], kernel_size[1], in_channels, out_channels]);
+            .reshape(&[kernel_size[0], kernel_size[1], ci_g, out_channels]);
         Self {
             kernel,
             bias: Tensor::zeros(&[out_channels]),
             stride: [1, 1],
             pad: [(ph, ph), (pw, pw)],
+            groups,
         }
     }
 
@@ -182,7 +290,271 @@ impl Conv2d {
     }
 
     pub fn forward(&self, x: &Tensor) -> Tensor {
-        x.conv2d(&self.kernel, self.stride, self.pad) + &self.bias
+        x.conv2d_grouped(&self.kernel, self.stride, self.pad, self.groups) + &self.bias
+    }
+}
+
+/// 3D convolution layer (`NDHWC` / `DHWC` layout, kernel `[KD, KH, KW, C_in / groups, C_out]`).
+#[module]
+#[derive(Debug)]
+pub struct Conv3d {
+    pub kernel: Tensor,
+    pub bias: Tensor,
+    pub stride: [usize; 3],
+    pub pad: [(i64, i64); 3],
+    pub groups: usize,
+}
+
+impl Conv3d {
+    pub fn new(in_channels: usize, out_channels: usize, kernel_size: usize) -> Self {
+        with_default_rng(|rng| {
+            Self::with_rng_grouped(
+                rng,
+                in_channels,
+                out_channels,
+                [kernel_size, kernel_size, kernel_size],
+                1,
+            )
+        })
+    }
+
+    pub fn grouped(
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: usize,
+        groups: usize,
+    ) -> Self {
+        with_default_rng(|rng| {
+            Self::with_rng_grouped(
+                rng,
+                in_channels,
+                out_channels,
+                [kernel_size, kernel_size, kernel_size],
+                groups,
+            )
+        })
+    }
+
+    pub fn depthwise(channels: usize, kernel_size: usize) -> Self {
+        Self::grouped(channels, channels, kernel_size, channels)
+    }
+
+    pub fn with_rng_grouped(
+        rng: &mut InitRng,
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: [usize; 3],
+        groups: usize,
+    ) -> Self {
+        let pd = ((kernel_size[0].saturating_sub(1)) / 2) as i64;
+        let ph = ((kernel_size[1].saturating_sub(1)) / 2) as i64;
+        let pw = ((kernel_size[2].saturating_sub(1)) / 2) as i64;
+        let ci_g = in_channels / groups.max(1);
+        let fan_in = kernel_size[0] * kernel_size[1] * kernel_size[2] * ci_g;
+        let kernel = rng.glorot_uniform(fan_in, out_channels).reshape(&[
+            kernel_size[0],
+            kernel_size[1],
+            kernel_size[2],
+            ci_g,
+            out_channels,
+        ]);
+        Self {
+            kernel,
+            bias: Tensor::zeros(&[out_channels]),
+            stride: [1, 1, 1],
+            pad: [(pd, pd), (ph, ph), (pw, pw)],
+            groups,
+        }
+    }
+
+    pub fn stride(mut self, s: usize) -> Self {
+        self.stride = [s, s, s];
+        self
+    }
+
+    pub fn stride_3d(mut self, stride: [usize; 3]) -> Self {
+        self.stride = stride;
+        self
+    }
+
+    pub fn padding(mut self, p: i64) -> Self {
+        self.pad = [(p, p), (p, p), (p, p)];
+        self
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        x.conv3d_grouped(&self.kernel, self.stride, self.pad, self.groups) + &self.bias
+    }
+}
+
+/// Updated running mean and variance produced by [`BatchNorm2d::forward_train`].
+#[module]
+#[derive(Debug)]
+pub struct BatchNormStats {
+    pub running_mean: Tensor,
+    pub running_var: Tensor,
+}
+
+/// 2D Batch Normalization (`NHWC` layout) with functional running-statistic updates.
+///
+/// Computes batch mean/variance over `[N, H, W]` in `f32` automatically when given low-precision
+/// inputs. Running stats are always detached so optimizer updates never corrupt them.
+#[module]
+#[derive(Debug)]
+pub struct BatchNorm2d {
+    pub weight: Tensor,
+    pub bias: Tensor,
+    pub running_mean: Tensor,
+    pub running_var: Tensor,
+    pub momentum: f64,
+    pub eps: f64,
+}
+
+impl BatchNorm2d {
+    pub fn new(num_features: usize) -> Self {
+        Self {
+            weight: Tensor::ones(&[num_features]),
+            bias: Tensor::zeros(&[num_features]),
+            running_mean: Tensor::zeros(&[num_features]),
+            running_var: Tensor::ones(&[num_features]),
+            momentum: 0.1,
+            eps: 1e-5,
+        }
+    }
+
+    pub fn momentum(mut self, momentum: f64) -> Self {
+        self.momentum = momentum;
+        self
+    }
+
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    /// Functional training forward pass returning `(normalized_output, updated_running_stats)`.
+    pub fn forward_train(&self, x: &Tensor) -> (Tensor, BatchNormStats) {
+        let orig_dtype = x.dtype();
+        let x32 = if orig_dtype.is_low_precision() {
+            x.to_f32()
+        } else {
+            x.clone()
+        };
+        let w32 = if self.weight.dtype().is_low_precision() {
+            self.weight.to_f32()
+        } else {
+            self.weight.clone()
+        };
+        let b32 = if self.bias.dtype().is_low_precision() {
+            self.bias.to_f32()
+        } else {
+            self.bias.clone()
+        };
+        let rm32 = if self.running_mean.dtype().is_low_precision() {
+            self.running_mean.to_f32()
+        } else {
+            self.running_mean.clone()
+        };
+        let rv32 = if self.running_var.dtype().is_low_precision() {
+            self.running_var.to_f32()
+        } else {
+            self.running_var.clone()
+        };
+
+        let mean = x32.mean_axes(&[0, 1, 2]);
+        let diff = &x32 - &mean;
+        let var = (&diff * &diff).mean_axes(&[0, 1, 2]);
+        let norm = diff * (&var + self.eps).rsqrt();
+        let out = norm * w32 + b32;
+        let out = if orig_dtype.is_low_precision() {
+            out.to_dtype(orig_dtype)
+        } else {
+            out
+        };
+
+        let m = self.momentum;
+        let next_rm = ((&rm32 * (1.0 - m)) + (&mean * m)).detach();
+        let next_rv = ((&rv32 * (1.0 - m)) + (&var * m)).detach();
+        let next_rm = if self.running_mean.dtype() != next_rm.dtype() {
+            next_rm.to_dtype(self.running_mean.dtype())
+        } else {
+            next_rm
+        };
+        let next_rv = if self.running_var.dtype() != next_rv.dtype() {
+            next_rv.to_dtype(self.running_var.dtype())
+        } else {
+            next_rv
+        };
+        (
+            out,
+            BatchNormStats {
+                running_mean: next_rm,
+                running_var: next_rv,
+            },
+        )
+    }
+
+    /// Inference forward pass using stored `running_mean` and `running_var`.
+    pub fn forward_eval(&self, x: &Tensor) -> Tensor {
+        let orig_dtype = x.dtype();
+        let x32 = if orig_dtype.is_low_precision() {
+            x.to_f32()
+        } else {
+            x.clone()
+        };
+        let w32 = if self.weight.dtype().is_low_precision() {
+            self.weight.to_f32()
+        } else {
+            self.weight.clone()
+        };
+        let b32 = if self.bias.dtype().is_low_precision() {
+            self.bias.to_f32()
+        } else {
+            self.bias.clone()
+        };
+        let rm32 = if self.running_mean.dtype().is_low_precision() {
+            self.running_mean.to_f32()
+        } else {
+            self.running_mean.clone()
+        };
+        let rv32 = if self.running_var.dtype().is_low_precision() {
+            self.running_var.to_f32()
+        } else {
+            self.running_var.clone()
+        };
+        let out = (x32 - rm32) * (rv32 + self.eps).rsqrt() * w32 + b32;
+        if orig_dtype.is_low_precision() {
+            out.to_dtype(orig_dtype)
+        } else {
+            out
+        }
+    }
+
+    /// Apply updated running statistics produced by [`Self::forward_train`].
+    pub fn apply_stats(&mut self, stats: BatchNormStats) {
+        self.running_mean = stats.running_mean;
+        self.running_var = stats.running_var;
+    }
+
+    /// Functional forward pass selecting batch stats (`training = true`) or running stats (`false`).
+    pub fn forward(&self, x: &Tensor, training: bool) -> Tensor {
+        if training {
+            self.forward_train(x).0
+        } else {
+            self.forward_eval(x)
+        }
+    }
+
+    /// Mutable convenience forward pass that updates `running_mean` and `running_var` in place
+    /// when `training == true`.
+    pub fn forward_mut(&mut self, x: &Tensor, training: bool) -> Tensor {
+        if training {
+            let (out, stats) = self.forward_train(x);
+            self.apply_stats(stats);
+            out
+        } else {
+            self.forward_eval(x)
+        }
     }
 }
 

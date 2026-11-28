@@ -175,15 +175,25 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
             pad,
             lhs_dilation,
             rhs_dilation,
-        } => format!(
-            "stablehlo.convolution({}, {}) dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f], window = {{stride = [{sh}, {sw}], pad = [[{ph0}, {ph1}], [{pw0}, {pw1}]], lhs_dilate = [{ldh}, {ldw}], rhs_dilate = [{rdh}, {rdw}]}} {{batch_group_count = 1 : i64, feature_group_count = 1 : i64}} : ({}, {}) -> {}",
-            arg(0), arg(1), t(0), t(1), out,
-            sh = stride[0], sw = stride[1],
-            ph0 = pad[0].0, ph1 = pad[0].1,
-            pw0 = pad[1].0, pw1 = pad[1].1,
-            ldh = lhs_dilation[0], ldw = lhs_dilation[1],
-            rdh = rhs_dilation[0], rdw = rhs_dilation[1],
-        ),
+            feature_group_count,
+        } => {
+            let spatial_axes: Vec<usize> = (0..stride.len()).collect();
+            let sp = join_usize(&spatial_axes);
+            let pad_pairs: Vec<String> = pad.iter().map(|(lo, hi)| format!("[{}, {}]", lo, hi)).collect();
+            format!(
+                "stablehlo.convolution({}, {}) dim_numbers = [b, {sp}, f]x[{sp}, i, o]->[b, {sp}, f], window = {{stride = [{}], pad = [{}], lhs_dilate = [{}], rhs_dilate = [{}]}} {{batch_group_count = 1 : i64, feature_group_count = {} : i64}} : ({}, {}) -> {}",
+                arg(0),
+                arg(1),
+                join_usize(stride),
+                pad_pairs.join(", "),
+                join_usize(lhs_dilation),
+                join_usize(rhs_dilation),
+                feature_group_count,
+                t(0),
+                t(1),
+                out,
+            )
+        }
         OpKind::Pad { low, high, interior } => format!(
             "stablehlo.pad {}, {}, low = [{}], high = [{}], interior = [{}] : ({}, {}) -> {}",
             arg(0), arg(1), join_i64(low), join_i64(high), join_i64(interior), t(0), t(1), out
@@ -211,7 +221,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
 }
 
 fn write_while(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
-    let OpKind::While { iter_args, results, body, limit, cond } = &nodes[id].kind else {
+    let OpKind::While { iter_args, results, body, limit, cond, .. } = &nodes[id].kind else {
         unreachable!()
     };
     let ind = " ".repeat(indent);
@@ -414,6 +424,17 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
 }
 
 pub fn build_module(nodes: &[Node], params: &[usize], outputs: &[Val]) -> String {
+    build_module_with_aliasing(nodes, params, outputs, &[])
+}
+
+/// Emit a StableHLO MLIR module with optional PJRT buffer donation (`tf.aliasing_output`)
+/// annotations on `(param_index, output_index)` pairs.
+pub fn build_module_with_aliasing(
+    nodes: &[Node],
+    params: &[usize],
+    outputs: &[Val],
+    aliases: &[(usize, usize)],
+) -> String {
     let types: Vec<String> = outputs.iter().map(|v| tensor_type(&v.shape, v.dtype)).collect();
     let names: Vec<String> = outputs.iter().map(|v| val_name(v.id, nodes)).collect();
     let signature = if types.is_empty() {
@@ -428,7 +449,15 @@ pub fn build_module(nodes: &[Node], params: &[usize], outputs: &[Val]) -> String
     };
     let params_str: Vec<String> = params
         .iter()
-        .map(|&id| format!("%{}: {}", id, tensor_type(&nodes[id].shape, nodes[id].dtype)))
+        .enumerate()
+        .map(|(p_idx, &id)| {
+            let ty = tensor_type(&nodes[id].shape, nodes[id].dtype);
+            if let Some(&(_, out_idx)) = aliases.iter().find(|&&(pi, _)| pi == p_idx) {
+                format!("%{}: {} {{tf.aliasing_output = {} : i32}}", id, ty, out_idx)
+            } else {
+                format!("%{}: {}", id, ty)
+            }
+        })
         .collect();
 
     let mut claimed = HashSet::new();

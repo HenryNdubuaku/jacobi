@@ -2,7 +2,21 @@
 
 Jacobi supports native XLA and GPU low-precision dtypes including `Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, and `Dtype::F4E2M1FN`.
 
-## BF16 and FP16 Training
+## Autocast (`jit_autocast` and `with_autocast`)
+
+Wrap a compiled training step with `jit_autocast(Dtype::BF16, ...)` (or `.autocast(Dtype::F16)`) to automatically cast `f32` inputs of matrix multiplications, `einsum`, and convolutions to `bf16` or `f16` with `f32` accumulation while keeping model weights, reductions, norms, and losses in `f32`.
+
+```rust
+let train_step = jit_autocast(Dtype::BF16, move |(mut m, mut o): (MyNet, AdamW<MyNet>)| {
+    let (loss, grads) = value_and_grad(|p| nn::mse_loss(&p.forward(&x), &y), &m);
+    o.step(&mut m, &grads);
+    (m, o, loss)
+});
+```
+
+You can also enable autocast inside any closure with `with_autocast(Dtype::BF16, || ...)`.
+
+## Manual BF16 and FP16 Casting
 
 A common, rock-solid pattern is to keep master weights and optimizer moments in `f32`, cast the model to `bf16` inside the compiled step, and let XLA fuse the entire forward and backward pass.
 

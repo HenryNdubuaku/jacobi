@@ -895,36 +895,55 @@ fn build_onnx_model(
                 pad,
                 lhs_dilation,
                 rhs_dilation,
+                feature_group_count,
             } => {
-                if *lhs_dilation != [1, 1] {
+                if lhs_dilation.iter().any(|&v| v != 1) {
                     return Err(Error::msg(
-                        "ONNX export does not support transposed conv (lhs_dilation != [1, 1])",
+                        "ONNX export does not support transposed conv (lhs_dilation != 1)",
                     ));
                 }
-                let x_nchw = b.emit_transpose(arg(0), &[0, 3, 1, 2]);
-                let k_oihw = b.emit_transpose(arg(1), &[3, 2, 0, 1]);
-                let y_nchw = b.tmp("conv");
+                let d = stride.len();
+                // N..C -> NC..  and  K..IO -> OIK..
+                let mut to_ncx = vec![0, d + 1];
+                to_ncx.extend(1..=d);
+                let mut k_to_oik = vec![d + 1, d];
+                k_to_oik.extend(0..d);
+                let mut back_nxc = vec![0];
+                back_nxc.extend(2..d + 2);
+                back_nxc.push(1);
+
+                let x_ncx = b.emit_transpose(arg(0), &to_ncx);
+                let k_oik = b.emit_transpose(arg(1), &k_to_oik);
+                let y_ncx = b.tmp("conv");
+                let mut onnx_pads = Vec::with_capacity(d * 2);
+                for &(lo, _) in pad {
+                    onnx_pads.push(lo);
+                }
+                for &(_, hi) in pad {
+                    onnx_pads.push(hi);
+                }
                 b.emit_node(
                     "Conv",
-                    vec![x_nchw, k_oihw],
-                    y_nchw.clone(),
+                    vec![x_ncx, k_oik],
+                    y_ncx.clone(),
                     vec![
-                        ("strides", AttrVal::Ints(vec![stride[0] as i64, stride[1] as i64])),
                         (
-                            "pads",
-                            AttrVal::Ints(vec![pad[0].0, pad[1].0, pad[0].1, pad[1].1]),
+                            "strides",
+                            AttrVal::Ints(stride.iter().map(|&s| s as i64).collect()),
                         ),
+                        ("pads", AttrVal::Ints(onnx_pads)),
                         (
                             "dilations",
-                            AttrVal::Ints(vec![rhs_dilation[0] as i64, rhs_dilation[1] as i64]),
+                            AttrVal::Ints(rhs_dilation.iter().map(|&r| r as i64).collect()),
                         ),
+                        ("group", AttrVal::Int(*feature_group_count as i64)),
                     ],
                 );
                 b.emit_node(
                     "Transpose",
-                    vec![y_nchw],
+                    vec![y_ncx],
                     out,
-                    vec![("perm", AttrVal::Ints(vec![0, 2, 3, 1]))],
+                    vec![("perm", AttrVal::Ints(back_nxc.iter().map(|&p| p as i64).collect()))],
                 );
             }
             OpKind::Pad { low, high, interior } => {

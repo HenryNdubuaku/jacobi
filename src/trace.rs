@@ -165,6 +165,34 @@ impl ActiveTrace {
 
 thread_local! {
     static ACTIVE_TRACE: RefCell<Option<ActiveTrace>> = const { RefCell::new(None) };
+    static AUTOCAST_DTYPE: RefCell<Option<Dtype>> = const { RefCell::new(None) };
+}
+
+/// Return the currently active mixed-precision autocast dtype (`Some(Dtype::BF16)` or `Some(Dtype::F16)`), if any.
+pub fn active_autocast() -> Option<Dtype> {
+    AUTOCAST_DTYPE.with(|cell| *cell.borrow())
+}
+
+struct AutocastGuard {
+    prev: Option<Dtype>,
+}
+
+impl Drop for AutocastGuard {
+    fn drop(&mut self) {
+        AUTOCAST_DTYPE.with(|cell| {
+            *cell.borrow_mut() = self.prev;
+        });
+    }
+}
+
+/// Run a closure under a mixed-precision autocast policy (`Dtype::BF16` or `Dtype::F16`).
+///
+/// Compute-heavy ops (`matmul`, `conv1d`/`conv2d`/`conv3d`, `einsum`) cast `f32` inputs to
+/// `dtype` with `f32` accumulation while keeping parameters, reductions, norms, and losses in `f32`.
+pub fn with_autocast<R>(dtype: Dtype, f: impl FnOnce() -> R) -> R {
+    let prev = AUTOCAST_DTYPE.with(|cell| cell.borrow_mut().replace(dtype));
+    let _guard = AutocastGuard { prev };
+    f()
 }
 
 pub fn is_tracing() -> bool {

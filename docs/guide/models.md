@@ -30,7 +30,8 @@ Every `#[module]` gains helper methods out of the box.
 | Layer or function | Usage |
 | --- | --- |
 | `Linear` | `Linear::new(in_features, out_features)` |
-| `Conv2d` | `Conv2d::new(in_ch, out_ch, kernel).stride(2).padding(1)` (`NHWC` layout) |
+| `Conv1d` / `Conv2d` / `Conv3d` | `Conv2d::new(in_ch, out_ch, k).stride(2)`, `Conv2d::grouped(...)`, `Conv2d::depthwise(ch, k)` |
+| `BatchNorm2d` | `BatchNorm2d::new(channels)` with functional `forward_train`, `apply_stats`, and `forward_eval` |
 | `LayerNorm` / `RmsNorm` | `LayerNorm::new(dim)` / `RmsNorm::new(dim)` |
 | `Embedding` | `Embedding::new(vocab_size, embed_dim)` |
 | `Dropout` / `nn::dropout` | `nn::dropout(&x, 0.1)` |

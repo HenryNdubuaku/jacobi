@@ -17,6 +17,7 @@
 
 extern crate self as jacobi;
 
+pub mod einsum;
 pub mod emit;
 pub mod error;
 pub mod grad;
@@ -35,6 +36,7 @@ pub mod tensor;
 pub mod trace;
 pub mod transform;
 
+pub use einsum::einsum;
 pub use error::{Error, Result};
 pub use graph::Dtype;
 #[cfg(feature = "hf")]
@@ -44,14 +46,17 @@ pub use module::{leaves, module_map, module_zip_map, named_leaves, unflatten, Mo
 pub use rng::{manual_seed, rand, rand_uniform, randint, randn, randperm, set_seed};
 pub use runtime::{
     backend_name, default_engine, set_engine, use_backend, Backend, Engine, EngineConfig, HostData,
-    HostTensor,
+    HostTensor, Prefetcher,
 };
 pub use tensor::Tensor;
+pub use trace::with_autocast;
 pub use transform::{
-    eval, for_loop, grad, jacobian, jit, jit_on, value_and_grad, vmap, while_loop, JitFn,
+    eval, for_loop, grad, jacobian, jit, jit_autocast, jit_on, scan, value_and_grad, vmap,
+    while_loop, JitFn, PendingCall,
 };
 
 pub mod prelude {
+    pub use crate::einsum::einsum;
     pub use crate::error::{Error, Result};
     pub use crate::graph::Dtype;
     #[cfg(feature = "hf")]
@@ -59,13 +64,18 @@ pub mod prelude {
     #[cfg(feature = "hf")]
     pub use crate::io::text::Tokenizer;
     pub use crate::module::Module;
-    pub use crate::nn::{self, Conv2d, Dropout, Embedding, LayerNorm, Linear, RmsNorm};
+    pub use crate::nn::{
+        self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, Dropout, Embedding, LayerNorm,
+        Linear, RmsNorm,
+    };
     pub use crate::optim::{self, Adam, AdamW, Sgd};
     pub use crate::rng::{manual_seed, rand, rand_uniform, randint, randn, randperm, set_seed};
-    pub use crate::runtime::{backend_name, use_backend, Backend, HostTensor};
+    pub use crate::runtime::{backend_name, use_backend, Backend, HostTensor, Prefetcher};
     pub use crate::tensor::Tensor;
+    pub use crate::trace::with_autocast;
     pub use crate::transform::{
-        eval, for_loop, grad, jacobian, jit, value_and_grad, vmap, while_loop, JitFn,
+        eval, for_loop, grad, jacobian, jit, jit_autocast, scan, value_and_grad, vmap, while_loop,
+        JitFn, PendingCall,
     };
     pub use jacobi_macros::module;
 }
