@@ -56,7 +56,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
   Expose all addressable PJRT devices and add `psum`, `pmean`, and `all_gather` over PJRT without external NCCL bindings.
 - [x] **SPMD sharding (`Mesh`, `NamedSharding`, `shard_map`, AOT compile)**
   Enable FSDP, data-parallel `shard_map` with `axis_index` / `all_gather` / `pmean` / `psum`, multi-host barrier, and shape-spec pre-compilation (`JitFn::compile_for`).
-- [ ] **cuDNN FlashAttention and custom kernels (`nn`, `ffi_call`)**
+- [x] **cuDNN FlashAttention and custom kernels (`nn`, `ffi_call`)**
   Wire `PJRT_FFI_Extension` and `stablehlo.custom_call` (including `__cudnn$fmha` variable-length FlashAttention) so custom CUDA/PTX/C++ kernels run directly on the active device stream with zero host copies.
 - [ ] **DLPack interop (`from_dlpack`, `to_dlpack`)**
   Zero-copy GPU buffer sharing with PyTorch or other runtimes.

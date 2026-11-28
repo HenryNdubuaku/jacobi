@@ -2719,3 +2719,151 @@ fn dynamic_kv_cache_fixed_shape_jit_donation_and_gqa() -> Result<()> {
     assert_close(&streamed.to_vec_f32()?, &full.to_vec_f32()?, 1e-4);
     Ok(())
 }
+
+#[test]
+fn ffi_custom_call_and_flash_attention() {
+    let eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
+
+    // 1) Verify real XLA FFI custom kernel registration and zero-copy execution via PJRT_FFI_Extension.
+    unsafe extern "C" fn scale_plus_one_f32(
+        frame: *mut jacobi::XlaFfiCallFrame,
+    ) -> *mut std::ffi::c_void {
+        unsafe {
+            let f = &mut *frame;
+            if f.handle_metadata(0) {
+                return std::ptr::null_mut();
+            }
+            if f.args.size < 1 || f.rets.size < 1 {
+                return std::ptr::null_mut();
+            }
+            let in_buf = &*(*f.args.args as *const jacobi::XlaFfiBuffer);
+            let out_buf = &*(*f.rets.rets as *const jacobi::XlaFfiBuffer);
+            let n = in_buf.numel();
+            let src = std::slice::from_raw_parts(in_buf.data as *const f32, n);
+            let dst = std::slice::from_raw_parts_mut(out_buf.data as *mut f32, n);
+            for i in 0..n {
+                dst[i] = src[i] * 3.0 + 1.0;
+            }
+            std::ptr::null_mut()
+        }
+    }
+
+    if eng.has_ffi() {
+        register_ffi_handler("jacobi_test_scale_plus_one", scale_plus_one_f32)
+            .expect("register_ffi_handler");
+
+        // Forward + custom backward via ffi_call_with_vjp inside jit + value_and_grad!
+        let f = jit(|x: Tensor| {
+            let (loss, g) = value_and_grad(
+                |v: Tensor| {
+                    let y = ffi_call_with_vjp(
+                        &v,
+                        |a| {
+                            let sh = a.shape();
+                            let dt = a.dtype();
+                            let out =
+                                ffi_call_one("jacobi_test_scale_plus_one", &[&a], &sh, dt, "");
+                            (out, ())
+                        },
+                        |(), cot| &cot * &Tensor::scalar(3.0),
+                    );
+                    y.sum()
+                },
+                &x,
+            );
+            (loss, g)
+        });
+        let mlir = f
+            .compile_for(&Tensor::spec(&[4], Dtype::F32))
+            .expect("ffi mlir");
+        assert!(
+            mlir.contains("call_target_name = \"jacobi_test_scale_plus_one\""),
+            "MLIR:\n{mlir}"
+        );
+        assert!(mlir.contains("api_version = 4 : i32"), "MLIR:\n{mlir}");
+
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[4]);
+        let (loss, g) = f.call(x).expect("ffi execution");
+        // sum(3*x + 1) = (4 + 7 + 10 + 13) = 34.0; grad = [3, 3, 3, 3]
+        assert!((loss.item_f32().unwrap() - 34.0).abs() < 1e-4);
+        assert_eq!(g.to_vec_f32().unwrap(), vec![3.0, 3.0, 3.0, 3.0]);
+    }
+
+    // 2) Verify __cudnn$fmha MLIR emission.
+    let fmha_jit = jit(|(q, k, v): (Tensor, Tensor, Tensor)| {
+        nn::cudnn_fmha_custom_call(&q, &k, &v, true, 0.25)
+    });
+    let fmha_mlir = fmha_jit
+        .compile_for(&(
+            Tensor::spec(&[1, 2, 4, 16], Dtype::F16),
+            Tensor::spec(&[1, 2, 4, 16], Dtype::F16),
+            Tensor::spec(&[1, 2, 4, 16], Dtype::F16),
+        ))
+        .unwrap_or_else(|e| {
+            // CPU backend won't have a __cudnn$fmha kernel at compile time; verify MLIR via trace_export_mlir!
+            assert!(
+                e.to_string().contains("__cudnn$fmha") || e.to_string().contains("CustomCall"),
+                "unexpected error: {e}"
+            );
+            jacobi::io::export::trace_export_mlir(
+                &(),
+                &(
+                    Tensor::from_f32(&[0.0; 128], &[1, 2, 4, 16]).to_f16(),
+                    Tensor::from_f32(&[0.0; 128], &[1, 2, 4, 16]).to_f16(),
+                    Tensor::from_f32(&[0.0; 128], &[1, 2, 4, 16]).to_f16(),
+                ),
+                |_, (q, k, v)| nn::cudnn_fmha_custom_call(&q, &k, &v, true, 0.25),
+            )
+            .expect("trace_export_mlir __cudnn$fmha")
+        });
+    assert!(fmha_mlir.contains("__cudnn$fmha"), "{fmha_mlir}");
+
+    // 3) Verify nn::flash_attention (causal + GQA) and nn::flash_attention_varlen numerical parity + VJP.
+    manual_seed(77);
+    let q = Tensor::randn(&[2, 4, 5, 8]);
+    let k = Tensor::randn(&[2, 2, 5, 8]);
+    let v = Tensor::randn(&[2, 2, 5, 8]);
+    let k_rep = k.repeat_interleave(2, 1);
+    let v_rep = v.repeat_interleave(2, 1);
+
+    let fa = nn::flash_attention(&q, &k, &v, true, None);
+    let mask = nn::causal_mask(5).reshape(&[1, 1, 5, 5]);
+    let ref_sdpa = nn::scaled_dot_product_attention(&q, &k_rep, &v_rep, Some(&mask));
+    let fa_v = fa.to_vec_f32().unwrap();
+    let ref_v = ref_sdpa.to_vec_f32().unwrap();
+    for (a, b) in fa_v.iter().zip(&ref_v) {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "flash_attention GQA mismatch: {a} vs {b}"
+        );
+    }
+
+    // Variable-length attention: batch 0 has valid len 3, batch 1 has valid len 5.
+    let q_lens = Tensor::from_i32(&[3, 5], &[2]);
+    let kv_lens = Tensor::from_i32(&[3, 5], &[2]);
+    let (vl_out, vl_grad) = eval(|| {
+        let out = nn::flash_attention_varlen(&q, &k, &v, &q_lens, &kv_lens, true, None);
+        let g = grad(
+            |qi: Tensor| {
+                nn::flash_attention_varlen(&qi, &k, &v, &q_lens, &kv_lens, true, None).sum()
+            },
+            &q,
+        );
+        (out, g)
+    })
+    .expect("varlen flash_attention");
+    let vl_vals = vl_out.to_vec_f32().unwrap();
+    // Padded query positions (pos 3 and 4 of batch 0) must be exact 0.0!
+    for h in 0..4 {
+        for pos in 3..5 {
+            for d in 0..8 {
+                let idx = (h * 5 + pos) * 8 + d;
+                assert_eq!(
+                    vl_vals[idx], 0.0,
+                    "padded query not zero at h={h} pos={pos} d={d}"
+                );
+            }
+        }
+    }
+    assert_eq!(vl_grad.shape(), q.shape());
+}

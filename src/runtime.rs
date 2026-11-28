@@ -345,6 +345,42 @@ impl Engine {
         self.inner.client.borrow().num_devices()
     }
 
+    /// Return whether the loaded PJRT plugin supports `PJRT_FFI_Extension` custom kernel registration.
+    pub fn has_ffi(&self) -> bool {
+        self.inner.api.has_ffi_extension()
+    }
+
+    /// Register a typed XLA FFI handler (`XLA_FFI_Handler*`) on this engine's active platform
+    /// (`"Host"` for CPU, `"CUDA"` for CUDA, `"ROCM"` for ROCm).
+    pub fn register_ffi_handler(
+        &self,
+        target_name: &str,
+        handler: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        let platform = match self.inner.backend_name.as_str() {
+            "cpu" => "Host",
+            "cuda" => "CUDA",
+            "rocm" => "ROCM",
+            "tpu" => "TPU",
+            "metal" => "METAL",
+            other => other,
+        };
+        self.register_ffi_handler_for_platform(target_name, platform, handler, 0)
+    }
+
+    /// Register a typed XLA FFI handler for an explicit XLA platform name and trait bitmask.
+    pub fn register_ffi_handler_for_platform(
+        &self,
+        target_name: &str,
+        platform_name: &str,
+        handler: *mut std::ffi::c_void,
+        traits: u32,
+    ) -> Result<()> {
+        self.inner
+            .api
+            .register_ffi_handler(target_name, platform_name, handler, traits)
+    }
+
     pub fn compile(&self, mlir: &str) -> Result<Rc<LoadedExecutable>> {
         self.compile_with_options(mlir, 1, 1, false)
     }

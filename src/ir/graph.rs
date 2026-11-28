@@ -312,6 +312,14 @@ pub enum OpKind {
     ShardingConstraint {
         sharding: String,
     },
+    /// External FFI or vendor library custom call (`stablehlo.custom_call`).
+    CustomCall {
+        target: String,
+        backend_config: String,
+        api_version: i32,
+        has_side_effect: bool,
+        result_types: Vec<(Vec<usize>, Dtype)>,
+    },
     While {
         iter_args: Vec<usize>,
         results: Vec<usize>,
@@ -392,6 +400,7 @@ impl Graph {
                 | OpKind::AllGather { .. }
                 | OpKind::ReplicaId { .. }
                 | OpKind::ShardingConstraint { .. }
+                | OpKind::CustomCall { .. }
                 | OpKind::While { .. }
                 | OpKind::Sort { .. }
                 | OpKind::TopK { .. }

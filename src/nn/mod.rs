@@ -358,6 +358,219 @@ pub fn kv_cache_mask(max_seq_len: usize, step_len: usize, pos: &Tensor) -> Tenso
     k_pos.le(&q_pos).where_scalars(0.0, -1e9)
 }
 
+/// Emit an explicit NVIDIA cuDNN fused FlashAttention (`__cudnn$fmha`) `stablehlo.custom_call`.
+///
+/// Expects `q`, `k`, `v` in `[B, H, S, D]` layout (`F16` or `BF16` on CUDA GPUs with cuDNN 8.9+).
+/// Returns the attention output tensor `[B, H, S_q, D]`.
+pub fn cudnn_fmha_custom_call(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    causal: bool,
+    scale: f64,
+) -> Tensor {
+    let q_shape = q.shape();
+    let v_shape = v.shape();
+    if q_shape.len() != 4 || v_shape.len() != 4 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "cudnn_fmha_custom_call expects 4D [B, H, S, D] tensors, got q={:?}, v={:?}",
+            q_shape, v_shape
+        )));
+    }
+    let out_shape = [q_shape[0], q_shape[1], q_shape[2], v_shape[3]];
+    let mask_type = if causal { "CAUSAL" } else { "NO_MASK" };
+    let backend_config = format!(
+        "{{\"fmha_scale\":{},\"mask_type\":\"{}\",\"dropout_rate\":0.0}}",
+        scale, mask_type
+    );
+    let mut outs = crate::ffi::custom_call(
+        "__cudnn$fmha",
+        &[q, k, v],
+        &[(&out_shape, q.dtype())],
+        &backend_config,
+        2,
+        false,
+    );
+    outs.pop().unwrap_or_else(|| {
+        Tensor::from_error(crate::error::Error::msg(
+            "__cudnn$fmha custom_call returned no output",
+        ))
+    })
+}
+
+/// Fused FlashAttention over `[B, H_q, S_q, D]` queries and `[B, H_kv, S_kv, D]` keys/values
+/// (supports standard MHA, GQA, and MQA, causal masking, and custom scaling).
+///
+/// When running on CUDA with `JACOBI_CUDNN_FMHA=1` and `F16`/`BF16` inputs, lowers directly to
+/// NVIDIA cuDNN's `__cudnn$fmha` custom call with custom backward support. On CPU, Metal, TPU,
+/// `F32`, or default CUDA (where XLA:GPU's cuDNN fMHA rewriter also fuses automatically), runs
+/// exact GQA-aware scaled dot-product attention with `f32` softmax.
+pub fn flash_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    causal: bool,
+    scale: Option<f64>,
+) -> Tensor {
+    let q_shape = q.shape();
+    let k_shape = k.shape();
+    let v_shape = v.shape();
+    if q_shape.len() != 4 || k_shape.len() != 4 || v_shape.len() != 4 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "flash_attention expects 4D [B, H, S, D] tensors, got q={:?}, k={:?}, v={:?}",
+            q_shape, k_shape, v_shape
+        )));
+    }
+    let (b, h_q, s_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (h_kv, s_kv, d_v) = (k_shape[1], k_shape[2], v_shape[3]);
+    if h_kv == 0 || h_q % h_kv != 0 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "flash_attention query heads ({}) must be divisible by kv heads ({})",
+            h_q, h_kv
+        )));
+    }
+    let scale_val = scale.unwrap_or_else(|| 1.0 / (d as f64).sqrt());
+
+    let use_cudnn = std::env::var("JACOBI_CUDNN_FMHA").ok().as_deref() == Some("1")
+        && q.dtype().is_low_precision()
+        && crate::runtime::backend_name().ok().as_deref() == Some("cuda")
+        && h_q == h_kv;
+    if use_cudnn {
+        return cudnn_fmha_custom_call(q, k, v, causal, scale_val);
+    }
+
+    let orig_dtype = q.dtype();
+    let mask = if causal {
+        let q_pos = Tensor::arange(0.0, s_q as f64, 1.0).reshape(&[1, 1, s_q, 1]);
+        let k_pos = Tensor::arange(0.0, s_kv as f64, 1.0).reshape(&[1, 1, 1, s_kv]);
+        Some(k_pos.le(&q_pos).where_scalars(0.0, -1e9))
+    } else {
+        None
+    };
+
+    if h_q == h_kv {
+        let kt = k.permute(&[0, 1, 3, 2]);
+        let mut scores = if orig_dtype.is_low_precision() {
+            q.matmul_in(&kt, orig_dtype).to_f32() * scale_val
+        } else {
+            q.matmul(&kt) * scale_val
+        };
+        if let Some(m) = mask {
+            scores = scores + m;
+        }
+        let probs = scores.softmax();
+        if orig_dtype.is_low_precision() {
+            probs.to_dtype(orig_dtype).matmul_in(v, orig_dtype)
+        } else {
+            probs.matmul(v)
+        }
+    } else {
+        // Zero-copy GQA / MQA einsum without duplicating K/V memory.
+        let group = h_q / h_kv;
+        let q5 = q.reshape(&[b, h_kv, group, s_q, d]);
+        let mut scores = if orig_dtype.is_low_precision() {
+            Tensor::einsum_in("bhgqd,bhkd->bhgqk", &[&q5, k], orig_dtype).to_f32() * scale_val
+        } else {
+            Tensor::einsum("bhgqd,bhkd->bhgqk", &[&q5, k]) * scale_val
+        };
+        if let Some(m) = mask {
+            let m5 = m.reshape(&[1, 1, 1, s_q, s_kv]);
+            scores = scores + m5;
+        }
+        let probs = scores.softmax();
+        let out5 = if orig_dtype.is_low_precision() {
+            let p_lo = probs.to_dtype(orig_dtype);
+            Tensor::einsum_in("bhgqk,bhkd->bhgqd", &[&p_lo, v], orig_dtype)
+        } else {
+            Tensor::einsum("bhgqk,bhkd->bhgqd", &[&probs, v])
+        };
+        out5.reshape(&[b, h_q, s_q, d_v])
+    }
+}
+
+/// Variable-length FlashAttention over padded batches `[B, H, S, D]` with per-sequence valid
+/// lengths `q_seq_lens: [B]` and `kv_seq_lens: [B]` (`I32` or `I64`).
+///
+/// Masks out padded key positions (`k_pos >= kv_seq_lens[b]`), optionally applies causal masking,
+/// and zeros out padded query positions (`q_pos >= q_seq_lens[b]`).
+pub fn flash_attention_varlen(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    q_seq_lens: &Tensor,
+    kv_seq_lens: &Tensor,
+    causal: bool,
+    scale: Option<f64>,
+) -> Tensor {
+    let q_shape = q.shape();
+    let k_shape = k.shape();
+    let v_shape = v.shape();
+    if q_shape.len() != 4 || k_shape.len() != 4 || v_shape.len() != 4 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "flash_attention_varlen expects 4D [B, H, S, D] tensors, got q={:?}, k={:?}, v={:?}",
+            q_shape, k_shape, v_shape
+        )));
+    }
+    let (b, h_q, s_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (h_kv, s_kv, d_v) = (k_shape[1], k_shape[2], v_shape[3]);
+    if h_kv == 0 || h_q % h_kv != 0 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "flash_attention_varlen query heads ({}) must be divisible by kv heads ({})",
+            h_q, h_kv
+        )));
+    }
+    let scale_val = scale.unwrap_or_else(|| 1.0 / (d as f64).sqrt());
+    let orig_dtype = q.dtype();
+
+    let q_pos = Tensor::arange(0.0, s_q as f64, 1.0).reshape(&[1, 1, s_q, 1]);
+    let k_pos = Tensor::arange(0.0, s_kv as f64, 1.0).reshape(&[1, 1, 1, s_kv]);
+    let q_lim = q_seq_lens.to_f32().reshape(&[b, 1, 1, 1]);
+    let kv_lim = kv_seq_lens.to_f32().reshape(&[b, 1, 1, 1]);
+
+    let valid_q = q_pos.lt(&q_lim); // [B, 1, S_q, 1]
+    let valid_k = k_pos.lt(&kv_lim); // [B, 1, 1, S_kv]
+    let valid_pair = if causal {
+        valid_k.logical_and(&k_pos.le(&q_pos))
+    } else {
+        valid_k
+    };
+    let mask = valid_pair.where_scalars(0.0, -1e9);
+
+    let out = if h_q == h_kv {
+        let kt = k.permute(&[0, 1, 3, 2]);
+        let scores = if orig_dtype.is_low_precision() {
+            q.matmul_in(&kt, orig_dtype).to_f32() * scale_val + mask
+        } else {
+            q.matmul(&kt) * scale_val + mask
+        };
+        let probs = scores.softmax();
+        if orig_dtype.is_low_precision() {
+            probs.to_dtype(orig_dtype).matmul_in(v, orig_dtype)
+        } else {
+            probs.matmul(v)
+        }
+    } else {
+        let group = h_q / h_kv;
+        let q5 = q.reshape(&[b, h_kv, group, s_q, d]);
+        let scores = if orig_dtype.is_low_precision() {
+            Tensor::einsum_in("bhgqd,bhkd->bhgqk", &[&q5, k], orig_dtype).to_f32() * scale_val
+        } else {
+            Tensor::einsum("bhgqd,bhkd->bhgqk", &[&q5, k]) * scale_val
+        } + mask.reshape(&[b, 1, 1, s_q, s_kv]);
+        let probs = scores.softmax();
+        let out5 = if orig_dtype.is_low_precision() {
+            let p_lo = probs.to_dtype(orig_dtype);
+            Tensor::einsum_in("bhgqk,bhkd->bhgqd", &[&p_lo, v], orig_dtype)
+        } else {
+            Tensor::einsum("bhgqk,bhkd->bhgqd", &[&probs, v])
+        };
+        out5.reshape(&[b, h_q, s_q, d_v])
+    };
+    // Zero padded query positions so gradients and downstream layers ignore them cleanly.
+    let q_keep = valid_q.where_scalars(1.0, 0.0).to_dtype(orig_dtype);
+    out * q_keep
+}
+
 /// Per-tensor dynamically scaled FP8 (`f8E4M3FN`) matrix multiplication with `f32` accumulation.
 ///
 /// Scales `x` and `w` into the full `f8E4M3FN` dynamic range (`±448`), executes a native

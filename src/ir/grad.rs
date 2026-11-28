@@ -588,6 +588,10 @@ impl Graph {
             OpKind::While { .. } => Err(Error::msg(
                 "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",
             )),
+            OpKind::CustomCall { target, .. } => Err(Error::msg(format!(
+                "differentiating through custom_call '{}' requires wrapping with ffi_call_with_vjp or custom_vjp",
+                target
+            ))),
             OpKind::TopK { .. }
             | OpKind::Remat { .. }
             | OpKind::CustomVjp { .. }
@@ -819,6 +823,12 @@ impl Graph {
                         self.reshape(&dx_flat, x.shape.clone())
                     };
                     return Ok(vec![(x.id, dx)]);
+                }
+                if let OpKind::CustomCall { target, .. } = &self.nodes[parent_id].kind {
+                    return Err(Error::msg(format!(
+                        "differentiating through custom_call '{}' requires wrapping with ffi_call_with_vjp or custom_vjp",
+                        target
+                    )));
                 }
                 Err(Error::msg(
                     "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",

@@ -748,7 +748,8 @@ impl Graph {
             | OpKind::Sort { .. }
             | OpKind::SelectAndScatter { .. }
             | OpKind::Cholesky { .. }
-            | OpKind::TriangularSolve { .. } => {
+            | OpKind::TriangularSolve { .. }
+            | OpKind::CustomCall { .. } => {
                 if node.inputs.iter().any(|i| tan.contains_key(i)) {
                     Err(Error::msg(format!(
                         "jvp through {:?} isn't supported yet",

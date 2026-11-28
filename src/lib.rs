@@ -18,6 +18,7 @@ pub(crate) mod backend;
 pub(crate) mod ir;
 
 pub mod error;
+pub mod ffi;
 #[cfg(feature = "hf")]
 pub mod hub;
 pub mod io;
@@ -30,6 +31,10 @@ pub mod tensor;
 pub mod transform;
 
 pub use error::{Error, Result};
+pub use ffi::{
+    XlaFfiArgs, XlaFfiAttrs, XlaFfiBuffer, XlaFfiCallFrame, XlaFfiHandler, XlaFfiRets, custom_call,
+    ffi_call, ffi_call_one, ffi_call_with_vjp, register_ffi_handler,
+};
 pub use io::text::SentencePiece;
 #[cfg(feature = "hf")]
 pub use io::text::Tokenizer;
@@ -61,6 +66,9 @@ pub use transform::{
 
 pub mod prelude {
     pub use crate::error::{Error, Result};
+    pub use crate::ffi::{
+        custom_call, ffi_call, ffi_call_one, ffi_call_with_vjp, register_ffi_handler,
+    };
     #[cfg(feature = "hf")]
     pub use crate::hub;
     pub use crate::io::text::SentencePiece;

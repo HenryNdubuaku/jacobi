@@ -107,6 +107,29 @@ struct PJRT_Extension_Base {
     next: *mut PJRT_Extension_Base,
 }
 
+/// `PJRT_Extension_Type_FFI = 5` (OpenXLA `pjrt_c_api.h`).
+const PJRT_EXTENSION_TYPE_FFI: c_uint = 5;
+
+#[repr(C)]
+struct PJRT_FFI_Register_Handler_Args {
+    struct_size: usize,
+    target_name: *const c_char,
+    target_name_size: usize,
+    handler: *mut c_void,
+    platform_name: *const c_char,
+    platform_name_size: usize,
+    traits: c_uint,
+}
+
+#[repr(C)]
+struct PJRT_FFI_Extension {
+    base: PJRT_Extension_Base,
+    type_register: *const c_void,
+    user_data_add: *const c_void,
+    register_handler:
+        Option<unsafe extern "C" fn(*mut PJRT_FFI_Register_Handler_Args) -> *mut PJRT_Error>,
+}
+
 #[repr(C)]
 struct PJRT_Error {
     _opaque: [u8; 0],
@@ -635,6 +658,8 @@ const PJRT_DEVICE_DESC_PROC_ARGS_STRUCT_SIZE: usize =
 const PJRT_DEVICE_LOCAL_HW_ARGS_STRUCT_SIZE: usize =
     std::mem::offset_of!(PJRT_Device_LocalHardwareId_Args, local_hardware_id)
         + std::mem::size_of::<c_int>();
+const PJRT_FFI_REGISTER_HANDLER_ARGS_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_FFI_Register_Handler_Args, traits) + std::mem::size_of::<c_uint>();
 
 /// `PJRT_HostBufferSemantics::kImmutableUntilTransferCompletes`
 const HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES: c_uint = 1;
@@ -791,6 +816,65 @@ impl Api {
 
     pub fn version(&self) -> (i32, i32) {
         (self.major, self.minor)
+    }
+
+    fn find_extension(&self, ext_type: c_uint) -> Option<*const PJRT_Extension_Base> {
+        unsafe {
+            let mut cur = self.raw().extension_start as *const PJRT_Extension_Base;
+            let mut steps = 0;
+            while !cur.is_null() && steps < 128 {
+                if (*cur).type_ == ext_type {
+                    return Some(cur);
+                }
+                cur = (*cur).next as *const PJRT_Extension_Base;
+                steps += 1;
+            }
+            None
+        }
+    }
+
+    /// Return whether this PJRT plugin advertises `PJRT_FFI_Extension`.
+    pub fn has_ffi_extension(&self) -> bool {
+        self.find_extension(PJRT_EXTENSION_TYPE_FFI).is_some()
+    }
+
+    /// Register a typed XLA FFI handler (`XLA_FFI_Handler*`) via `PJRT_FFI_Extension`.
+    pub fn register_ffi_handler(
+        &self,
+        target_name: &str,
+        platform_name: &str,
+        handler: *mut c_void,
+        traits: u32,
+    ) -> Result<()> {
+        if handler.is_null() {
+            return Err(Error::msg("FFI handler pointer cannot be null"));
+        }
+        let ext_ptr = self
+            .find_extension(PJRT_EXTENSION_TYPE_FFI)
+            .ok_or_else(|| Error::msg("PJRT plugin does not expose PJRT_FFI_Extension"))?;
+        unsafe {
+            let ffi_ext = &*(ext_ptr as *const PJRT_FFI_Extension);
+            let min_size = std::mem::offset_of!(PJRT_FFI_Extension, register_handler)
+                + std::mem::size_of::<*const c_void>();
+            if ffi_ext.base.struct_size < min_size {
+                return Err(Error::msg(
+                    "PJRT plugin FFI extension version does not support register_handler",
+                ));
+            }
+            let reg_fn = ffi_ext
+                .register_handler
+                .ok_or_else(|| Error::msg("PJRT plugin FFI extension has null register_handler"))?;
+            let mut args = PJRT_FFI_Register_Handler_Args {
+                struct_size: PJRT_FFI_REGISTER_HANDLER_ARGS_STRUCT_SIZE,
+                target_name: target_name.as_ptr() as *const c_char,
+                target_name_size: target_name.len(),
+                handler,
+                platform_name: platform_name.as_ptr() as *const c_char,
+                platform_name_size: platform_name.len(),
+                traits: traits as c_uint,
+            };
+            self.check_err(reg_fn(&mut args))
+        }
     }
 
     #[inline]

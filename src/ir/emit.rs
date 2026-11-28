@@ -92,6 +92,7 @@ fn val_name(id: usize, nodes: &[Node]) -> String {
             let count = match &nodes[w].kind {
                 OpKind::While { iter_args, .. } => iter_args.len(),
                 OpKind::Case { result_types, .. } => result_types.len(),
+                OpKind::CustomCall { result_types, .. } => result_types.len(),
                 OpKind::Sort { num, .. } => *num,
                 OpKind::TopK { .. } => 2,
                 OpKind::Fft { kind, .. } => match kind {
@@ -142,7 +143,8 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
         | OpKind::ScatterSet
         | OpKind::ReduceWindow { .. }
         | OpKind::SelectAndScatter { .. }
-        | OpKind::AllReduce { .. } => unreachable!("handled by region writer"),
+        | OpKind::AllReduce { .. }
+        | OpKind::CustomCall { .. } => unreachable!("handled by region writer"),
         OpKind::AllGather {
             dim,
             replica_groups,
@@ -960,6 +962,65 @@ fn write_all_reduce(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     ));
 }
 
+fn write_custom_call(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
+    let OpKind::CustomCall {
+        target,
+        backend_config,
+        api_version,
+        has_side_effect,
+        result_types,
+    } = &nodes[id].kind
+    else {
+        unreachable!()
+    };
+    let ind = " ".repeat(indent);
+    let node = &nodes[id];
+    let args: Vec<String> = node.inputs.iter().map(|&i| val_name(i, nodes)).collect();
+    let in_tys: Vec<String> = node
+        .inputs
+        .iter()
+        .map(|&i| tensor_type(&nodes[i].shape, nodes[i].dtype))
+        .collect();
+    let out_tys: Vec<String> = result_types
+        .iter()
+        .map(|(sh, dt)| tensor_type(sh, *dt))
+        .collect();
+    let head = if out_tys.len() <= 1 {
+        format!("%{}", id)
+    } else {
+        format!("%{}:{}", id, out_tys.len())
+    };
+    let ret_sig = if out_tys.len() == 1 {
+        out_tys[0].clone()
+    } else {
+        format!("({})", out_tys.join(", "))
+    };
+    let bc_attr = if *api_version == 4 {
+        let trimmed = backend_config.trim();
+        if trimmed.is_empty() {
+            "backend_config = {}".to_string()
+        } else if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            format!("backend_config = {}", trimmed)
+        } else {
+            format!(
+                "backend_config = {{config = \"{}\"}}",
+                trimmed.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        }
+    } else {
+        format!(
+            "backend_config = \"{}\"",
+            backend_config.replace('\\', "\\\\").replace('"', "\\\"")
+        )
+    };
+    let escaped_target = target.replace('\\', "\\\\").replace('"', "\\\"");
+    s.push_str(&format!(
+        "{ind}{head} = \"stablehlo.custom_call\"({}) {{api_version = {api_version} : i32, {bc_attr}, call_target_name = \"{escaped_target}\", has_side_effect = {has_side_effect}}} : ({}) -> {ret_sig}\n",
+        args.join(", "),
+        in_tys.join(", ")
+    ));
+}
+
 fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
     for &id in ids {
         match &nodes[id].kind {
@@ -992,6 +1053,7 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
             OpKind::ReduceWindow { .. } => write_reduce_window(s, id, nodes, indent),
             OpKind::SelectAndScatter { .. } => write_select_and_scatter(s, id, nodes, indent),
             OpKind::AllReduce { .. } => write_all_reduce(s, id, nodes, indent),
+            OpKind::CustomCall { .. } => write_custom_call(s, id, nodes, indent),
             _ => {
                 s.push_str(&" ".repeat(indent));
                 s.push_str(&format!("%{} = {}\n", id, node_text(&nodes[id], nodes)));
