@@ -33,6 +33,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-jacobi-
 
+      - name: Check formatting and clippy lints
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Check workspace, examples, and minimal feature build
         run: |
           cargo check --workspace --all-targets

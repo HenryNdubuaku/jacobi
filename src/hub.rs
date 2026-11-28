@@ -28,21 +28,23 @@ pub fn download(repo_id: &str, filename: &str) -> Result<PathBuf> {
     api()?
         .model(repo_id.to_string())
         .get(filename)
-        .map_err(|e| Error::msg(format!("failed to download {}/{}: {}", repo_id, filename, e)))
+        .map_err(|e| {
+            Error::msg(format!(
+                "failed to download {}/{}: {}",
+                repo_id, filename, e
+            ))
+        })
 }
 
 /// Download a file from a specific branch/tag/commit of a Hugging Face model repo.
 pub fn download_revision(repo_id: &str, revision: &str, filename: &str) -> Result<PathBuf> {
     let repo = Repo::with_revision(repo_id.to_string(), RepoType::Model, revision.to_string());
-    api()?
-        .repo(repo)
-        .get(filename)
-        .map_err(|e| {
-            Error::msg(format!(
-                "failed to download {}@{}/{}: {}",
-                repo_id, revision, filename, e
-            ))
-        })
+    api()?.repo(repo).get(filename).map_err(|e| {
+        Error::msg(format!(
+            "failed to download {}@{}/{}: {}",
+            repo_id, revision, filename, e
+        ))
+    })
 }
 
 /// Download a file from a Hugging Face dataset repo (e.g. `.jsonl`, `.csv`, `.parquet`, `.txt`).
@@ -61,15 +63,12 @@ pub fn dataset_file(repo_id: &str, filename: &str) -> Result<PathBuf> {
 /// Download a file from a specific revision of a Hugging Face dataset repo.
 pub fn dataset_file_revision(repo_id: &str, revision: &str, filename: &str) -> Result<PathBuf> {
     let repo = Repo::with_revision(repo_id.to_string(), RepoType::Dataset, revision.to_string());
-    api()?
-        .repo(repo)
-        .get(filename)
-        .map_err(|e| {
-            Error::msg(format!(
-                "failed to download dataset file {}@{}/{}: {}",
-                repo_id, revision, filename, e
-            ))
-        })
+    api()?.repo(repo).get(filename).map_err(|e| {
+        Error::msg(format!(
+            "failed to download dataset file {}@{}/{}: {}",
+            repo_id, revision, filename, e
+        ))
+    })
 }
 
 /// Download and load `tokenizer.json` from a Hugging Face model repository.
@@ -233,7 +232,12 @@ impl Dataset {
     }
 
     /// Fetch a string column across `length` rows starting at `offset`.
-    pub fn column_strings(&self, column: &str, offset: usize, length: usize) -> Result<Vec<String>> {
+    pub fn column_strings(
+        &self,
+        column: &str,
+        offset: usize,
+        length: usize,
+    ) -> Result<Vec<String>> {
         let rows = self.rows(offset, length)?;
         let mut out = Vec::with_capacity(rows.len());
         for (i, row) in rows.iter().enumerate() {

@@ -9,11 +9,11 @@ use std::fs;
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::graph::{BVal, Dtype, Node, OpKind, Val};
-use crate::module::{leaves, named_leaves, unflatten, Module};
+use crate::ir::graph::{BVal, Dtype, Node, OpKind, Val};
+use crate::ir::trace::{with_active_trace, with_new_trace};
+use crate::module::{Module, leaves, named_leaves, unflatten};
 use crate::runtime::HostTensor;
 use crate::tensor::Tensor;
-use crate::trace::{with_active_trace, with_new_trace};
 
 /// Export a trained model's forward pass as a binary `.onnx` file (ONNX IR v9, Opset 18).
 pub fn export_onnx<P, I, O>(
@@ -353,7 +353,13 @@ impl OnnxBuilder {
         name
     }
 
-    fn add_init_raw(&mut self, name: String, shape: &[usize], dtype: Dtype, raw: Vec<u8>) -> Result<()> {
+    fn add_init_raw(
+        &mut self,
+        name: String,
+        shape: &[usize],
+        dtype: Dtype,
+        raw: Vec<u8>,
+    ) -> Result<()> {
         self.initializers.push(OnnxInit {
             name,
             dims: shape.iter().map(|&d| d as i64).collect(),
@@ -394,7 +400,12 @@ impl OnnxBuilder {
     fn emit_transpose(&mut self, input: String, perm: &[usize]) -> String {
         let out = self.tmp("tr");
         let p: Vec<i64> = perm.iter().map(|&d| d as i64).collect();
-        self.emit_node("Transpose", vec![input], out.clone(), vec![("perm", AttrVal::Ints(p))]);
+        self.emit_node(
+            "Transpose",
+            vec![input],
+            out.clone(),
+            vec![("perm", AttrVal::Ints(p))],
+        );
         out
     }
 
@@ -611,7 +622,7 @@ fn build_onnx_model(
                         return Err(Error::msg(format!(
                             "ONNX export does not support elementwise op '{}'",
                             other
-                        )))
+                        )));
                     }
                 };
                 b.emit_node(onnx_op, vec![arg(0), arg(1)], out, attrs);
@@ -649,7 +660,7 @@ fn build_onnx_model(
                             return Err(Error::msg(format!(
                                 "ONNX export does not support unary op '{}'",
                                 other
-                            )))
+                            )));
                         }
                     };
                     b.emit_node(onnx_op, vec![arg(0)], out, vec![]);
@@ -670,13 +681,16 @@ fn build_onnx_model(
             }
             OpKind::Transpose(perm) => {
                 let p: Vec<i64> = perm.iter().map(|&d| d as i64).collect();
-                b.emit_node("Transpose", vec![arg(0)], out, vec![("perm", AttrVal::Ints(p))]);
+                b.emit_node(
+                    "Transpose",
+                    vec![arg(0)],
+                    out,
+                    vec![("perm", AttrVal::Ints(p))],
+                );
             }
             OpKind::Broadcast(dims) => {
                 let in_node = &nodes[node.inputs[0]];
-                if in_node.shape == node.shape
-                    && dims.iter().enumerate().all(|(i, &d)| i == d)
-                {
+                if in_node.shape == node.shape && dims.iter().enumerate().all(|(i, &d)| i == d) {
                     b.emit_node("Identity", vec![arg(0)], out, vec![]);
                 } else {
                     let mut cur = arg(0);
@@ -786,7 +800,7 @@ fn build_onnx_model(
                         return Err(Error::msg(format!(
                             "ONNX export does not support reducer '{}'",
                             other
-                        )))
+                        )));
                     }
                 };
                 let axes_i64: Vec<i64> = axes.iter().map(|&a| a as i64).collect();
@@ -815,7 +829,7 @@ fn build_onnx_model(
                             return Err(Error::msg(format!(
                                 "ONNX export does not support compare '{}'",
                                 other
-                            )))
+                            )));
                         }
                     };
                     b.emit_node(onnx_op, vec![arg(0), arg(1)], out, vec![]);
@@ -826,14 +840,24 @@ fn build_onnx_model(
             }
             OpKind::Concat(axis) => {
                 let ins: Vec<String> = (0..node.inputs.len()).map(arg).collect();
-                b.emit_node("Concat", ins, out, vec![("axis", AttrVal::Int(*axis as i64))]);
+                b.emit_node(
+                    "Concat",
+                    ins,
+                    out,
+                    vec![("axis", AttrVal::Int(*axis as i64))],
+                );
             }
             OpKind::Slice(dim, start, limit) => {
                 let starts = b.add_init_i64(&[*start as i64]);
                 let ends = b.add_init_i64(&[*limit as i64]);
                 let axes = b.add_init_i64(&[*dim as i64]);
                 let steps = b.add_init_i64(&[1]);
-                b.emit_node("Slice", vec![arg(0), starts, ends, axes, steps], out, vec![]);
+                b.emit_node(
+                    "Slice",
+                    vec![arg(0), starts, ends, axes, steps],
+                    out,
+                    vec![],
+                );
             }
             OpKind::Reverse(rev_axes) => {
                 if rev_axes.is_empty() {
@@ -943,10 +967,17 @@ fn build_onnx_model(
                     "Transpose",
                     vec![y_ncx],
                     out,
-                    vec![("perm", AttrVal::Ints(back_nxc.iter().map(|&p| p as i64).collect()))],
+                    vec![(
+                        "perm",
+                        AttrVal::Ints(back_nxc.iter().map(|&p| p as i64).collect()),
+                    )],
                 );
             }
-            OpKind::Pad { low, high, interior } => {
+            OpKind::Pad {
+                low,
+                high,
+                interior,
+            } => {
                 if interior.iter().any(|&v| v != 0) {
                     return Err(Error::msg(
                         "ONNX Pad does not support non-zero interior dilation padding",
@@ -977,8 +1008,14 @@ fn build_onnx_model(
                 let x_nchw = b.emit_transpose(arg(0), &[0, 3, 1, 2]);
                 let pooled = b.tmp("pool");
                 let attrs = vec![
-                    ("kernel_shape", AttrVal::Ints(vec![window[1] as i64, window[2] as i64])),
-                    ("strides", AttrVal::Ints(vec![stride[1] as i64, stride[2] as i64])),
+                    (
+                        "kernel_shape",
+                        AttrVal::Ints(vec![window[1] as i64, window[2] as i64]),
+                    ),
+                    (
+                        "strides",
+                        AttrVal::Ints(vec![stride[1] as i64, stride[2] as i64]),
+                    ),
                     (
                         "pads",
                         AttrVal::Ints(vec![pad[1].0, pad[2].0, pad[1].1, pad[2].1]),
@@ -1009,7 +1046,7 @@ fn build_onnx_model(
                         return Err(Error::msg(format!(
                             "ONNX export does not support ReduceWindow reducer '{}'",
                             other
-                        )))
+                        )));
                     }
                 }
             }
@@ -1040,7 +1077,8 @@ fn build_onnx_model(
         .iter()
         .flat_map(|n| n.inputs.iter().map(|s| s.as_str()))
         .collect();
-    b.initializers.retain(|init| used_inputs.contains(init.name.as_str()));
+    b.initializers
+        .retain(|init| used_inputs.contains(init.name.as_str()));
 
     Ok(b.serialize())
 }

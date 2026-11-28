@@ -342,17 +342,15 @@ fn parse_named_fields(stream: TokenStream) -> Result<Vec<Field>, String> {
                 i += 2;
                 continue;
             }
-            if matches!(&toks[i], TokenTree::Punct(p) if p.as_char() == ':') {
-                if i > 0 {
-                    if let TokenTree::Ident(name) = &toks[i - 1] {
-                        out.push(Field {
-                            name: name.to_string(),
-                            index,
-                            skip,
-                            named: true,
-                        });
-                        break;
-                    }
+            if matches!(&toks[i], TokenTree::Punct(p) if p.as_char() == ':') && i > 0 {
+                if let TokenTree::Ident(name) = &toks[i - 1] {
+                    out.push(Field {
+                        name: name.to_string(),
+                        index,
+                        skip,
+                        named: true,
+                    });
+                    break;
                 }
             }
             i += 1;

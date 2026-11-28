@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::graph::{Dtype, Node, OpKind, Val};
+use crate::ir::graph::{Dtype, Node, OpKind, Val};
 
 pub fn tensor_type(shape: &[usize], dtype: Dtype) -> String {
     let dims: String = shape.iter().map(|d| format!("{}x", d)).collect();
@@ -20,11 +20,17 @@ fn mlir_float(n: f64) -> String {
 }
 
 fn join_usize(xs: &[usize]) -> String {
-    xs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
+    xs.iter()
+        .map(|x| x.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn join_i64(xs: &[i64]) -> String {
-    xs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
+    xs.iter()
+        .map(|x| x.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn dense_text(vals: &[f64], shape: &[usize], dtype: Dtype) -> String {
@@ -32,7 +38,13 @@ fn dense_text(vals: &[f64], shape: &[usize], dtype: Dtype) -> String {
         return match dtype {
             Dtype::I32 | Dtype::I64 => format!("{}", vals[0] as i64),
             Dtype::U32 => format!("{}", vals[0] as u32),
-            Dtype::I1 => if vals[0] != 0.0 { "true".into() } else { "false".into() },
+            Dtype::I1 => {
+                if vals[0] != 0.0 {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
             _ => mlir_float(vals[0]),
         };
     }
@@ -100,13 +112,25 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
             };
             format!(
                 "\"stablehlo.gather\"({}, {}) {{dimension_numbers = #stablehlo.gather<{}start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: {}>}} : ({}, {}) -> {}",
-                arg(0), arg(1), dims, join_usize(&sizes), t(0), t(1), out
+                arg(0),
+                arg(1),
+                dims,
+                join_usize(&sizes),
+                t(0),
+                t(1),
+                out
             )
         }
         OpKind::Iota => format!("stablehlo.iota dim = 0 : {}", out),
         OpKind::Constant(n) => {
             let lit = match node.dtype {
-                Dtype::I1 => if *n != 0.0 { "true".into() } else { "false".into() },
+                Dtype::I1 => {
+                    if *n != 0.0 {
+                        "true".into()
+                    } else {
+                        "false".into()
+                    }
+                }
                 Dtype::I32 | Dtype::I64 => format!("{}", *n as i64),
                 Dtype::U32 => format!("{}", *n as u32),
                 Dtype::F32 if !n.is_finite() => format!("0x{:08X}", (*n as f32).to_bits()),
@@ -124,7 +148,10 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
         OpKind::Convert => format!("stablehlo.convert {} : ({}) -> {}", arg(0), t(0), out),
         OpKind::Broadcast(dims) => format!(
             "stablehlo.broadcast_in_dim {}, dims = [{}] : ({}) -> {}",
-            arg(0), join_usize(dims), t(0), out
+            arg(0),
+            join_usize(dims),
+            t(0),
+            out
         ),
         OpKind::Reshape => format!("stablehlo.reshape {} : ({}) -> {}", arg(0), t(0), out),
         OpKind::Concat(dim) => {
@@ -132,42 +159,76 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
             let in_types: Vec<String> = (0..node.inputs.len()).map(t).collect();
             format!(
                 "stablehlo.concatenate {}, dim = {} : ({}) -> {}",
-                operands.join(", "), dim, in_types.join(", "), out
+                operands.join(", "),
+                dim,
+                in_types.join(", "),
+                out
             )
         }
         OpKind::Transpose(perm) => format!(
             "stablehlo.transpose {}, dims = [{}] : ({}) -> {}",
-            arg(0), join_usize(perm), t(0), out
+            arg(0),
+            join_usize(perm),
+            t(0),
+            out
         ),
         OpKind::Reduce(reducer, axes) => format!(
             "stablehlo.reduce({} init: {}) applies stablehlo.{} across dimensions = [{}] : ({}, {}) -> {}",
-            arg(0), arg(1), reducer, join_usize(axes), t(0), t(1), out
+            arg(0),
+            arg(1),
+            reducer,
+            join_usize(axes),
+            t(0),
+            t(1),
+            out
         ),
         OpKind::Dot(lb, rb, lc, rc) => {
             let batching = if lb.is_empty() {
                 String::new()
             } else {
-                format!("batching_dims = [{}] x [{}], ", join_usize(lb), join_usize(rb))
+                format!(
+                    "batching_dims = [{}] x [{}], ",
+                    join_usize(lb),
+                    join_usize(rb)
+                )
             };
             format!(
                 "stablehlo.dot_general {}, {}, {}contracting_dims = [{}] x [{}] : ({}, {}) -> {}",
-                arg(0), arg(1), batching, join_usize(lc), join_usize(rc), t(0), t(1), out
+                arg(0),
+                arg(1),
+                batching,
+                join_usize(lc),
+                join_usize(rc),
+                t(0),
+                t(1),
+                out
             )
         }
         OpKind::Compare(dir) => format!(
             "stablehlo.compare {}, {}, {} : ({}, {}) -> {}",
-            dir, arg(0), arg(1), t(0), t(1), out
+            dir,
+            arg(0),
+            arg(1),
+            t(0),
+            t(1),
+            out
         ),
         OpKind::Select => format!(
             "stablehlo.select {}, {}, {} : {}, {}",
-            arg(0), arg(1), arg(2), t(0), out
+            arg(0),
+            arg(1),
+            arg(2),
+            t(0),
+            out
         ),
         OpKind::DynUpdateSlice => {
             let operands: Vec<String> = (0..node.inputs.len()).map(arg).collect();
             let in_types: Vec<String> = (0..node.inputs.len()).map(t).collect();
             format!(
                 "stablehlo.dynamic_update_slice {} : ({}) -> {}",
-                operands.join(", "), in_types.join(", "), out
+                operands.join(", "),
+                in_types.join(", "),
+                out
             )
         }
         OpKind::Conv {
@@ -179,7 +240,10 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
         } => {
             let spatial_axes: Vec<usize> = (0..stride.len()).collect();
             let sp = join_usize(&spatial_axes);
-            let pad_pairs: Vec<String> = pad.iter().map(|(lo, hi)| format!("[{}, {}]", lo, hi)).collect();
+            let pad_pairs: Vec<String> = pad
+                .iter()
+                .map(|(lo, hi)| format!("[{}, {}]", lo, hi))
+                .collect();
             format!(
                 "stablehlo.convolution({}, {}) dim_numbers = [b, {sp}, f]x[{sp}, i, o]->[b, {sp}, f], window = {{stride = [{}], pad = [{}], lhs_dilate = [{}], rhs_dilate = [{}]}} {{batch_group_count = 1 : i64, feature_group_count = {} : i64}} : ({}, {}) -> {}",
                 arg(0),
@@ -194,13 +258,26 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
                 out,
             )
         }
-        OpKind::Pad { low, high, interior } => format!(
+        OpKind::Pad {
+            low,
+            high,
+            interior,
+        } => format!(
             "stablehlo.pad {}, {}, low = [{}], high = [{}], interior = [{}] : ({}, {}) -> {}",
-            arg(0), arg(1), join_i64(low), join_i64(high), join_i64(interior), t(0), t(1), out
+            arg(0),
+            arg(1),
+            join_i64(low),
+            join_i64(high),
+            join_i64(interior),
+            t(0),
+            t(1),
+            out
         ),
         OpKind::Reverse(dims) => format!(
             "stablehlo.reverse {}, dims = [{}] : {}",
-            arg(0), join_usize(dims), out
+            arg(0),
+            join_usize(dims),
+            out
         ),
         OpKind::Slice(dim, start, limit) => {
             let in_shape = &nodes[node.inputs[0]].shape;
@@ -215,13 +292,27 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
                     }
                 })
                 .collect();
-            format!("stablehlo.slice {} [{}] : ({}) -> {}", arg(0), ranges.join(", "), t(0), out)
+            format!(
+                "stablehlo.slice {} [{}] : ({}) -> {}",
+                arg(0),
+                ranges.join(", "),
+                t(0),
+                out
+            )
         }
     }
 }
 
 fn write_while(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
-    let OpKind::While { iter_args, results, body, limit, cond, .. } = &nodes[id].kind else {
+    let OpKind::While {
+        iter_args,
+        results,
+        body,
+        limit,
+        cond,
+        ..
+    } = &nodes[id].kind
+    else {
         unreachable!()
     };
     let ind = " ".repeat(indent);
@@ -241,27 +332,47 @@ fn write_while(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     };
     s.push_str(&format!(
         "{}{} = stablehlo.while({}) : {}\n",
-        ind, head, binders.join(", "), types.join(", ")
+        ind,
+        head,
+        binders.join(", "),
+        types.join(", ")
     ));
     s.push_str(&format!("{} cond {{\n", ind));
     match cond {
         Some((cond_nodes, cond_val)) => {
             write_region(s, cond_nodes, nodes, indent + 2);
-            s.push_str(&format!("{}  stablehlo.return {} : tensor<i1>\n", ind, val_name(*cond_val, nodes)));
+            s.push_str(&format!(
+                "{}  stablehlo.return {} : tensor<i1>\n",
+                ind,
+                val_name(*cond_val, nodes)
+            ));
         }
         None => {
             let counter = tensor_type(&nodes[iter_args[0]].shape, nodes[iter_args[0]].dtype);
             s.push_str(&format!(
                 "{}  %c{} = stablehlo.compare LT, %{}, {} : ({}, {}) -> tensor<i1>\n",
-                ind, id, iter_args[0], val_name(*limit, nodes), counter, counter
+                ind,
+                id,
+                iter_args[0],
+                val_name(*limit, nodes),
+                counter,
+                counter
             ));
-            s.push_str(&format!("{}  stablehlo.return %c{} : tensor<i1>\n", ind, id));
+            s.push_str(&format!(
+                "{}  stablehlo.return %c{} : tensor<i1>\n",
+                ind, id
+            ));
         }
     }
     s.push_str(&format!("{} }} do {{\n", ind));
     write_region(s, body, nodes, indent + 2);
     let rnames: Vec<String> = results.iter().map(|&r| val_name(r, nodes)).collect();
-    s.push_str(&format!("{}  stablehlo.return {} : {}\n", ind, rnames.join(", "), types.join(", ")));
+    s.push_str(&format!(
+        "{}  stablehlo.return {} : {}\n",
+        ind,
+        rnames.join(", "),
+        types.join(", ")
+    ));
     s.push_str(&format!("{} }}\n", ind));
 }
 
@@ -277,7 +388,11 @@ fn write_sort(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
         .iter()
         .map(|&i| tensor_type(&nodes[i].shape, nodes[i].dtype))
         .collect();
-    let head = if *num == 1 { format!("%{}", id) } else { format!("%{}:{}", id, num) };
+    let head = if *num == 1 {
+        format!("%{}", id)
+    } else {
+        format!("%{}:{}", id, num)
+    };
     let scalars: Vec<String> = node
         .inputs
         .iter()
@@ -286,16 +401,27 @@ fn write_sort(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     let params: Vec<String> = (0..num * 2)
         .map(|k| format!("%s{}_{}: {}", id, k, scalars[k / 2]))
         .collect();
-    s.push_str(&format!("{}{} = \"stablehlo.sort\"({}) ({{\n", ind, head, args.join(", ")));
+    s.push_str(&format!(
+        "{}{} = \"stablehlo.sort\"({}) ({{\n",
+        ind,
+        head,
+        args.join(", ")
+    ));
     s.push_str(&format!("{}^bb0({}):\n", ind, params.join(", ")));
     s.push_str(&format!(
         "{}  %c{} = stablehlo.compare LT, %s{}_0, %s{}_1 : ({}, {}) -> tensor<i1>\n",
         ind, id, id, id, scalars[0], scalars[0]
     ));
-    s.push_str(&format!("{}  stablehlo.return %c{} : tensor<i1>\n", ind, id));
+    s.push_str(&format!(
+        "{}  stablehlo.return %c{} : tensor<i1>\n",
+        ind, id
+    ));
     s.push_str(&format!(
         "{}}}) {{dimension = {} : i64, is_stable = true}} : ({}) -> ({})\n",
-        ind, axis, types.join(", "), types.join(", ")
+        ind,
+        axis,
+        types.join(", "),
+        types.join(", ")
     ));
 }
 
@@ -317,10 +443,24 @@ fn write_scatter(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     } else {
         String::new()
     };
-    s.push_str(&format!("{}%{} = \"stablehlo.scatter\"({}) ({{\n", ind, id, args.join(", ")));
-    s.push_str(&format!("{}^bb0(%u{}_0: {}, %u{}_1: {}):\n", ind, id, scalar, id, scalar));
-    s.push_str(&format!("{}  %a{} = stablehlo.add %u{}_0, %u{}_1 : {}\n", ind, id, id, id, scalar));
-    s.push_str(&format!("{}  stablehlo.return %a{} : {}\n", ind, id, scalar));
+    s.push_str(&format!(
+        "{}%{} = \"stablehlo.scatter\"({}) ({{\n",
+        ind,
+        id,
+        args.join(", ")
+    ));
+    s.push_str(&format!(
+        "{}^bb0(%u{}_0: {}, %u{}_1: {}):\n",
+        ind, id, scalar, id, scalar
+    ));
+    s.push_str(&format!(
+        "{}  %a{} = stablehlo.add %u{}_0, %u{}_1 : {}\n",
+        ind, id, id, id, scalar
+    ));
+    s.push_str(&format!(
+        "{}  stablehlo.return %a{} : {}\n",
+        ind, id, scalar
+    ));
     s.push_str(&format!(
         "{}}}) {{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{}inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}} : ({}) -> {}\n",
         ind, windows, types.join(", "), tensor_type(&node.shape, node.dtype)
@@ -328,7 +468,13 @@ fn write_scatter(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
 }
 
 fn write_reduce_window(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
-    let OpKind::ReduceWindow { reducer, window, stride, pad } = &nodes[id].kind else {
+    let OpKind::ReduceWindow {
+        reducer,
+        window,
+        stride,
+        pad,
+    } = &nodes[id].kind
+    else {
         unreachable!()
     };
     let ind = " ".repeat(indent);
@@ -339,17 +485,26 @@ fn write_reduce_window(s: &mut String, id: usize, nodes: &[Node], indent: usize)
     let it = tensor_type(&nodes[node.inputs[1]].shape, nodes[node.inputs[1]].dtype);
     let out = tensor_type(&node.shape, node.dtype);
     let scalar = tensor_type(&[], node.dtype);
-    let pad_rows: Vec<String> = pad.iter().map(|(lo, hi)| format!("[{}, {}]", lo, hi)).collect();
+    let pad_rows: Vec<String> = pad
+        .iter()
+        .map(|(lo, hi)| format!("[{}, {}]", lo, hi))
+        .collect();
     s.push_str(&format!(
         "{}%{} = \"stablehlo.reduce_window\"({}, {}) ({{\n",
         ind, id, x, init
     ));
-    s.push_str(&format!("{}^bb0(%rw{}_0: {}, %rw{}_1: {}):\n", ind, id, scalar, id, scalar));
+    s.push_str(&format!(
+        "{}^bb0(%rw{}_0: {}, %rw{}_1: {}):\n",
+        ind, id, scalar, id, scalar
+    ));
     s.push_str(&format!(
         "{}  %rwo{} = stablehlo.{} %rw{}_0, %rw{}_1 : {}\n",
         ind, id, reducer, id, id, scalar
     ));
-    s.push_str(&format!("{}  stablehlo.return %rwo{} : {}\n", ind, id, scalar));
+    s.push_str(&format!(
+        "{}  stablehlo.return %rwo{} : {}\n",
+        ind, id, scalar
+    ));
     s.push_str(&format!(
         "{}}}) {{padding = dense<[{}]> : tensor<{}x2xi64>, window_dimensions = array<i64: {}>, window_strides = array<i64: {}>}} : ({}, {}) -> {}\n",
         ind,
@@ -364,7 +519,12 @@ fn write_reduce_window(s: &mut String, id: usize, nodes: &[Node], indent: usize)
 }
 
 fn write_select_and_scatter(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
-    let OpKind::SelectAndScatter { window, stride, pad } = &nodes[id].kind else {
+    let OpKind::SelectAndScatter {
+        window,
+        stride,
+        pad,
+    } = &nodes[id].kind
+    else {
         unreachable!()
     };
     let ind = " ".repeat(indent);
@@ -377,21 +537,39 @@ fn write_select_and_scatter(s: &mut String, id: usize, nodes: &[Node], indent: u
     let it = tensor_type(&nodes[node.inputs[2]].shape, nodes[node.inputs[2]].dtype);
     let out = tensor_type(&node.shape, node.dtype);
     let scalar = tensor_type(&[], node.dtype);
-    let pad_rows: Vec<String> = pad.iter().map(|(lo, hi)| format!("[{}, {}]", lo, hi)).collect();
+    let pad_rows: Vec<String> = pad
+        .iter()
+        .map(|(lo, hi)| format!("[{}, {}]", lo, hi))
+        .collect();
     s.push_str(&format!(
         "{}%{} = \"stablehlo.select_and_scatter\"({}, {}, {}) ({{\n",
         ind, id, operand, source, init
     ));
-    s.push_str(&format!("{}^bb0(%ss{}_0: {}, %ss{}_1: {}):\n", ind, id, scalar, id, scalar));
+    s.push_str(&format!(
+        "{}^bb0(%ss{}_0: {}, %ss{}_1: {}):\n",
+        ind, id, scalar, id, scalar
+    ));
     s.push_str(&format!(
         "{}  %ssc{} = stablehlo.compare GE, %ss{}_0, %ss{}_1 : ({}, {}) -> tensor<i1>\n",
         ind, id, id, id, scalar, scalar
     ));
-    s.push_str(&format!("{}  stablehlo.return %ssc{} : tensor<i1>\n", ind, id));
+    s.push_str(&format!(
+        "{}  stablehlo.return %ssc{} : tensor<i1>\n",
+        ind, id
+    ));
     s.push_str(&format!("{}}}, {{\n", ind));
-    s.push_str(&format!("{}^bb0(%sa{}_0: {}, %sa{}_1: {}):\n", ind, id, scalar, id, scalar));
-    s.push_str(&format!("{}  %sao{} = stablehlo.add %sa{}_0, %sa{}_1 : {}\n", ind, id, id, id, scalar));
-    s.push_str(&format!("{}  stablehlo.return %sao{} : {}\n", ind, id, scalar));
+    s.push_str(&format!(
+        "{}^bb0(%sa{}_0: {}, %sa{}_1: {}):\n",
+        ind, id, scalar, id, scalar
+    ));
+    s.push_str(&format!(
+        "{}  %sao{} = stablehlo.add %sa{}_0, %sa{}_1 : {}\n",
+        ind, id, id, id, scalar
+    ));
+    s.push_str(&format!(
+        "{}  stablehlo.return %sao{} : {}\n",
+        ind, id, scalar
+    ));
     s.push_str(&format!(
         "{}}}) {{padding = dense<[{}]> : tensor<{}x2xi64>, window_dimensions = array<i64: {}>, window_strides = array<i64: {}>}} : ({}, {}, {}) -> {}\n",
         ind,
@@ -409,7 +587,11 @@ fn write_select_and_scatter(s: &mut String, id: usize, nodes: &[Node], indent: u
 fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
     for &id in ids {
         match &nodes[id].kind {
-            OpKind::Input | OpKind::IterArg | OpKind::Proj(_) | OpKind::Barrier | OpKind::StopGrad => {}
+            OpKind::Input
+            | OpKind::IterArg
+            | OpKind::Proj(_)
+            | OpKind::Barrier
+            | OpKind::StopGrad => {}
             OpKind::While { .. } => write_while(s, id, nodes, indent),
             OpKind::Sort { .. } => write_sort(s, id, nodes, indent),
             OpKind::Scatter => write_scatter(s, id, nodes, indent),
@@ -435,7 +617,10 @@ pub fn build_module_with_aliasing(
     outputs: &[Val],
     aliases: &[(usize, usize)],
 ) -> String {
-    let types: Vec<String> = outputs.iter().map(|v| tensor_type(&v.shape, v.dtype)).collect();
+    let types: Vec<String> = outputs
+        .iter()
+        .map(|v| tensor_type(&v.shape, v.dtype))
+        .collect();
     let names: Vec<String> = outputs.iter().map(|v| val_name(v.id, nodes)).collect();
     let signature = if types.is_empty() {
         String::new()
@@ -469,10 +654,16 @@ pub fn build_module_with_aliasing(
             }
         }
     }
-    let top: Vec<usize> = (0..nodes.len()).filter(|id| !claimed.contains(id)).collect();
+    let top: Vec<usize> = (0..nodes.len())
+        .filter(|id| !claimed.contains(id))
+        .collect();
     let mut s = String::new();
     s.push_str("module {\n");
-    s.push_str(&format!("  func.func @main({}){} {{\n", params_str.join(", "), signature));
+    s.push_str(&format!(
+        "  func.func @main({}){} {{\n",
+        params_str.join(", "),
+        signature
+    ));
     write_region(&mut s, &top, nodes, 4);
     s.push_str(&ret);
     s.push_str("  }\n}\n");

@@ -1,0 +1,321 @@
+use jacobi_macros::module;
+
+use super::layer_norm;
+use crate::rng::{InitRng, with_default_rng};
+use crate::tensor::Tensor;
+
+/// Fully connected linear layer: `y = x @ w + b`.
+#[module]
+#[derive(Debug)]
+pub struct Linear {
+    pub w: Tensor,
+    pub b: Tensor,
+}
+
+impl Linear {
+    pub fn new(in_features: usize, out_features: usize) -> Self {
+        with_default_rng(|rng| Self::with_rng(rng, in_features, out_features))
+    }
+
+    pub fn with_rng(rng: &mut InitRng, in_features: usize, out_features: usize) -> Self {
+        Self {
+            w: rng.glorot_uniform(in_features, out_features),
+            b: Tensor::zeros(&[out_features]),
+        }
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        x.matmul(&self.w) + &self.b
+    }
+}
+
+/// Layer normalization over the last axis.
+#[module]
+#[derive(Debug)]
+pub struct LayerNorm {
+    pub gain: Tensor,
+    pub bias: Tensor,
+    pub eps: f64,
+}
+
+impl LayerNorm {
+    pub fn new(dim: usize) -> Self {
+        Self {
+            gain: Tensor::ones(&[dim]),
+            bias: Tensor::zeros(&[dim]),
+            eps: 1e-5,
+        }
+    }
+
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        layer_norm(x, &self.gain, &self.bias, self.eps)
+    }
+}
+
+/// RMS normalization over the last axis.
+#[module]
+#[derive(Debug)]
+pub struct RmsNorm {
+    pub gain: Tensor,
+    pub eps: f64,
+}
+
+impl RmsNorm {
+    pub fn new(dim: usize) -> Self {
+        Self {
+            gain: Tensor::ones(&[dim]),
+            eps: 1e-5,
+        }
+    }
+
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        let rank = x.ndim();
+        if rank == 0 {
+            return x * &self.gain;
+        }
+        let orig_dtype = x.dtype();
+        let x32 = if orig_dtype.is_low_precision() {
+            x.to_f32()
+        } else {
+            x.clone()
+        };
+        let g32 = if self.gain.dtype().is_low_precision() {
+            self.gain.to_f32()
+        } else {
+            self.gain.clone()
+        };
+        let last = rank - 1;
+        let ms = (&x32 * &x32).mean_axis(last).unsqueeze(last);
+        let out = x32 * (ms + self.eps).rsqrt() * g32;
+        if orig_dtype.is_low_precision() {
+            out.to_dtype(orig_dtype)
+        } else {
+            out
+        }
+    }
+}
+
+/// Lookup table mapping integer token IDs to dense vectors.
+#[module]
+#[derive(Debug)]
+pub struct Embedding {
+    pub w: Tensor,
+}
+
+impl Embedding {
+    pub fn new(num_embeddings: usize, embedding_dim: usize) -> Self {
+        with_default_rng(|rng| Self::with_rng(rng, num_embeddings, embedding_dim))
+    }
+
+    pub fn with_rng(rng: &mut InitRng, num_embeddings: usize, embedding_dim: usize) -> Self {
+        Self {
+            w: rng.normal(&[num_embeddings, embedding_dim], 0.02),
+        }
+    }
+
+    pub fn forward(&self, ids: &Tensor) -> Tensor {
+        self.w.take(ids)
+    }
+}
+
+/// Updated running mean and variance produced by [`BatchNorm2d::forward_train`].
+#[module]
+#[derive(Debug)]
+pub struct BatchNormStats {
+    pub running_mean: Tensor,
+    pub running_var: Tensor,
+}
+
+/// 2D Batch Normalization (`NHWC` layout) with functional running-statistic updates.
+///
+/// Computes batch mean/variance over `[N, H, W]` in `f32` automatically when given low-precision
+/// inputs. Running stats are always detached so optimizer updates never corrupt them.
+#[module]
+#[derive(Debug)]
+pub struct BatchNorm2d {
+    pub weight: Tensor,
+    pub bias: Tensor,
+    pub running_mean: Tensor,
+    pub running_var: Tensor,
+    pub momentum: f64,
+    pub eps: f64,
+}
+
+impl BatchNorm2d {
+    pub fn new(num_features: usize) -> Self {
+        Self {
+            weight: Tensor::ones(&[num_features]),
+            bias: Tensor::zeros(&[num_features]),
+            running_mean: Tensor::zeros(&[num_features]),
+            running_var: Tensor::ones(&[num_features]),
+            momentum: 0.1,
+            eps: 1e-5,
+        }
+    }
+
+    pub fn momentum(mut self, momentum: f64) -> Self {
+        self.momentum = momentum;
+        self
+    }
+
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    /// Functional training forward pass returning `(normalized_output, updated_running_stats)`.
+    pub fn forward_train(&self, x: &Tensor) -> (Tensor, BatchNormStats) {
+        let orig_dtype = x.dtype();
+        let x32 = if orig_dtype.is_low_precision() {
+            x.to_f32()
+        } else {
+            x.clone()
+        };
+        let w32 = if self.weight.dtype().is_low_precision() {
+            self.weight.to_f32()
+        } else {
+            self.weight.clone()
+        };
+        let b32 = if self.bias.dtype().is_low_precision() {
+            self.bias.to_f32()
+        } else {
+            self.bias.clone()
+        };
+        let rm32 = if self.running_mean.dtype().is_low_precision() {
+            self.running_mean.to_f32()
+        } else {
+            self.running_mean.clone()
+        };
+        let rv32 = if self.running_var.dtype().is_low_precision() {
+            self.running_var.to_f32()
+        } else {
+            self.running_var.clone()
+        };
+
+        let mean = x32.mean_axes(&[0, 1, 2]);
+        let diff = &x32 - &mean;
+        let var = (&diff * &diff).mean_axes(&[0, 1, 2]);
+        let norm = diff * (&var + self.eps).rsqrt();
+        let out = norm * w32 + b32;
+        let out = if orig_dtype.is_low_precision() {
+            out.to_dtype(orig_dtype)
+        } else {
+            out
+        };
+
+        let m = self.momentum;
+        let next_rm = ((&rm32 * (1.0 - m)) + (&mean * m)).detach();
+        let next_rv = ((&rv32 * (1.0 - m)) + (&var * m)).detach();
+        let next_rm = if self.running_mean.dtype() != next_rm.dtype() {
+            next_rm.to_dtype(self.running_mean.dtype())
+        } else {
+            next_rm
+        };
+        let next_rv = if self.running_var.dtype() != next_rv.dtype() {
+            next_rv.to_dtype(self.running_var.dtype())
+        } else {
+            next_rv
+        };
+        (
+            out,
+            BatchNormStats {
+                running_mean: next_rm,
+                running_var: next_rv,
+            },
+        )
+    }
+
+    /// Inference forward pass using stored `running_mean` and `running_var`.
+    pub fn forward_eval(&self, x: &Tensor) -> Tensor {
+        let orig_dtype = x.dtype();
+        let x32 = if orig_dtype.is_low_precision() {
+            x.to_f32()
+        } else {
+            x.clone()
+        };
+        let w32 = if self.weight.dtype().is_low_precision() {
+            self.weight.to_f32()
+        } else {
+            self.weight.clone()
+        };
+        let b32 = if self.bias.dtype().is_low_precision() {
+            self.bias.to_f32()
+        } else {
+            self.bias.clone()
+        };
+        let rm32 = if self.running_mean.dtype().is_low_precision() {
+            self.running_mean.to_f32()
+        } else {
+            self.running_mean.clone()
+        };
+        let rv32 = if self.running_var.dtype().is_low_precision() {
+            self.running_var.to_f32()
+        } else {
+            self.running_var.clone()
+        };
+        let out = (x32 - rm32) * (rv32 + self.eps).rsqrt() * w32 + b32;
+        if orig_dtype.is_low_precision() {
+            out.to_dtype(orig_dtype)
+        } else {
+            out
+        }
+    }
+
+    /// Apply updated running statistics produced by [`Self::forward_train`].
+    pub fn apply_stats(&mut self, stats: BatchNormStats) {
+        self.running_mean = stats.running_mean;
+        self.running_var = stats.running_var;
+    }
+
+    /// Functional forward pass selecting batch stats (`training = true`) or running stats (`false`).
+    pub fn forward(&self, x: &Tensor, training: bool) -> Tensor {
+        if training {
+            self.forward_train(x).0
+        } else {
+            self.forward_eval(x)
+        }
+    }
+
+    /// Mutable convenience forward pass that updates `running_mean` and `running_var` in place
+    /// when `training == true`.
+    pub fn forward_mut(&mut self, x: &Tensor, training: bool) -> Tensor {
+        if training {
+            let (out, stats) = self.forward_train(x);
+            self.apply_stats(stats);
+            out
+        } else {
+            self.forward_eval(x)
+        }
+    }
+}
+
+/// Inverted dropout layer (stateless config, uses implicit RNG).
+#[module]
+#[derive(Debug)]
+pub struct Dropout {
+    pub p: f64,
+}
+
+impl Dropout {
+    pub fn new(p: f64) -> Self {
+        Self { p }
+    }
+
+    pub fn forward(&self, x: &Tensor, training: bool) -> Tensor {
+        if training {
+            super::dropout(x, self.p)
+        } else {
+            x.clone()
+        }
+    }
+}

@@ -39,7 +39,11 @@ fn main() -> Result<()> {
         labs.push(class as i32);
         for r in 0..8 {
             for c in 0..8 {
-                let on = if class == 0 { r == (i % 6) + 1 } else { c == (i % 6) + 1 };
+                let on = if class == 0 {
+                    r == (i % 6) + 1
+                } else {
+                    c == (i % 6) + 1
+                };
                 imgs.push(if on { 1.0f32 } else { 0.0f32 });
             }
         }

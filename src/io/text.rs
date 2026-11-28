@@ -8,10 +8,7 @@ use crate::tensor::Tensor;
 pub fn load_bytes(path: impl AsRef<Path>) -> Result<Tensor> {
     let bytes = fs::read(path.as_ref())?;
     if bytes.is_empty() {
-        return Err(Error::msg(format!(
-            "{} is empty",
-            path.as_ref().display()
-        )));
+        return Err(Error::msg(format!("{} is empty", path.as_ref().display())));
     }
     let vals: Vec<i32> = bytes.into_iter().map(|b| b as i32).collect();
     let t = Tensor::from_i32(&vals, &[vals.len()]);
@@ -43,8 +40,13 @@ pub struct Tokenizer(tokenizers::Tokenizer);
 impl Tokenizer {
     /// Load any Hugging Face `tokenizer.json` from a local path.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let inner = tokenizers::Tokenizer::from_file(path.as_ref())
-            .map_err(|e| Error::msg(format!("cannot load tokenizer {}: {}", path.as_ref().display(), e)))?;
+        let inner = tokenizers::Tokenizer::from_file(path.as_ref()).map_err(|e| {
+            Error::msg(format!(
+                "cannot load tokenizer {}: {}",
+                path.as_ref().display(),
+                e
+            ))
+        })?;
         Ok(Self(inner))
     }
 
@@ -90,7 +92,11 @@ impl Tokenizer {
     }
 
     /// Encode text into token IDs with explicit control over special tokens.
-    pub fn encode_with_special_tokens(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+    pub fn encode_with_special_tokens(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+    ) -> Result<Vec<u32>> {
         let enc = self
             .0
             .encode(text, add_special_tokens)
@@ -122,7 +128,11 @@ impl Tokenizer {
     }
 
     /// Decode token IDs back into a string with explicit control over special tokens.
-    pub fn decode_with_special_tokens(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
+    pub fn decode_with_special_tokens(
+        &self,
+        ids: &[u32],
+        skip_special_tokens: bool,
+    ) -> Result<String> {
         self.0
             .decode(ids, skip_special_tokens)
             .map_err(|e| Error::msg(format!("detokenization failed: {}", e)))

@@ -2,12 +2,12 @@ use std::cell::RefCell;
 
 use jacobi_macros::module;
 
+use crate::backend::pjrt::Buffer;
 use crate::error::{Error, Result};
-use crate::graph::{BVal, Dtype, Graph, OpKind, Val};
-use crate::pjrt::Buffer;
+use crate::ir::graph::{BVal, Dtype, Graph, OpKind, Val};
+use crate::ir::trace::{find_engine, trace_or_eager};
 use crate::runtime::{Engine, HostTensor};
-use crate::tensor::{traced_or_concrete_from_f32, Tensor};
-use crate::trace::{find_engine, trace_or_eager};
+use crate::tensor::{Tensor, traced_or_concrete_from_f32};
 
 // ---------------------------------------------------------------------------
 // Implicit PyTorch-style thread-local RNG (backed by Threefry on device)
@@ -216,7 +216,7 @@ impl Key {
                     return Self(Tensor::from_error(Error::msg(format!(
                         "JACOBI_SEED must be an integer, got {}",
                         s
-                    ))))
+                    ))));
                 }
             },
             Err(_) => {
@@ -234,12 +234,20 @@ impl Key {
     pub fn split(&self) -> (Key, Key) {
         let eng = match find_engine(&[&self.0]) {
             Ok(e) => e,
-            Err(e) => return (Key(Tensor::from_error(e.clone())), Key(Tensor::from_error(e))),
+            Err(e) => {
+                return (
+                    Key(Tensor::from_error(e.clone())),
+                    Key(Tensor::from_error(e)),
+                );
+            }
         };
         let raw = trace_or_eager(eng.as_ref(), |tr| {
             let k = tr.lift(&self.0)?;
             let bits = threefry_u32(&mut tr.graph, &k.val, 4, 0x517CC1B7)?;
-            Ok(BVal { val: bits, bdims: 0 })
+            Ok(BVal {
+                val: bits,
+                bdims: 0,
+            })
         });
         let k1 = raw.slice_axis(0, 0, 2);
         let k2 = raw.slice_axis(0, 2, 4);
@@ -255,7 +263,10 @@ impl Key {
         let raw = trace_or_eager(eng.as_ref(), |tr| {
             let k = tr.lift(&self.0)?;
             let bits = threefry_u32(&mut tr.graph, &k.val, n * 2, 0x9E3779B9)?;
-            Ok(BVal { val: bits, bdims: 0 })
+            Ok(BVal {
+                val: bits,
+                bdims: 0,
+            })
         });
         (0..n)
             .map(|i| Key(raw.slice_axis(0, i * 2, i * 2 + 2)))
@@ -277,7 +288,10 @@ impl Key {
             let mixed = tr.graph.ewise("xor", k1, du)?;
             let pair = stack_u32_pair(&mut tr.graph, k0, mixed);
             let bits = threefry_u32(&mut tr.graph, &pair, 2, 0xA5A5A5A5)?;
-            Ok(BVal { val: bits, bdims: 0 })
+            Ok(BVal {
+                val: bits,
+                bdims: 0,
+            })
         });
         Key(out)
     }

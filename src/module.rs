@@ -59,23 +59,29 @@ pub trait Module: Sized {
     }
 
     /// Cast all floating-point tensors in this module to `dtype` (leaves integer/bool tensors untouched).
-    fn to_dtype(&self, dtype: crate::graph::Dtype) -> Self {
-        self.map(|t| if t.dtype().is_float() { t.to_dtype(dtype) } else { t.clone() })
+    fn to_dtype(&self, dtype: crate::ir::graph::Dtype) -> Self {
+        self.map(|t| {
+            if t.dtype().is_float() {
+                t.to_dtype(dtype)
+            } else {
+                t.clone()
+            }
+        })
     }
 
     /// Cast all floating-point tensors in this module to `bf16` (for BF16 mixed-precision training/inference).
     fn to_bf16(&self) -> Self {
-        self.to_dtype(crate::graph::Dtype::BF16)
+        self.to_dtype(crate::ir::graph::Dtype::BF16)
     }
 
     /// Cast all floating-point tensors in this module to `f16`.
     fn to_f16(&self) -> Self {
-        self.to_dtype(crate::graph::Dtype::F16)
+        self.to_dtype(crate::ir::graph::Dtype::F16)
     }
 
     /// Cast all floating-point tensors in this module to `f32`.
     fn to_f32(&self) -> Self {
-        self.to_dtype(crate::graph::Dtype::F32)
+        self.to_dtype(crate::ir::graph::Dtype::F32)
     }
 
     /// Save all named parameters to a `.safetensors` file.
@@ -325,9 +331,9 @@ pub fn unflatten<M: Module>(template: &M, leaves: &[Tensor]) -> Result<M> {
     Ok(res)
 }
 
-pub fn module_map<M: Module>(m: &M, mut f: impl FnMut(&Tensor) -> Tensor) -> M {
+pub fn module_map<M: Module>(m: &M, f: impl FnMut(&Tensor) -> Tensor) -> M {
     let ls = leaves(m);
-    let mapped: Vec<Tensor> = ls.iter().map(|t| f(t)).collect();
+    let mapped: Vec<Tensor> = ls.iter().map(f).collect();
     unflatten(m, &mapped).expect("module_map preserves structure")
 }
 

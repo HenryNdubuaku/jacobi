@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::graph::Dtype;
 use crate::io::mmap::MmapFile;
+use crate::ir::graph::Dtype;
 use crate::runtime::HostTensor;
 use crate::tensor::Tensor;
 
@@ -15,7 +15,10 @@ fn parse_npy_header<'a>(bytes: &'a [u8], path_str: &str) -> Result<(Dtype, Vec<u
         1 => (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10usize),
         2 => {
             if bytes.len() < 12 {
-                return Err(Error::msg(format!("truncated .npy v2 header in {}", path_str)));
+                return Err(Error::msg(format!(
+                    "truncated .npy v2 header in {}",
+                    path_str
+                )));
             }
             (
                 u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
@@ -26,7 +29,7 @@ fn parse_npy_header<'a>(bytes: &'a [u8], path_str: &str) -> Result<(Dtype, Vec<u
             return Err(Error::msg(format!(
                 "unsupported .npy version {} in {}",
                 v, path_str
-            )))
+            )));
         }
     };
     let data_start = header_start + header_len;
@@ -149,12 +152,7 @@ pub fn save_npy_host(host: &HostTensor, path: impl AsRef<Path>) -> Result<()> {
         Dtype::F64 => "<f8",
         Dtype::I32 => "<i4",
         Dtype::I64 => "<i8",
-        other => {
-            return Err(Error::msg(format!(
-                "cannot save dtype {} to .npy",
-                other
-            )))
-        }
+        other => return Err(Error::msg(format!("cannot save dtype {} to .npy", other))),
     };
     let dims: Vec<String> = host.shape().iter().map(|d| d.to_string()).collect();
     let shape = match dims.len() {
@@ -191,7 +189,10 @@ pub fn load_idx_gz(path: impl AsRef<Path>) -> Result<Tensor> {
     let ndims = bytes[3] as usize;
     let header = 4 + 4 * ndims;
     if ndims == 0 || bytes.len() < header {
-        return Err(Error::msg(format!("{} has a malformed IDX header", path_str)));
+        return Err(Error::msg(format!(
+            "{} has a malformed IDX header",
+            path_str
+        )));
     }
     let shape: Vec<usize> = (0..ndims)
         .map(|d| u32::from_be_bytes(bytes[4 + 4 * d..8 + 4 * d].try_into().unwrap()) as usize)

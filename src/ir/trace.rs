@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::emit::build_module;
 use crate::error::{Error, Result};
-use crate::graph::{BVal, Dtype, Graph, OpKind, Val};
+use crate::ir::emit::build_module;
+use crate::ir::graph::{BVal, Dtype, Graph, OpKind, Val};
 use crate::runtime::Engine;
 use crate::tensor::{ConcreteTensor, Tensor, TensorInner, TracedTensor};
 
@@ -73,7 +73,9 @@ impl ActiveTrace {
             return cur.clone();
         }
         if let Some(frame) = self.loop_rng_stack.last_mut() {
-            let arg = self.graph.emit(OpKind::IterArg, vec![], vec![2], Dtype::U32);
+            let arg = self
+                .graph
+                .emit(OpKind::IterArg, vec![], vec![2], Dtype::U32);
             frame.iter_arg = Some(arg.clone());
             self.rng_current = Some(arg.clone());
             return arg;

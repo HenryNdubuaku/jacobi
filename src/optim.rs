@@ -1,6 +1,6 @@
 use jacobi_macros::module;
 
-use crate::module::{leaves, module_map, module_zip_map, unflatten, Module};
+use crate::module::{Module, leaves, module_map, module_zip_map, unflatten};
 use crate::tensor::Tensor;
 
 /// PyTorch-style SGD optimizer with optional momentum and weight decay.
@@ -208,7 +208,7 @@ pub fn global_norm<M: Module>(m: &M) -> Tensor {
     let ls = leaves(m);
     let mut iter = ls.iter();
     let Some(first) = iter.next() else {
-        return Tensor::constant(0.0, crate::graph::Dtype::F32);
+        return Tensor::constant(0.0, crate::ir::graph::Dtype::F32);
     };
     let mut sum_sq = (first * first).sum();
     for leaf in iter {

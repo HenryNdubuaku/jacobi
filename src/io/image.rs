@@ -125,13 +125,16 @@ impl Huffman {
             first = (first + count) << 1;
             code <<= 1;
         }
-        Err(Error::msg(format!("{} has an invalid huffman code", b.path)))
+        Err(Error::msg(format!(
+            "{} has an invalid huffman code",
+            b.path
+        )))
     }
 }
 
 const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-    131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LEN_EXTRA: [u32; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
@@ -160,11 +163,17 @@ fn inflate_block(b: &mut Bits, lit: &Huffman, dist: &Huffman, out: &mut Vec<u8>)
             let len = LEN_BASE[idx] as usize + b.bits(LEN_EXTRA[idx])? as usize;
             let dsym = dist.decode(b)? as usize;
             if dsym >= 30 {
-                return Err(Error::msg(format!("{} has an invalid distance code", b.path)));
+                return Err(Error::msg(format!(
+                    "{} has an invalid distance code",
+                    b.path
+                )));
             }
             let d = DIST_BASE[dsym] as usize + b.bits(DIST_EXTRA[dsym])? as usize;
             if d > out.len() {
-                return Err(Error::msg(format!("{} has an invalid back-reference", b.path)));
+                return Err(Error::msg(format!(
+                    "{} has an invalid back-reference",
+                    b.path
+                )));
             }
             let start = out.len() - d;
             for k in 0..len {
@@ -214,14 +223,12 @@ fn dynamic_tables(b: &mut Bits) -> Result<(Huffman, Huffman)> {
                 }
             }
             17 => {
-                for _ in 0..3 + b.bits(3)? {
-                    lengths.push(0);
-                }
+                let extra = 3 + b.bits(3)? as usize;
+                lengths.resize(lengths.len() + extra, 0);
             }
             _ => {
-                for _ in 0..11 + b.bits(7)? {
-                    lengths.push(0);
-                }
+                let extra = 11 + b.bits(7)? as usize;
+                lengths.resize(lengths.len() + extra, 0);
             }
         }
     }
@@ -233,7 +240,10 @@ fn dynamic_tables(b: &mut Bits) -> Result<(Huffman, Huffman)> {
 
 pub fn inflate(data: &[u8], path: &str) -> Result<Vec<u8>> {
     if data.len() < 6 || data[0] & 0x0F != 8 {
-        return Err(Error::msg(format!("{} has an unsupported zlib stream", path)));
+        return Err(Error::msg(format!(
+            "{} has an unsupported zlib stream",
+            path
+        )));
     }
     inflate_from(data, 2, path)
 }
@@ -355,7 +365,7 @@ fn parse_ihdr(data: &[u8], path: &str) -> Result<Ihdr> {
             return Err(Error::msg(format!(
                 "{} has unsupported bit depth {} for color type {}",
                 path, bit_depth, color_type
-            )))
+            )));
         }
     }
     Ok(Ihdr {
@@ -466,7 +476,7 @@ pub fn decode_png(path: impl AsRef<Path>) -> Result<(usize, usize, usize, Vec<f3
                     return Err(Error::msg(format!(
                         "{} has an invalid scanline filter",
                         path_str
-                    )))
+                    )));
                 }
             };
             lines[y * stride + x] = recon as u8;
@@ -552,7 +562,7 @@ pub fn host_image_bytes(t: &HostTensor) -> Result<(usize, usize, usize, Vec<u8>)
             return Err(Error::msg(format!(
                 "expected image shaped [h, w] or [h, w, c] (c in 1,3,4), got {:?}",
                 other
-            )))
+            )));
         }
     };
     let pixels: Vec<u8> = t

@@ -147,7 +147,7 @@ fn hf_tokenizer_sharded_safetensors_plot_and_mlir_export() -> Result<()> {
     assert_eq!(loaded["w2"].to_vec_f32()?, vec![3.0, 4.0]);
     let _ = fs::remove_dir_all(&dir);
 
-    let x = Tensor::linspace(0.0, 6.28, 16);
+    let x = Tensor::linspace(0.0, std::f64::consts::TAU, 16);
     let y = x.sin();
     let svg = io::plot::Figure::new()
         .title("sin(x)")
@@ -185,7 +185,8 @@ fn onnx_export_mlp_cnn_and_transformer() -> Result<()> {
     }
     impl Mlp {
         fn forward(&self, x: &Tensor) -> Tensor {
-            self.l2.forward(&self.ln.forward(&self.l1.forward(x)).gelu())
+            self.l2
+                .forward(&self.ln.forward(&self.l1.forward(x)).gelu())
         }
     }
     let mlp = Mlp {

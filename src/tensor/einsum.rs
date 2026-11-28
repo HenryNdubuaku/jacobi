@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::{Error, Result};
-use crate::graph::{per_shape, BVal, Dtype, Graph, OpKind, Val};
+use crate::ir::graph::{BVal, Dtype, Graph, OpKind, Val, per_shape};
+use crate::ir::trace::{find_engine, trace_or_eager};
 use crate::tensor::Tensor;
-use crate::trace::{find_engine, trace_or_eager};
 
 /// Evaluate Einstein summation notation over one or more tensors.
 ///
@@ -28,13 +28,7 @@ pub fn einsum(subscripts: &str, operands: &[&Tensor]) -> Tensor {
         }
         let bdims = bvals.iter().map(|b| b.bdims).max().unwrap_or(0);
         let prefix = if bdims > 0 {
-            bvals
-                .iter()
-                .find(|b| b.bdims == bdims)
-                .unwrap()
-                .val
-                .shape[..bdims]
-                .to_vec()
+            bvals.iter().find(|b| b.bdims == bdims).unwrap().val.shape[..bdims].to_vec()
         } else {
             Vec::new()
         };
@@ -162,7 +156,10 @@ fn parse_label_chars(s: &str) -> Result<Vec<char>> {
     Ok(out)
 }
 
-fn parse_subscripts(subscripts: &str, num_operands: usize) -> Result<(Vec<RawSub>, Option<RawSub>)> {
+fn parse_subscripts(
+    subscripts: &str,
+    num_operands: usize,
+) -> Result<(Vec<RawSub>, Option<RawSub>)> {
     let (lhs_str, rhs_opt) = match subscripts.split_once("->") {
         Some((l, r)) => (l, Some(r)),
         None => (subscripts, None),
@@ -287,7 +284,11 @@ fn resolve_ellipses(
 }
 
 /// Extract diagonal for any label appearing more than once in the same operand.
-fn collapse_repeated(graph: &mut Graph, mut val: Val, mut labels: Vec<char>) -> Result<(Val, Vec<char>)> {
+fn collapse_repeated(
+    graph: &mut Graph,
+    mut val: Val,
+    mut labels: Vec<char>,
+) -> Result<(Val, Vec<char>)> {
     loop {
         let mut dup: Option<(usize, usize)> = None;
         'outer: for i in 0..labels.len() {
@@ -306,10 +307,10 @@ fn collapse_repeated(graph: &mut Graph, mut val: Val, mut labels: Vec<char>) -> 
         let rank = val.shape.len();
         let mut perm = vec![i, j];
         let mut new_labels = vec![labels[i]];
-        for ax in 0..rank {
+        for (ax, &ch) in labels.iter().enumerate().take(rank) {
             if ax != i && ax != j {
                 perm.push(ax);
-                new_labels.push(labels[ax]);
+                new_labels.push(ch);
             }
         }
         let perm_shape: Vec<usize> = perm.iter().map(|&p| val.shape[p]).collect();

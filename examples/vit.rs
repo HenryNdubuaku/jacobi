@@ -35,11 +35,14 @@ impl TransformerBlock {
             .forward(&h)
             .reshape(&[b, t, 3, self.heads, self.head_dim])
             .permute(&[2, 0, 3, 1, 4]);
-        let attn = nn::scaled_dot_product_attention(&qkv.index(0), &qkv.index(1), &qkv.index(2), None)
-            .permute(&[0, 2, 1, 3])
-            .reshape(&[b, t, dim]);
+        let attn =
+            nn::scaled_dot_product_attention(&qkv.index(0), &qkv.index(1), &qkv.index(2), None)
+                .permute(&[0, 2, 1, 3])
+                .reshape(&[b, t, dim]);
         let x = x + self.proj.forward(&attn);
-        let mlp = self.fc2.forward(&self.fc1.forward(&self.norm2.forward(&x)).gelu());
+        let mlp = self
+            .fc2
+            .forward(&self.fc1.forward(&self.norm2.forward(&x)).gelu());
         x + mlp
     }
 }
@@ -101,7 +104,11 @@ fn main() -> Result<()> {
         labels.push(cls as i32);
         for r in 0..8 {
             for c in 0..8 {
-                let v = if (cls == 0 && r < 4) || (cls == 1 && c < 4) { 1.0 } else { 0.0 };
+                let v = if (cls == 0 && r < 4) || (cls == 1 && c < 4) {
+                    1.0
+                } else {
+                    0.0
+                };
                 data.push(v);
             }
         }

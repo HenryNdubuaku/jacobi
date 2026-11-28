@@ -2,19 +2,20 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
+pub use crate::backend::setup::installed_accelerator;
 use crate::error::{Error, Result};
-use crate::graph::Dtype;
-use crate::pjrt::{Api, Buffer, BufferType, Client, LoadedExecutable, PendingEvent};
-use crate::setup::{
-    backend_path, detect_backends, install_backend, installed_accelerator, jacobi_home,
-    missing_libs,
+use crate::ir::graph::Dtype;
+
+use crate::backend::pjrt::{Api, Buffer, BufferType, Client, LoadedExecutable, PendingEvent};
+use crate::backend::setup::{
+    backend_path, detect_backends, install_backend, jacobi_home, missing_libs,
 };
 
 static METAL_COMPILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -222,17 +223,16 @@ fn resolve_and_load(config: &EngineConfig) -> Result<(String, String, Api, Clien
                 custom.backend = Backend::PluginPath(PathBuf::from(p));
                 return resolve_and_load(&custom);
             }
-            if let Ok(b) = std::env::var("JACOBI_BACKEND").or_else(|_| std::env::var("VECTOR_BACKEND")) {
+            if let Ok(b) =
+                std::env::var("JACOBI_BACKEND").or_else(|_| std::env::var("VECTOR_BACKEND"))
+            {
                 let path = ensure_backend_plugin(&b, auto_dl)?;
                 let (api, client) = load_client(&path)?;
                 return Ok((path, b, api, client));
             }
             // Prefer an already-installed accelerator, or auto-detect hardware (falling back to CPU).
-            let candidate_accel = installed_accelerator().or_else(|| {
-                detect_backends()
-                    .into_iter()
-                    .find(|&b| b != "cpu")
-            });
+            let candidate_accel = installed_accelerator()
+                .or_else(|| detect_backends().into_iter().find(|&b| b != "cpu"));
             if let Some(accel) = candidate_accel {
                 match ensure_backend_plugin(accel, auto_dl).and_then(|p| {
                     let (api, client) = load_client(&p)?;
@@ -356,8 +356,11 @@ impl Engine {
                 .lock()
                 .map_err(|_| Error::msg("Metal compile lock poisoned"))?;
             let seq = METAL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("jacobi_metal_{}_{}.mlir", std::process::id(), seq));
+            let path = std::env::temp_dir().join(format!(
+                "jacobi_metal_{}_{}.mlir",
+                std::process::id(),
+                seq
+            ));
             fs::write(&path, mlir)?;
             let owned = fs::read_to_string(&path)?;
             let _ = fs::remove_file(&path);
@@ -552,8 +555,8 @@ impl Engine {
     }
 
     /// Dispatch execution asynchronously on the PJRT device, returning output buffers and
-    /// an optional [`PendingEvent`] so host preprocessing or prefetching can overlap with execution.
-    pub fn run_buffers_async(
+    /// an optional completion event so host preprocessing or prefetching can overlap with execution.
+    pub(crate) fn run_buffers_async(
         &self,
         executable: &LoadedExecutable,
         inputs: &[Buffer],
@@ -688,7 +691,7 @@ pub fn fnv64(bytes: &[u8]) -> u64 {
     h
 }
 
-fn load_cached(client: &Client, dir: &PathBuf, hash: u64, keyed: &str) -> Option<LoadedExecutable> {
+fn load_cached(client: &Client, dir: &Path, hash: u64, keyed: &str) -> Option<LoadedExecutable> {
     let mlir_path = dir.join(format!("{:016x}.mlir", hash));
     let exec_path = dir.join(format!("{:016x}.exec", hash));
     if fs::read_to_string(&mlir_path).ok()? != keyed {
@@ -698,7 +701,7 @@ fn load_cached(client: &Client, dir: &PathBuf, hash: u64, keyed: &str) -> Option
     client.deserialize_and_load(&bytes).ok()
 }
 
-fn store_cache(executable: &LoadedExecutable, dir: &PathBuf, hash: u64, keyed: &str) {
+fn store_cache(executable: &LoadedExecutable, dir: &Path, hash: u64, keyed: &str) {
     let Ok(serialized) = executable.serialize() else {
         return;
     };
@@ -733,52 +736,85 @@ pub struct HostTensor {
 impl HostTensor {
     pub fn from_f32(data: Vec<f32>, shape: Vec<usize>) -> Result<Self> {
         check_len(data.len(), &shape)?;
-        Ok(Self { data: HostData::F32(data), shape })
+        Ok(Self {
+            data: HostData::F32(data),
+            shape,
+        })
     }
 
     pub fn from_f64(data: Vec<f64>, shape: Vec<usize>) -> Result<Self> {
         check_len(data.len(), &shape)?;
-        Ok(Self { data: HostData::F64(data), shape })
+        Ok(Self {
+            data: HostData::F64(data),
+            shape,
+        })
     }
 
     pub fn from_i32(data: Vec<i32>, shape: Vec<usize>) -> Result<Self> {
         check_len(data.len(), &shape)?;
-        Ok(Self { data: HostData::I32(data), shape })
+        Ok(Self {
+            data: HostData::I32(data),
+            shape,
+        })
     }
 
     pub fn from_i64(data: Vec<i64>, shape: Vec<usize>) -> Result<Self> {
         check_len(data.len(), &shape)?;
-        Ok(Self { data: HostData::I64(data), shape })
+        Ok(Self {
+            data: HostData::I64(data),
+            shape,
+        })
     }
 
     pub fn from_u32(data: Vec<u32>, shape: Vec<usize>) -> Result<Self> {
         check_len(data.len(), &shape)?;
-        Ok(Self { data: HostData::U32(data), shape })
+        Ok(Self {
+            data: HostData::U32(data),
+            shape,
+        })
     }
 
     pub fn from_bool(data: Vec<bool>, shape: Vec<usize>) -> Result<Self> {
         check_len(data.len(), &shape)?;
-        Ok(Self { data: HostData::Bool(data), shape })
+        Ok(Self {
+            data: HostData::Bool(data),
+            shape,
+        })
     }
 
     pub fn scalar_f32(v: f32) -> Self {
-        Self { data: HostData::F32(vec![v]), shape: vec![] }
+        Self {
+            data: HostData::F32(vec![v]),
+            shape: vec![],
+        }
     }
 
     pub fn scalar_f64(v: f64) -> Self {
-        Self { data: HostData::F64(vec![v]), shape: vec![] }
+        Self {
+            data: HostData::F64(vec![v]),
+            shape: vec![],
+        }
     }
 
     pub fn scalar_i32(v: i32) -> Self {
-        Self { data: HostData::I32(vec![v]), shape: vec![] }
+        Self {
+            data: HostData::I32(vec![v]),
+            shape: vec![],
+        }
     }
 
     pub fn scalar_i64(v: i64) -> Self {
-        Self { data: HostData::I64(vec![v]), shape: vec![] }
+        Self {
+            data: HostData::I64(vec![v]),
+            shape: vec![],
+        }
     }
 
     pub fn scalar_u32(v: u32) -> Self {
-        Self { data: HostData::U32(vec![v]), shape: vec![] }
+        Self {
+            data: HostData::U32(vec![v]),
+            shape: vec![],
+        }
     }
 
     pub fn shape(&self) -> &[usize] {
@@ -811,28 +847,40 @@ impl HostTensor {
     pub fn as_f32(&self) -> Result<&[f32]> {
         match &self.data {
             HostData::F32(v) => Ok(v),
-            _ => Err(Error::msg(format!("expected f32 tensor, got {}", self.dtype()))),
+            _ => Err(Error::msg(format!(
+                "expected f32 tensor, got {}",
+                self.dtype()
+            ))),
         }
     }
 
     pub fn as_f64(&self) -> Result<&[f64]> {
         match &self.data {
             HostData::F64(v) => Ok(v),
-            _ => Err(Error::msg(format!("expected f64 tensor, got {}", self.dtype()))),
+            _ => Err(Error::msg(format!(
+                "expected f64 tensor, got {}",
+                self.dtype()
+            ))),
         }
     }
 
     pub fn as_i32(&self) -> Result<&[i32]> {
         match &self.data {
             HostData::I32(v) => Ok(v),
-            _ => Err(Error::msg(format!("expected i32 tensor, got {}", self.dtype()))),
+            _ => Err(Error::msg(format!(
+                "expected i32 tensor, got {}",
+                self.dtype()
+            ))),
         }
     }
 
     pub fn as_i64(&self) -> Result<&[i64]> {
         match &self.data {
             HostData::I64(v) => Ok(v),
-            _ => Err(Error::msg(format!("expected i64 tensor, got {}", self.dtype()))),
+            _ => Err(Error::msg(format!(
+                "expected i64 tensor, got {}",
+                self.dtype()
+            ))),
         }
     }
 

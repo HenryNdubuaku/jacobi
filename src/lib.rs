@@ -1,68 +1,60 @@
 //! # Jacobi
 //!
-//! A minimalist machine learning framework for Rust with PyTorch-style ergonomics,
-//! compiled to CPUs, GPUs (NVIDIA CUDA, Apple Metal, AMD ROCm), and TPUs via XLA/PJRT.
+//! A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs
+//! (CUDA, Metal, ROCm), and TPUs.
 //!
-//! - **Zero runtime setup:** Direct PJRT C ABI bindings (`dlopen`/`dlsym`);
-//!   plugins auto-download on first use (`cargo add jacobi` and run).
-//! - **PyTorch-style ergonomics, XLA speed:** Implicit default backend, implicit RNG
-//!   (`manual_seed`, `Tensor::rand`, `Tensor::randn`, `Tensor::randint`, `Tensor::randperm`,
-//!   `nn::dropout`, `Tensor::sample`) automatically threaded through `jit`, `for_loop`,
-//!   `while_loop`, and `vmap`, plus stateful optimizers (`Sgd`, `Adam`, `AdamW`).
-//! - **Hugging Face ecosystem native:** Powered by official `tokenizers`, `safetensors`,
-//!   and `hf-hub` crates (`Tokenizer::from_pretrained`, `hub::load_safetensors`,
-//!   `hub::load_dataset`).
-//! - **`#[module]` macro:** Marks any Rust struct as differentiable, serializable,
-//!   and compatible with [`jit`], [`grad()`], [`vmap`], [`for_loop`], and optimizers.
+//! - Zero runtime setup. PJRT plugins download automatically on first use with no
+//!   `protoc` or `libclang` required.
+//! - Composable transforms including [`jit`], [`grad`], [`vmap`], [`for_loop`], and
+//!   [`scan`], with buffer donation, async dispatch, and mixed-precision autocast.
+//! - PyTorch-style ergonomics via `#[module]`, [`nn`] layers, stateful [`optim`]
+//!   optimizers, and implicit device-resident RNG.
+//! - Native Hugging Face integration (`tokenizers`, `safetensors`, `hf-hub`, Datasets)
+//!   plus memory-mapped `.safetensors`/`.npy`, ONNX export, StableHLO export, and HTTP serving.
 
 extern crate self as jacobi;
 
-pub mod einsum;
-pub mod emit;
+pub(crate) mod backend;
+pub(crate) mod ir;
+
 pub mod error;
-pub mod grad;
-pub mod graph;
 #[cfg(feature = "hf")]
 pub mod hub;
 pub mod io;
 pub mod module;
 pub mod nn;
 pub mod optim;
-pub mod pjrt;
 pub mod rng;
 pub mod runtime;
-pub mod setup;
 pub mod tensor;
-pub mod trace;
 pub mod transform;
 
-pub use einsum::einsum;
 pub use error::{Error, Result};
-pub use graph::Dtype;
 #[cfg(feature = "hf")]
 pub use io::text::Tokenizer;
-pub use jacobi_macros::{module, Module};
-pub use module::{leaves, module_map, module_zip_map, named_leaves, unflatten, Module};
+pub use ir::graph::Dtype;
+pub use ir::trace::with_autocast;
+pub use jacobi_macros::{Module, module};
+pub use module::{Module, leaves, module_map, module_zip_map, named_leaves, unflatten};
 pub use rng::{manual_seed, rand, rand_uniform, randint, randn, randperm, set_seed};
 pub use runtime::{
-    backend_name, default_engine, set_engine, use_backend, Backend, Engine, EngineConfig, HostData,
-    HostTensor, Prefetcher,
+    Backend, Engine, EngineConfig, HostData, HostTensor, Prefetcher, backend_name, default_engine,
+    installed_accelerator, set_engine, use_backend,
 };
-pub use tensor::Tensor;
-pub use trace::with_autocast;
+pub use tensor::{Tensor, einsum};
 pub use transform::{
-    eval, for_loop, grad, jacobian, jit, jit_autocast, jit_on, scan, value_and_grad, vmap,
-    while_loop, JitFn, PendingCall,
+    JitFn, PendingCall, eval, for_loop, grad, jacobian, jit, jit_autocast, jit_on, scan,
+    value_and_grad, vmap, while_loop,
 };
 
 pub mod prelude {
-    pub use crate::einsum::einsum;
     pub use crate::error::{Error, Result};
-    pub use crate::graph::Dtype;
     #[cfg(feature = "hf")]
     pub use crate::hub;
     #[cfg(feature = "hf")]
     pub use crate::io::text::Tokenizer;
+    pub use crate::ir::graph::Dtype;
+    pub use crate::ir::trace::with_autocast;
     pub use crate::module::Module;
     pub use crate::nn::{
         self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, Dropout, Embedding, LayerNorm,
@@ -70,12 +62,11 @@ pub mod prelude {
     };
     pub use crate::optim::{self, Adam, AdamW, Sgd};
     pub use crate::rng::{manual_seed, rand, rand_uniform, randint, randn, randperm, set_seed};
-    pub use crate::runtime::{backend_name, use_backend, Backend, HostTensor, Prefetcher};
-    pub use crate::tensor::Tensor;
-    pub use crate::trace::with_autocast;
+    pub use crate::runtime::{Backend, HostTensor, Prefetcher, backend_name, use_backend};
+    pub use crate::tensor::{Tensor, einsum};
     pub use crate::transform::{
-        eval, for_loop, grad, jacobian, jit, jit_autocast, scan, value_and_grad, vmap, while_loop,
-        JitFn, PendingCall,
+        JitFn, PendingCall, eval, for_loop, grad, jacobian, jit, jit_autocast, scan,
+        value_and_grad, vmap, while_loop,
     };
     pub use jacobi_macros::module;
 }

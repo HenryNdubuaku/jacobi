@@ -18,7 +18,11 @@ pub fn jacobi_home() -> Result<String> {
 }
 
 pub fn plugin_filename(backend: &str) -> String {
-    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let ext = if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
     format!("libpjrt_{}.{}", backend, ext)
 }
 
@@ -38,7 +42,11 @@ pub fn backend_path(backend: &str) -> Result<String> {
 pub fn installed_accelerator() -> Option<&'static str> {
     ["tpu", "cuda", "rocm", "oneapi", "metal"]
         .into_iter()
-        .find(|b| backend_path(b).map(|p| fs::metadata(p).is_ok()).unwrap_or(false))
+        .find(|b| {
+            backend_path(b)
+                .map(|p| fs::metadata(p).is_ok())
+                .unwrap_or(false)
+        })
 }
 
 pub fn detect_backends() -> Vec<&'static str> {
@@ -96,7 +104,10 @@ pub fn missing_libs(plugin_path: &str) -> String {
 }
 
 pub fn install_backend(backend: &str) -> Result<String> {
-    if !matches!(backend, "cpu" | "cuda" | "rocm" | "oneapi" | "tpu" | "metal") {
+    if !matches!(
+        backend,
+        "cpu" | "cuda" | "rocm" | "oneapi" | "tpu" | "metal"
+    ) {
         return Err(Error::msg(format!(
             "unknown backend: {} (expected cpu, cuda, rocm, oneapi, tpu, or metal)",
             backend
@@ -122,7 +133,7 @@ pub fn install_backend(backend: &str) -> Result<String> {
             return Err(Error::msg(format!(
                 "no prebuilt PJRT plugin for {}-{}",
                 os, arch
-            )))
+            )));
         }
     };
     if matches!(backend, "rocm" | "oneapi" | "tpu") && platform != "linux-amd64" {
@@ -144,7 +155,11 @@ pub fn install_backend(backend: &str) -> Result<String> {
             dir = dir
         )
     } else if backend == "metal" {
-        let tag = if env::consts::ARCH == "aarch64" { "arm64" } else { "x86_64" };
+        let tag = if env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "x86_64"
+        };
         format!(
             "command -v unzip >/dev/null || {{ echo 'jacobi: metal plugin download needs unzip' >&2; exit 1; }}; \
              url=$(curl -fsSL https://pypi.org/simple/jax-metal/ | grep -o 'https://[^\"#]*{tag}\\.whl' | tail -1); \

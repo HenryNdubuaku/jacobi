@@ -2,9 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::backend::setup::jacobi_home;
 use crate::error::{Error, Result};
 use crate::runtime::fnv64;
-use crate::setup::jacobi_home;
 
 pub fn is_url(path: &str) -> bool {
     path.starts_with("http://") || path.starts_with("https://")

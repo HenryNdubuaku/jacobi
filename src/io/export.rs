@@ -1,12 +1,12 @@
 use std::fs;
 use std::path::Path;
 
-use crate::emit::build_module;
 use crate::error::{Error, Result};
-use crate::graph::{BVal, Node, OpKind, Val};
-use crate::module::{leaves, unflatten, Module};
+use crate::ir::emit::build_module;
+use crate::ir::graph::{BVal, Node, OpKind, Val};
+use crate::ir::trace::{with_active_trace, with_new_trace};
+use crate::module::{Module, leaves, unflatten};
 use crate::tensor::Tensor;
-use crate::trace::{with_active_trace, with_new_trace};
 
 /// Export a trained model's forward pass as standalone StableHLO MLIR with weights baked in.
 pub fn export_mlir<P, I, O>(

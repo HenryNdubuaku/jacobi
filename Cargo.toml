@@ -6,7 +6,8 @@ resolver = "2"
 name = "jacobi"
 version = "0.1.0"
 edition = "2024"
-description = "A minimalist JAX-style machine learning framework for Rust compiled to CPUs, GPUs, and TPUs via XLA/PJRT"
+rust-version = "1.85"
+description = "A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs, and TPUs"
 license = "Apache-2.0"
 repository = "https://github.com/HenryNdubuaku/jacobi"
 homepage = "https://henryndubuaku.github.io/jacobi/"
@@ -14,7 +15,7 @@ documentation = "https://henryndubuaku.github.io/jacobi/"
 readme = "README.md"
 keywords = ["machine-learning", "deep-learning", "xla", "pjrt", "autodiff"]
 categories = ["science", "algorithms"]
-exclude = [".github/*", "assets/*", "docs/*", "mkdocs.yml", "benchmark.sh"]
+exclude = [".github/*", "assets/*", "docs/*", "notebooks/*", "mkdocs.yml", "benchmark.sh"]
 
 [lib]
 name = "jacobi"

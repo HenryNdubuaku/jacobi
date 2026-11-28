@@ -1,0 +1,339 @@
+use super::{eval, module_error_like};
+use crate::error::{Error, Result};
+use crate::ir::graph::{BVal, OpKind, Val, per_shape};
+use crate::ir::trace::{is_tracing, with_active_trace};
+use crate::module::{Module, leaves, unflatten};
+use crate::tensor::Tensor;
+
+/// Reverse-mode automatic differentiation returning both `(value, gradients)` with respect to `params`.
+pub fn value_and_grad<P: Module>(f: impl Fn(P) -> Tensor, params: &P) -> (Tensor, P) {
+    if !is_tracing() {
+        return match eval(|| value_and_grad_traced(&f, params)) {
+            Ok(pair) => pair,
+            Err(e) => (Tensor::from_error(e.clone()), module_error_like(params, &e)),
+        };
+    }
+    value_and_grad_traced(&f, params)
+}
+
+fn value_and_grad_traced<P: Module>(f: &dyn Fn(P) -> Tensor, params: &P) -> (Tensor, P) {
+    let in_leaves = leaves(params);
+    let barrier_res: Result<(Vec<Tensor>, Vec<BVal>)> = with_active_trace(|tr| {
+        let mut barrier_tensors = Vec::with_capacity(in_leaves.len());
+        let mut barrier_bvals = Vec::with_capacity(in_leaves.len());
+        let vmap_prefix = tr.vmap_prefix.clone();
+        for t in &in_leaves {
+            let mut b = tr.lift(t)?;
+            if b.bdims < vmap_prefix.len() {
+                let per = per_shape(&b);
+                let lifted = tr.graph.align(&b, &vmap_prefix, &per);
+                b = BVal {
+                    val: lifted,
+                    bdims: vmap_prefix.len(),
+                };
+            }
+            let val = tr.graph.emit(
+                OpKind::Barrier,
+                vec![b.val.id],
+                b.val.shape.clone(),
+                b.val.dtype,
+            );
+            let bv = BVal {
+                val,
+                bdims: b.bdims,
+            };
+            barrier_tensors.push(tr.wrap(bv.clone()));
+            barrier_bvals.push(bv);
+        }
+        tr.grad_depth += 1;
+        Ok((barrier_tensors, barrier_bvals))
+    })
+    .unwrap();
+
+    let (barrier_tensors, barrier_bvals) = match barrier_res {
+        Ok(v) => v,
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e.clone()));
+            return (Tensor::from_error(e.clone()), module_error_like(params, &e));
+        }
+    };
+
+    let target_tree = match unflatten(params, &barrier_tensors) {
+        Ok(t) => t,
+        Err(e) => {
+            with_active_trace(|tr| {
+                tr.grad_depth -= 1;
+                tr.record_error(e.clone());
+            });
+            return (Tensor::from_error(e.clone()), module_error_like(params, &e));
+        }
+    };
+
+    let y = f(target_tree);
+
+    let grad_res: Result<Vec<Tensor>> = with_active_trace(|tr| {
+        tr.grad_depth -= 1;
+        let yb = tr.lift(&y)?;
+        let per = per_shape(&yb);
+        if !per.is_empty() {
+            return Err(Error::msg(format!(
+                "grad requires a scalar-valued function, got shape {:?}",
+                per
+            )));
+        }
+        let seed = {
+            let one = tr.graph.constant(1.0, yb.val.dtype);
+            if yb.bdims > 0 {
+                tr.graph.broadcast(&one, &yb.val.shape.clone())
+            } else {
+                one
+            }
+        };
+        let target_vals: Vec<Val> = barrier_bvals.iter().map(|b| b.val.clone()).collect();
+        let grads = tr.graph.backward(&yb.val, &target_vals, seed)?;
+        Ok(grads
+            .into_iter()
+            .zip(&barrier_bvals)
+            .map(|(val, b)| {
+                tr.wrap(BVal {
+                    val,
+                    bdims: b.bdims,
+                })
+            })
+            .collect())
+    })
+    .unwrap();
+
+    match grad_res {
+        Ok(grad_leaves) => match unflatten(params, &grad_leaves) {
+            Ok(g) => (y, g),
+            Err(e) => {
+                with_active_trace(|tr| tr.record_error(e.clone()));
+                (y, module_error_like(params, &e))
+            }
+        },
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e.clone()));
+            (y, module_error_like(params, &e))
+        }
+    }
+}
+
+/// Reverse-mode automatic differentiation returning gradients matching `params`.
+pub fn grad<P: Module>(f: impl Fn(P) -> Tensor, params: &P) -> P {
+    value_and_grad(f, params).1
+}
+
+/// Compute the full Jacobian of a vector-valued function `f: Tensor -> Tensor`.
+pub fn jacobian(f: impl Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
+    if !is_tracing() {
+        return match eval(|| jacobian_traced(&f, x)) {
+            Ok(j) => j,
+            Err(e) => Tensor::from_error(e),
+        };
+    }
+    jacobian_traced(&f, x)
+}
+
+fn jacobian_traced(f: &dyn Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
+    let barrier_res: Result<(Tensor, BVal)> = with_active_trace(|tr| {
+        let b = tr.lift(x)?;
+        let val = tr.graph.emit(
+            OpKind::Barrier,
+            vec![b.val.id],
+            b.val.shape.clone(),
+            b.val.dtype,
+        );
+        let bv = BVal {
+            val,
+            bdims: b.bdims,
+        };
+        tr.grad_depth += 1;
+        Ok((tr.wrap(bv.clone()), bv))
+    })
+    .unwrap();
+
+    let (x_bar, xb) = match barrier_res {
+        Ok(v) => v,
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e.clone()));
+            return Tensor::from_error(e);
+        }
+    };
+
+    let y = f(x_bar);
+
+    with_active_trace(|tr| {
+        tr.grad_depth -= 1;
+        let res = (|| -> Result<BVal> {
+            let yb = tr.lift(&y)?;
+            let per = per_shape(&yb);
+            if per.len() != 1 {
+                return Err(Error::msg(format!(
+                    "jacobian requires a 1D vector output, got shape {:?} (use grad for scalars)",
+                    per
+                )));
+            }
+            let m = per[0];
+            let mut row_shape: Vec<usize> = xb.val.shape[..xb.bdims].to_vec();
+            row_shape.push(1);
+            row_shape.extend(&xb.val.shape[xb.bdims..]);
+            let mut rows = Vec::with_capacity(m);
+            for i in 0..m {
+                let mut oh = vec![0.0f64; m];
+                oh[i] = 1.0;
+                let hot = tr
+                    .graph
+                    .emit(OpKind::DenseConst(oh), vec![], vec![m], yb.val.dtype);
+                let seed = if yb.bdims == 0 {
+                    hot
+                } else {
+                    tr.graph
+                        .broadcast_along(&hot, &yb.val.shape.clone(), vec![yb.bdims])
+                };
+                let row = tr
+                    .graph
+                    .backward(&yb.val, std::slice::from_ref(&xb.val), seed)?
+                    .remove(0);
+                rows.push(tr.graph.reshape(&row, row_shape.clone()).id);
+            }
+            let mut shape: Vec<usize> = xb.val.shape[..xb.bdims].to_vec();
+            shape.push(m);
+            shape.extend(&xb.val.shape[xb.bdims..]);
+            let val = if rows.len() == 1 {
+                tr.graph.val(rows[0])
+            } else {
+                tr.graph
+                    .emit(OpKind::Concat(xb.bdims), rows, shape, xb.val.dtype)
+            };
+            Ok(BVal {
+                val,
+                bdims: xb.bdims,
+            })
+        })();
+        match res {
+            Ok(bval) => tr.wrap(bval),
+            Err(e) => {
+                tr.record_error(e.clone());
+                let dummy = tr.dummy();
+                tr.wrap(dummy)
+            }
+        }
+    })
+    .unwrap()
+}
+
+/// Vectorizing map over axis 0 of all tensor leaves in `inputs`.
+pub fn vmap<I: Module, O: Module>(f: impl Fn(I) -> O, inputs: &I) -> O {
+    if !is_tracing() {
+        return eval(|| vmap_traced(&f, inputs)).expect("eager vmap failed");
+    }
+    vmap_traced(&f, inputs)
+}
+
+fn vmap_traced<I: Module, O: Module>(f: &dyn Fn(I) -> O, inputs: &I) -> O {
+    let in_leaves = leaves(inputs);
+    let prep: Result<(Vec<Tensor>, usize, Vec<usize>, usize)> = with_active_trace(|tr| {
+        if in_leaves.is_empty() {
+            return Err(Error::msg(
+                "vmap requires at least one tensor input to map over",
+            ));
+        }
+        let mut bvals = Vec::with_capacity(in_leaves.len());
+        let mut k = 0usize;
+        let mut prefix = Vec::new();
+        for t in &in_leaves {
+            let b = tr.lift(t)?;
+            if b.bdims > k {
+                k = b.bdims;
+                prefix = b.val.shape[..k].to_vec();
+            }
+            bvals.push(b);
+        }
+        let mut lifted = Vec::with_capacity(bvals.len());
+        let mut axis_len: Option<usize> = None;
+        for b in bvals {
+            let lb = if b.bdims == k {
+                b
+            } else {
+                let per = per_shape(&b);
+                let mut target = prefix.clone();
+                target.extend(&per);
+                let mut dims: Vec<usize> = (0..b.bdims).collect();
+                dims.extend(k..k + per.len());
+                let val = tr.graph.broadcast_along(&b.val, &target, dims);
+                BVal { val, bdims: k }
+            };
+            let n = *lb
+                .val
+                .shape
+                .get(k)
+                .ok_or_else(|| Error::msg("vmap arguments must have rank >= 1"))?;
+            if *axis_len.get_or_insert(n) != n {
+                return Err(Error::msg(format!(
+                    "vmap arguments must share axis 0 size: {} vs {}",
+                    axis_len.unwrap(),
+                    n
+                )));
+            }
+            lifted.push(tr.wrap(BVal {
+                val: lb.val,
+                bdims: k + 1,
+            }));
+        }
+        Ok((lifted, k, prefix, axis_len.unwrap()))
+    })
+    .unwrap();
+
+    let (mapped_leaves, k, prefix, n) = match prep {
+        Ok(v) => v,
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e));
+            return f(unflatten(inputs, &in_leaves).unwrap());
+        }
+    };
+
+    let mapped_in = unflatten(inputs, &mapped_leaves).unwrap();
+    let prev_prefix = with_active_trace(|tr| {
+        let prev = tr.vmap_prefix.clone();
+        let mut next = prefix.clone();
+        next.push(n);
+        tr.vmap_prefix = next;
+        prev
+    })
+    .unwrap();
+    let out = f(mapped_in);
+    with_active_trace(|tr| {
+        tr.vmap_prefix = prev_prefix;
+    });
+    let out_leaves = leaves(&out);
+
+    let unmapped: Result<Vec<Tensor>> = with_active_trace(|tr| {
+        let mut res = Vec::with_capacity(out_leaves.len());
+        for t in &out_leaves {
+            let y = tr.lift(t)?;
+            let val = if y.bdims == k + 1 {
+                y.val
+            } else {
+                let per = per_shape(&y);
+                let mut target = prefix.clone();
+                target.push(n);
+                target.extend(&per);
+                let mut dims: Vec<usize> = (0..y.bdims).collect();
+                dims.extend(k + 1..k + 1 + per.len());
+                tr.graph.broadcast_along(&y.val, &target, dims)
+            };
+            res.push(tr.wrap(BVal { val, bdims: k }));
+        }
+        Ok(res)
+    })
+    .unwrap();
+
+    match unmapped {
+        Ok(ls) => unflatten(&out, &ls).unwrap(),
+        Err(e) => {
+            with_active_trace(|tr| tr.record_error(e));
+            out
+        }
+    }
+}

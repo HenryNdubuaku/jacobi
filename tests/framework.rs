@@ -175,8 +175,22 @@ fn vision_conv2d_pool_pad_resize_and_grads() -> Result<()> {
     let mut k_minus = k_plus.clone();
     k_plus[0] += eps;
     k_minus[0] -= eps;
-    let fp = x.conv2d(&Tensor::from_f32(&k_plus, &[2, 3, 2, 3]), [1, 2], [(1, 0), (1, 1)]).sum().item()?;
-    let fm = x.conv2d(&Tensor::from_f32(&k_minus, &[2, 3, 2, 3]), [1, 2], [(1, 0), (1, 1)]).sum().item()?;
+    let fp = x
+        .conv2d(
+            &Tensor::from_f32(&k_plus, &[2, 3, 2, 3]),
+            [1, 2],
+            [(1, 0), (1, 1)],
+        )
+        .sum()
+        .item()?;
+    let fm = x
+        .conv2d(
+            &Tensor::from_f32(&k_minus, &[2, 3, 2, 3]),
+            [1, 2],
+            [(1, 0), (1, 1)],
+        )
+        .sum()
+        .item()?;
     approx_eq(dk.to_vec_f32()?[0], (fp - fm) / (2.0 * eps), 1e-2);
 
     // PyTorch-order Conv2d(in_ch, out_ch, kernel_size).stride(2)
@@ -185,17 +199,25 @@ fn vision_conv2d_pool_pad_resize_and_grads() -> Result<()> {
     assert_eq!(conv_out.shape(), vec![2, 3, 3, 4]);
 
     let img = Tensor::from_f32(
-        &[1.0, 3.0, 2.0, 4.0, 5.0, 6.0, 8.0, 7.0, 9.0, 1.0, 0.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        &[
+            1.0, 3.0, 2.0, 4.0, 5.0, 6.0, 8.0, 7.0, 9.0, 1.0, 0.0, 2.0, 3.0, 4.0, 5.0, 6.0,
+        ],
         &[1, 4, 4, 1],
     );
     let mp = img.max_pool2d([2, 2], [2, 2], [(0, 0), (0, 0)]);
     assert_eq!(mp.to_vec_f32()?, vec![6.0, 8.0, 9.0, 6.0]);
-    let dmp = grad(|im| im.max_pool2d([2, 2], [2, 2], [(0, 0), (0, 0)]).sum(), &img);
+    let dmp = grad(
+        |im| im.max_pool2d([2, 2], [2, 2], [(0, 0), (0, 0)]).sum(),
+        &img,
+    );
     approx_eq(dmp.sum().item()?, 4.0, 1e-5);
 
     let ap = img.avg_pool2d([2, 2], [2, 2], [(0, 0), (0, 0)]);
     approx_eq(ap.to_vec_f32()?[0], (1.0 + 3.0 + 5.0 + 6.0) / 4.0, 1e-5);
-    let dap = grad(|im| im.avg_pool2d([2, 2], [2, 2], [(0, 0), (0, 0)]).sum(), &img);
+    let dap = grad(
+        |im| im.avg_pool2d([2, 2], [2, 2], [(0, 0), (0, 0)]).sum(),
+        &img,
+    );
     for v in dap.to_vec_f32()? {
         approx_eq(v, 0.25, 1e-5);
     }
@@ -267,7 +289,12 @@ fn implicit_pytorch_rng_across_eager_jit_loops_and_vmap() -> Result<()> {
     perm.sort();
     assert_eq!(perm, vec![0, 1, 2, 3, 4, 5]);
     let d_out = nn::dropout(&Tensor::ones(&[16]), 0.5);
-    assert!(d_out.to_vec_f32()?.iter().all(|&v| v == 0.0 || (v - 2.0).abs() < 1e-5));
+    assert!(
+        d_out
+            .to_vec_f32()?
+            .iter()
+            .all(|&v| v == 0.0 || (v - 2.0).abs() < 1e-5)
+    );
     let tok = Tensor::from_f32(&[-100.0, 100.0, -100.0], &[3]).sample();
     assert_eq!(tok.to_host()?.as_i32()?, &[1]);
     Ok(())
@@ -320,7 +347,7 @@ fn nn_optim_and_module_macro_training() -> Result<()> {
         l2: Linear::new(16, 1),
         scale: 1.0,
     };
-    assert_eq!(model.num_params(), 2 * 16 + 16 + 16 + 16 + 16 * 1 + 1);
+    assert_eq!(model.num_params(), 2 * 16 + 16 + 16 + 16 + 16 + 1);
 
     let x = Tensor::from_f32(&[0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], &[4, 2]);
     let y = Tensor::from_f32(&[0.0, 1.0, 1.0, 0.0], &[4, 1]);
@@ -336,7 +363,12 @@ fn nn_optim_and_module_macro_training() -> Result<()> {
         })
     })?;
     let after = eval(|| nn::mse_loss(&trained.forward(&x), &y))?.item()?;
-    assert!(after < before * 0.2, "XOR loss should drop sharply: {} -> {}", before, after);
+    assert!(
+        after < before * 0.2,
+        "XOR loss should drop sharply: {} -> {}",
+        before,
+        after
+    );
 
     // Dynamic set_lr works across jit calls without recompilation
     let mut m2 = model;
@@ -406,7 +438,8 @@ fn low_precision_bf16_f16_fp8_and_fp4_training() -> Result<()> {
     }
     impl TinyMlp {
         fn forward(&self, x: &Tensor) -> Tensor {
-            self.l2.forward(&self.ln.forward(&self.l1.forward(x)).relu())
+            self.l2
+                .forward(&self.ln.forward(&self.l1.forward(x)).relu())
         }
     }
 
@@ -468,7 +501,10 @@ fn low_precision_bf16_f16_fp8_and_fp4_training() -> Result<()> {
         }
     });
     let fp8_mlir = fp8_step.mlir(&(model.clone(), opt.clone()))?;
-    assert!(fp8_mlir.contains("f8E4M3FN"), "expected f8E4M3FN dot_general in MLIR");
+    assert!(
+        fp8_mlir.contains("f8E4M3FN"),
+        "expected f8E4M3FN dot_general in MLIR"
+    );
     let (mut m8, mut o8) = (model.clone(), opt.clone());
     let mut fp8_first = 0.0;
     let mut fp8_last = 0.0;
@@ -504,7 +540,10 @@ fn low_precision_bf16_f16_fp8_and_fp4_training() -> Result<()> {
         }
     });
     let fp4_mlir = fp4_step.mlir(&(model.clone(), opt.clone()))?;
-    assert!(fp4_mlir.contains("f4E2M1FN"), "expected f4E2M1FN dot_general in MLIR");
+    assert!(
+        fp4_mlir.contains("f4E2M1FN"),
+        "expected f4E2M1FN dot_general in MLIR"
+    );
     let (mut m4, mut o4) = (model, opt);
     let mut fp4_first = 0.0;
     let mut fp4_last = 0.0;
@@ -526,9 +565,22 @@ fn low_precision_bf16_f16_fp8_and_fp4_training() -> Result<()> {
 }
 
 fn assert_close(actual: &[f32], expected: &[f32], tol: f32) {
-    assert_eq!(actual.len(), expected.len(), "length mismatch: {} vs {}", actual.len(), expected.len());
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "length mismatch: {} vs {}",
+        actual.len(),
+        expected.len()
+    );
     for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
-        assert!((a - b).abs() <= tol, "mismatch at {}: {} vs {} (tol={})", i, a, b, tol);
+        assert!(
+            (a - b).abs() <= tol,
+            "mismatch at {}: {} vs {} (tol={})",
+            i,
+            a,
+            b,
+            tol
+        );
     }
 }
 
@@ -559,14 +611,13 @@ fn buffer_donation_async_dispatch_prefetch_and_autocast() -> Result<()> {
     assert!(!no_donate.mlir(&w1)?.contains("tf.aliasing_output"));
 
     // 2. Async dispatch + host Prefetcher overlapping batch preparation with execution
-    let batches = (0..4usize).map(|i| {
-        HostTensor::from_f32(vec![(i + 1) as f32; 4], vec![4]).unwrap()
-    });
-    let mut prefetcher = Prefetcher::new(batches, 2);
+    let batches =
+        (0..4usize).map(|i| HostTensor::from_f32(vec![(i + 1) as f32; 4], vec![4]).unwrap());
+    let prefetcher = Prefetcher::new(batches, 2);
     let square = jit(|x: Tensor| &x * &x);
     let mut pending: Option<PendingCall<Tensor>> = None;
     let mut results = Vec::new();
-    while let Some(host_batch) = prefetcher.next() {
+    for host_batch in prefetcher {
         let t = Tensor::from_host(&host_batch);
         if let Some(prev) = pending.take() {
             let out: Tensor = prev.wait()?;
@@ -599,11 +650,14 @@ fn buffer_donation_async_dispatch_prefetch_and_autocast() -> Result<()> {
     let opt = AdamW::new(&net, 1e-2);
     let ax = Tensor::randn(&[4, 6, 6, 2]);
     let ay = Tensor::randn(&[4, 2]);
-    let auto_step = jit_autocast(Dtype::BF16, move |(mut m, mut o): (AutoNet, AdamW<AutoNet>)| {
-        let (loss, grads) = value_and_grad(|p| nn::mse_loss(&p.forward(&ax), &ay), &m);
-        o.step(&mut m, &grads);
-        (m, o, loss)
-    });
+    let auto_step = jit_autocast(
+        Dtype::BF16,
+        move |(mut m, mut o): (AutoNet, AdamW<AutoNet>)| {
+            let (loss, grads) = value_and_grad(|p| nn::mse_loss(&p.forward(&ax), &ay), &m);
+            o.step(&mut m, &grads);
+            (m, o, loss)
+        },
+    );
     let auto_mlir = auto_step.mlir(&(net.clone(), opt.clone()))?;
     assert!(
         auto_mlir.contains("bf16") && auto_mlir.contains("-> tensor<4x6x6x4xf32>"),
@@ -620,7 +674,12 @@ fn buffer_donation_async_dispatch_prefetch_and_autocast() -> Result<()> {
         }
         l1 = loss.item()?;
     }
-    assert!(l1 < l0, "autocast training should decrease loss: {} -> {}", l0, l1);
+    assert!(
+        l1 < l0,
+        "autocast training should decrease loss: {} -> {}",
+        l0,
+        l1
+    );
     Ok(())
 }
 
@@ -671,7 +730,11 @@ fn blelloch_cumsum_einsum_and_nd_gather_scatter_vjp() -> Result<()> {
         1e-4,
     );
     let sq = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], &[3, 3]);
-    assert_close(&einsum("ii->i", &[&sq]).to_vec_f32()?, &[1.0, 5.0, 9.0], 1e-5);
+    assert_close(
+        &einsum("ii->i", &[&sq]).to_vec_f32()?,
+        &[1.0, 5.0, 9.0],
+        1e-5,
+    );
     assert!((einsum("ii->", &[&sq]).item()? - 15.0).abs() < 1e-5);
     let u = Tensor::from_f32(&[1.0, 2.0], &[2]);
     let v = Tensor::from_f32(&[3.0, 4.0, 5.0], &[3]);
@@ -690,7 +753,9 @@ fn blelloch_cumsum_einsum_and_nd_gather_scatter_vjp() -> Result<()> {
 
     // 3. General N-D gather, scatter_add, and windowed dynamic_slice VJPs
     let src = Tensor::from_f32(
-        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+        &[
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ],
         &[2, 2, 3],
     );
     let idx = Tensor::from_i32(&[2, 0, 1, 1, 0, 2, 2, 1], &[2, 2, 2]);
@@ -722,14 +787,22 @@ fn blelloch_cumsum_einsum_and_nd_gather_scatter_vjp() -> Result<()> {
     let sidx = Tensor::from_i32(&[0, 2, 0, 1, 1, 2], &[2, 3]);
     let upd = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
     let scattered = base.scatter_add(1, &sidx, &upd);
-    assert_close(&scattered.to_vec_f32()?, &[4.0, 0.0, 2.0, 0.0, 9.0, 6.0], 1e-5);
+    assert_close(
+        &scattered.to_vec_f32()?,
+        &[4.0, 0.0, 2.0, 0.0, 9.0, 6.0],
+        1e-5,
+    );
     let weights = Tensor::from_f32(&[2.0, 3.0, 5.0, 7.0, 11.0, 13.0], &[2, 3]);
     let (dbase, dupd) = grad(
         |(b, u): (Tensor, Tensor)| (&b.scatter_add(1, &sidx, &u) * &weights).sum(),
         &(base, upd),
     );
     assert_close(&dbase.to_vec_f32()?, &weights.to_vec_f32()?, 1e-5);
-    assert_close(&dupd.to_vec_f32()?, &[2.0, 5.0, 2.0, 11.0, 11.0, 13.0], 1e-5);
+    assert_close(
+        &dupd.to_vec_f32()?,
+        &[2.0, 5.0, 2.0, 11.0, 11.0, 13.0],
+        1e-5,
+    );
 
     // Windowed Gather VJP (dynamic_slice with vector of starts)
     let seq = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5]);
@@ -781,18 +854,32 @@ fn checkpointed_for_loop_vjp_and_scan() -> Result<()> {
         xp[i] += eps;
         xm[i] -= eps;
         let num_dx = (eval_f(&xp, &w_base)? - eval_f(&xm, &w_base)?) / (2.0 * eps);
-        assert!((dx_v[i] - num_dx).abs() < 1e-3, "dx[{}]: {} vs {}", i, dx_v[i], num_dx);
+        assert!(
+            (dx_v[i] - num_dx).abs() < 1e-3,
+            "dx[{}]: {} vs {}",
+            i,
+            dx_v[i],
+            num_dx
+        );
 
         let (mut wp, mut wm) = (w_base.clone(), w_base.clone());
         wp[i] += eps;
         wm[i] -= eps;
         let num_dw = (eval_f(&x_base, &wp)? - eval_f(&x_base, &wm)?) / (2.0 * eps);
-        assert!((dw_v[i] - num_dw).abs() < 1e-3, "dw[{}]: {} vs {}", i, dw_v[i], num_dw);
+        assert!(
+            (dw_v[i] - num_dw).abs() < 1e-3,
+            "dw[{}]: {} vs {}",
+            i,
+            dw_v[i],
+            num_dw
+        );
     }
 
     // 2. scan over a sequence [T=6, D=2] with RNN-style recurrence + gradients w.r.t. xs, init, and weight
     let xs = Tensor::from_f32(
-        &[0.1, 0.2, -0.3, 0.4, 0.5, -0.1, 0.2, 0.3, -0.4, 0.1, 0.6, -0.2],
+        &[
+            0.1, 0.2, -0.3, 0.4, 0.5, -0.1, 0.2, 0.3, -0.4, 0.1, 0.6, -0.2,
+        ],
         &[6, 2],
     );
     let h0 = Tensor::from_f32(&[0.05, -0.05], &[2]);
@@ -862,8 +949,13 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
     let mut k1m = k1p.clone();
     k1p[0] += eps;
     k1m[0] -= eps;
-    let num_dk1 = (x1.conv1d_grouped(&Tensor::from_f32(&k1p, &c1_dw.kernel.shape()), 2, (1, 1), 4).sum().item()?
-        - x1.conv1d_grouped(&Tensor::from_f32(&k1m, &c1_dw.kernel.shape()), 2, (1, 1), 4).sum().item()?)
+    let num_dk1 = (x1
+        .conv1d_grouped(&Tensor::from_f32(&k1p, &c1_dw.kernel.shape()), 2, (1, 1), 4)
+        .sum()
+        .item()?
+        - x1.conv1d_grouped(&Tensor::from_f32(&k1m, &c1_dw.kernel.shape()), 2, (1, 1), 4)
+            .sum()
+            .item()?)
         / (2.0 * eps);
     assert!((dk1.to_vec_f32()?[0] - num_dk1).abs() < 1e-3);
     assert_eq!(dx1.shape(), x1.shape());
@@ -875,26 +967,77 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
     assert_eq!(y2.shape(), vec![2, 3, 3, 6]);
     let target2 = Tensor::randn(&[2, 3, 3, 6]);
     let (dx2, dk2) = grad(
-        |(xi, ki): (Tensor, Tensor)| nn::mse_loss(&xi.conv2d_grouped(&ki, [2, 2], [(1, 1), (1, 1)], 2), &target2),
+        |(xi, ki): (Tensor, Tensor)| {
+            nn::mse_loss(
+                &xi.conv2d_grouped(&ki, [2, 2], [(1, 1), (1, 1)], 2),
+                &target2,
+            )
+        },
         &(x2.clone(), c2_g.kernel.clone()),
     );
     let mut x2p = x2.to_vec_f32()?;
     let mut x2m = x2p.clone();
     x2p[5] += eps;
     x2m[5] -= eps;
-    let num_dx2 = (nn::mse_loss(&Tensor::from_f32(&x2p, &x2.shape()).conv2d_grouped(&c2_g.kernel, [2, 2], [(1, 1), (1, 1)], 2), &target2).item()?
-        - nn::mse_loss(&Tensor::from_f32(&x2m, &x2.shape()).conv2d_grouped(&c2_g.kernel, [2, 2], [(1, 1), (1, 1)], 2), &target2).item()?)
+    let num_dx2 = (nn::mse_loss(
+        &Tensor::from_f32(&x2p, &x2.shape()).conv2d_grouped(
+            &c2_g.kernel,
+            [2, 2],
+            [(1, 1), (1, 1)],
+            2,
+        ),
+        &target2,
+    )
+    .item()?
+        - nn::mse_loss(
+            &Tensor::from_f32(&x2m, &x2.shape()).conv2d_grouped(
+                &c2_g.kernel,
+                [2, 2],
+                [(1, 1), (1, 1)],
+                2,
+            ),
+            &target2,
+        )
+        .item()?)
         / (2.0 * eps);
-    assert!((dx2.to_vec_f32()?[5] - num_dx2).abs() < 1e-3, "grouped conv2d dx: {} vs {}", dx2.to_vec_f32()?[5], num_dx2);
+    assert!(
+        (dx2.to_vec_f32()?[5] - num_dx2).abs() < 1e-3,
+        "grouped conv2d dx: {} vs {}",
+        dx2.to_vec_f32()?[5],
+        num_dx2
+    );
 
     let mut k2p = c2_g.kernel.to_vec_f32()?;
     let mut k2m = k2p.clone();
     k2p[3] += eps;
     k2m[3] -= eps;
-    let num_dk2 = (nn::mse_loss(&x2.conv2d_grouped(&Tensor::from_f32(&k2p, &c2_g.kernel.shape()), [2, 2], [(1, 1), (1, 1)], 2), &target2).item()?
-        - nn::mse_loss(&x2.conv2d_grouped(&Tensor::from_f32(&k2m, &c2_g.kernel.shape()), [2, 2], [(1, 1), (1, 1)], 2), &target2).item()?)
+    let num_dk2 = (nn::mse_loss(
+        &x2.conv2d_grouped(
+            &Tensor::from_f32(&k2p, &c2_g.kernel.shape()),
+            [2, 2],
+            [(1, 1), (1, 1)],
+            2,
+        ),
+        &target2,
+    )
+    .item()?
+        - nn::mse_loss(
+            &x2.conv2d_grouped(
+                &Tensor::from_f32(&k2m, &c2_g.kernel.shape()),
+                [2, 2],
+                [(1, 1), (1, 1)],
+                2,
+            ),
+            &target2,
+        )
+        .item()?)
         / (2.0 * eps);
-    assert!((dk2.to_vec_f32()?[3] - num_dk2).abs() < 1e-3, "grouped conv2d dk: {} vs {}", dk2.to_vec_f32()?[3], num_dk2);
+    assert!(
+        (dk2.to_vec_f32()?[3] - num_dk2).abs() < 1e-3,
+        "grouped conv2d dk: {} vs {}",
+        dk2.to_vec_f32()?[3],
+        num_dk2
+    );
 
     // 3. Conv3d (grouped = 2) forward & VJP finite-diff check
     let x3 = Tensor::randn(&[1, 4, 4, 4, 4]);
@@ -902,7 +1045,10 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
     let y3 = c3.forward(&x3);
     assert_eq!(y3.shape(), vec![1, 4, 4, 4, 4]);
     let (dx3, dk3) = grad(
-        |(xi, ki): (Tensor, Tensor)| xi.conv3d_grouped(&ki, [1, 1, 1], [(1, 1), (1, 1), (1, 1)], 2).sum(),
+        |(xi, ki): (Tensor, Tensor)| {
+            xi.conv3d_grouped(&ki, [1, 1, 1], [(1, 1), (1, 1), (1, 1)], 2)
+                .sum()
+        },
         &(x3.clone(), c3.kernel.clone()),
     );
     assert_eq!(dx3.shape(), x3.shape());
@@ -911,8 +1057,23 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
     let mut k3m = k3p.clone();
     k3p[0] += eps;
     k3m[0] -= eps;
-    let num_dk3 = (x3.conv3d_grouped(&Tensor::from_f32(&k3p, &c3.kernel.shape()), [1, 1, 1], [(1, 1), (1, 1), (1, 1)], 2).sum().item()?
-        - x3.conv3d_grouped(&Tensor::from_f32(&k3m, &c3.kernel.shape()), [1, 1, 1], [(1, 1), (1, 1), (1, 1)], 2).sum().item()?)
+    let num_dk3 = (x3
+        .conv3d_grouped(
+            &Tensor::from_f32(&k3p, &c3.kernel.shape()),
+            [1, 1, 1],
+            [(1, 1), (1, 1), (1, 1)],
+            2,
+        )
+        .sum()
+        .item()?
+        - x3.conv3d_grouped(
+            &Tensor::from_f32(&k3m, &c3.kernel.shape()),
+            [1, 1, 1],
+            [(1, 1), (1, 1), (1, 1)],
+            2,
+        )
+        .sum()
+        .item()?)
         / (2.0 * eps);
     assert!((dk3.to_vec_f32()?[0] - num_dk3).abs() < 1e-3);
 
@@ -926,11 +1087,20 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
     let ch_var = (&by * &by).mean_axes(&[0, 1, 2]).to_vec_f32()?;
     for c in 0..3 {
         assert!(ch_mean[c].abs() < 1e-4, "bn mean[{}] = {}", c, ch_mean[c]);
-        assert!((ch_var[c] - 1.0).abs() < 1e-3, "bn var[{}] = {}", c, ch_var[c]);
+        assert!(
+            (ch_var[c] - 1.0).abs() < 1e-3,
+            "bn var[{}] = {}",
+            c,
+            ch_var[c]
+        );
     }
     bn.apply_stats(stats);
     let rm = bn.running_mean.to_vec_f32()?;
-    assert!(rm.iter().all(|&v| v > 1.0), "running mean should move toward ~3.0: {:?}", rm);
+    assert!(
+        rm.iter().all(|&v| v > 1.0),
+        "running mean should move toward ~3.0: {:?}",
+        rm
+    );
 
     // Gradients flow into weight/bias/x while running stats stay zero-grad
     let bn_grads = grad(|b: BatchNorm2d| b.forward(&bx, true).powf(2.0).sum(), &bn);

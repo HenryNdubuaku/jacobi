@@ -35,14 +35,28 @@ impl Block {
         let s = x.shape();
         let (b, t, dim) = (s[0], s[1], s[2]);
         let h = self.attn_norm.forward(x);
-        let q = self.q_proj.forward(&h).reshape(&[b, t, self.heads, self.head_dim]).permute(&[0, 2, 1, 3]);
-        let k = self.k_proj.forward(&h).reshape(&[b, t, self.heads, self.head_dim]).permute(&[0, 2, 1, 3]);
-        let v = self.v_proj.forward(&h).reshape(&[b, t, self.heads, self.head_dim]).permute(&[0, 2, 1, 3]);
+        let q = self
+            .q_proj
+            .forward(&h)
+            .reshape(&[b, t, self.heads, self.head_dim])
+            .permute(&[0, 2, 1, 3]);
+        let k = self
+            .k_proj
+            .forward(&h)
+            .reshape(&[b, t, self.heads, self.head_dim])
+            .permute(&[0, 2, 1, 3]);
+        let v = self
+            .v_proj
+            .forward(&h)
+            .reshape(&[b, t, self.heads, self.head_dim])
+            .permute(&[0, 2, 1, 3]);
         let attn = nn::scaled_dot_product_attention(&q, &k, &v, Some(mask))
             .permute(&[0, 2, 1, 3])
             .reshape(&[b, t, dim]);
         let x = x + self.out_proj.forward(&attn);
-        let mlp = self.fc2.forward(&self.fc1.forward(&self.mlp_norm.forward(&x)).relu());
+        let mlp = self
+            .fc2
+            .forward(&self.fc1.forward(&self.mlp_norm.forward(&x)).relu());
         x + mlp
     }
 }
@@ -74,7 +88,10 @@ impl Gpt {
         let s = ids.shape();
         let (b, t) = (s[0], s[1]);
         let dim = self.tok_emb.w.shape()[1];
-        let flat_tok = self.tok_emb.forward(&ids.reshape(&[b * t])).reshape(&[b, t, dim]);
+        let flat_tok = self
+            .tok_emb
+            .forward(&ids.reshape(&[b * t]))
+            .reshape(&[b, t, dim]);
         let pos = self.pos_emb.forward(&Tensor::arange(0.0, t as f64, 1.0));
         let mut x = flat_tok + pos;
         let mask = nn::causal_mask(t);
@@ -120,8 +137,12 @@ fn main() -> Result<()> {
             o.step(&mut m, &grads);
             (m, o)
         });
-        let eval_x = train_data.slice_axis(0, 0, batch_size * block_size).reshape(&[batch_size, block_size]);
-        let eval_y = train_data.slice_axis(0, 1, batch_size * block_size + 1).reshape(&[batch_size, block_size]);
+        let eval_x = train_data
+            .slice_axis(0, 0, batch_size * block_size)
+            .reshape(&[batch_size, block_size]);
+        let eval_y = train_data
+            .slice_axis(0, 1, batch_size * block_size + 1)
+            .reshape(&[batch_size, block_size]);
         let loss = model.loss(&eval_x, &eval_y);
         (model, opt, loss)
     });
@@ -143,9 +164,15 @@ fn main() -> Result<()> {
     let generate = jit(|(model, window): (Gpt, Tensor)| {
         let generated = Tensor::zeros(&[64]).to_i32();
         let (_win, generated) = for_loop(64, (window, generated), |step, (win, out)| {
-            let logits = model.forward(&win.reshape(&[1, block_size])).index(0).index(-1);
+            let logits = model
+                .forward(&win.reshape(&[1, block_size]))
+                .index(0)
+                .index(-1);
             let next_tok = logits.sample();
-            let next_win = Tensor::concat(&[&win.slice_axis(0, 1, block_size), &next_tok.reshape(&[1])], 0);
+            let next_win = Tensor::concat(
+                &[&win.slice_axis(0, 1, block_size), &next_tok.reshape(&[1])],
+                0,
+            );
             let mask = step.one_hot(64).to_i32();
             let next_out = out + mask * next_tok;
             (next_win, next_out)

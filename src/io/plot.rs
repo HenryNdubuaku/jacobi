@@ -129,7 +129,9 @@ impl Figure {
         s.push_str(&format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"Helvetica, Arial, sans-serif\">\n"
         ));
-        s.push_str(&format!("<rect width=\"{w}\" height=\"{h}\" fill=\"white\"/>\n"));
+        s.push_str(&format!(
+            "<rect width=\"{w}\" height=\"{h}\" fill=\"white\"/>\n"
+        ));
         let (xticks, xstep) = ticks(x0, x1);
         for t in &xticks {
             let px = sx(*t);
@@ -170,7 +172,8 @@ impl Figure {
                 for (x, y) in pairs {
                     s.push_str(&format!(
                         "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"3\" fill=\"{color}\"/>\n",
-                        sx(x), sy(y)
+                        sx(x),
+                        sy(y)
                     ));
                 }
             } else {
@@ -191,7 +194,11 @@ impl Figure {
             .filter_map(|(i, spec)| spec.label.as_deref().map(|l| (i, l)))
             .collect();
         if !labeled.is_empty() {
-            let widest = labeled.iter().map(|(_, l)| l.chars().count()).max().unwrap();
+            let widest = labeled
+                .iter()
+                .map(|(_, l)| l.chars().count())
+                .max()
+                .unwrap();
             let bw = widest as f64 * 7.2 + 44.0;
             let bh = labeled.len() as f64 * 18.0 + 10.0;
             let (bx, by) = (ml + pw - bw - 10.0, mt + 10.0);
@@ -204,7 +211,8 @@ impl Figure {
                 if self.series[*i].scatter {
                     s.push_str(&format!(
                         "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"3\" fill=\"{color}\"/>\n",
-                        bx + 16.0, cy - 4.0
+                        bx + 16.0,
+                        cy - 4.0
                     ));
                 } else {
                     s.push_str(&format!(
@@ -214,7 +222,8 @@ impl Figure {
                 }
                 s.push_str(&format!(
                     "<text x=\"{:.2}\" y=\"{cy:.2}\" font-size=\"12\" fill=\"#333\">{}</text>\n",
-                    bx + 30.0, escape(label)
+                    bx + 30.0,
+                    escape(label)
                 ));
             }
         }
@@ -237,7 +246,9 @@ impl Figure {
         s.push_str(&format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"Helvetica, Arial, sans-serif\">\n"
         ));
-        s.push_str(&format!("<rect width=\"{w}\" height=\"{h}\" fill=\"white\"/>\n"));
+        s.push_str(&format!(
+            "<rect width=\"{w}\" height=\"{h}\" fill=\"white\"/>\n"
+        ));
         s.push_str(&format!(
             "<image x=\"{ix:.2}\" y=\"{iy:.2}\" width=\"{dw:.2}\" height=\"{dh:.2}\" preserveAspectRatio=\"none\" style=\"image-rendering:pixelated\" href=\"data:image/png;base64,{b64}\"/>\n"
         ));
@@ -280,7 +291,10 @@ impl Figure {
     /// Render this figure inline in Jupyter and VS Code notebooks via `evcxr_jupyter`.
     pub fn evcxr_display(&self) {
         match self.render_svg() {
-            Ok(svg) => println!("EVCXR_BEGIN_CONTENT image/svg+xml\n{}\nEVCXR_END_CONTENT", svg),
+            Ok(svg) => println!(
+                "EVCXR_BEGIN_CONTENT image/svg+xml\n{}\nEVCXR_END_CONTENT",
+                svg
+            ),
             Err(e) => println!(
                 "EVCXR_BEGIN_CONTENT text/plain\nFigure error: {}\nEVCXR_END_CONTENT",
                 e
@@ -307,8 +321,24 @@ fn nice_num(range: f64, round: bool) -> f64 {
     let exp = range.log10().floor();
     let f = range / 10f64.powf(exp);
     let nf = if round {
-        if f < 1.5 { 1.0 } else if f < 3.0 { 2.0 } else if f < 7.0 { 5.0 } else { 10.0 }
-    } else if f <= 1.0 { 1.0 } else if f <= 2.0 { 2.0 } else if f <= 5.0 { 5.0 } else { 10.0 };
+        if f < 1.5 {
+            1.0
+        } else if f < 3.0 {
+            2.0
+        } else if f < 7.0 {
+            5.0
+        } else {
+            10.0
+        }
+    } else if f <= 1.0 {
+        1.0
+    } else if f <= 2.0 {
+        2.0
+    } else if f <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
     nf * 10f64.powf(exp)
 }
 
@@ -326,7 +356,11 @@ fn ticks(lo: f64, hi: f64) -> (Vec<f64>, f64) {
 }
 
 fn fmt_tick(v: f64, step: f64) -> String {
-    let decimals = if step >= 1.0 { 0 } else { (-step.log10().floor()) as usize };
+    let decimals = if step >= 1.0 {
+        0
+    } else {
+        (-step.log10().floor()) as usize
+    };
     let s = format!("{:.*}", decimals, v);
     if s == "-0" { "0".to_string() } else { s }
 }

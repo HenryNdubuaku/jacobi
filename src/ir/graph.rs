@@ -114,8 +114,16 @@ pub fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     let n = a.len().max(b.len());
     let mut out = vec![0; n];
     for i in 0..n {
-        let da = if i < n - a.len() { 1 } else { a[i - (n - a.len())] };
-        let db = if i < n - b.len() { 1 } else { b[i - (n - b.len())] };
+        let da = if i < n - a.len() {
+            1
+        } else {
+            a[i - (n - a.len())]
+        };
+        let db = if i < n - b.len() {
+            1
+        } else {
+            b[i - (n - b.len())]
+        };
         if da == db {
             out[i] = da;
         } else if da == 1 {
@@ -255,7 +263,13 @@ impl Graph {
         }
     }
 
-    pub fn emit(&mut self, kind: OpKind, inputs: Vec<usize>, shape: Vec<usize>, dtype: Dtype) -> Val {
+    pub fn emit(
+        &mut self,
+        kind: OpKind,
+        inputs: Vec<usize>,
+        shape: Vec<usize>,
+        dtype: Dtype,
+    ) -> Val {
         let internable = !matches!(
             kind,
             OpKind::Input
@@ -378,7 +392,7 @@ impl Graph {
         rc: Vec<usize>,
     ) -> Val {
         if a.dtype == Dtype::F32 && b.dtype == Dtype::F32 {
-            if let Some(low) = crate::trace::active_autocast() {
+            if let Some(low) = crate::ir::trace::active_autocast() {
                 if matches!(low, Dtype::BF16 | Dtype::F16) {
                     let a_lo = self.convert(a, low);
                     let b_lo = self.convert(b, low);
@@ -394,6 +408,7 @@ impl Graph {
         self.dot_with_dtype(a, b, lb, rb, lc, rc, out_dtype)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn dot_with_dtype(
         &mut self,
         a: &Val,
@@ -419,7 +434,12 @@ impl Graph {
                 .filter(|(i, _)| !rb.contains(i) && !rc.contains(i))
                 .map(|(_, &d)| d),
         );
-        self.emit(OpKind::Dot(lb, rb, lc, rc), vec![a.id, b.id], shape, out_dtype)
+        self.emit(
+            OpKind::Dot(lb, rb, lc, rc),
+            vec![a.id, b.id],
+            shape,
+            out_dtype,
+        )
     }
 
     pub fn reduce(&mut self, reducer: &str, init: f64, v: &Val, axes: &[usize]) -> Val {
@@ -504,10 +524,22 @@ impl Graph {
             (a, b)
         } else if per_shape(&a).is_empty() {
             let av = self.convert(&a.val, b.val.dtype);
-            (BVal { val: av, bdims: a.bdims }, b)
+            (
+                BVal {
+                    val: av,
+                    bdims: a.bdims,
+                },
+                b,
+            )
         } else if per_shape(&b).is_empty() {
             let bv = self.convert(&b.val, a.val.dtype);
-            (a, BVal { val: bv, bdims: b.bdims })
+            (
+                a,
+                BVal {
+                    val: bv,
+                    bdims: b.bdims,
+                },
+            )
         } else {
             return Err(Error::msg(format!(
                 "dtype mismatch: {} vs {}",

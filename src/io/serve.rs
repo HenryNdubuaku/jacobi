@@ -5,9 +5,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::backend::pjrt::LoadedExecutable;
 use crate::error::{Error, Result};
-use crate::graph::Dtype;
-use crate::pjrt::LoadedExecutable;
+use crate::ir::graph::Dtype;
 use crate::runtime::{Engine, HostTensor};
 
 struct Port {
@@ -91,11 +91,15 @@ fn fill(v: &Value, shape: &[usize], out: &mut Vec<f64>) -> Result<()> {
                 out.push(n);
                 Ok(())
             }
-            None => Err(Error::msg("request inputs must be nested arrays of numbers")),
+            None => Err(Error::msg(
+                "request inputs must be nested arrays of numbers",
+            )),
         };
     }
     let Some(items) = v.as_array() else {
-        return Err(Error::msg("request inputs must be nested arrays of numbers"));
+        return Err(Error::msg(
+            "request inputs must be nested arrays of numbers",
+        ));
     };
     if items.len() != shape[0] {
         return Err(Error::msg(format!(
@@ -201,7 +205,11 @@ fn handle(
     if reader.read_line(&mut request_line).is_err() {
         return;
     }
-    let method = request_line.split_whitespace().next().unwrap_or("").to_string();
+    let method = request_line
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
@@ -226,14 +234,22 @@ fn handle(
     }
     let mut body = vec![0u8; content_length];
     if reader.read_exact(&mut body).is_err() {
-        respond(stream, "400 Bad Request", "{\"error\":\"truncated request body\"}");
+        respond(
+            stream,
+            "400 Bad Request",
+            "{\"error\":\"truncated request body\"}",
+        );
         return;
     }
     match infer(&body, inputs, engine, executable) {
         Ok(response) => respond(stream, "200 OK", &response),
         Err(e) => {
             let escaped = e.0.replace('\\', "\\\\").replace('"', "\\\"");
-            respond(stream, "400 Bad Request", &format!("{{\"error\":\"{}\"}}", escaped));
+            respond(
+                stream,
+                "400 Bad Request",
+                &format!("{{\"error\":\"{}\"}}", escaped),
+            );
         }
     }
 }
@@ -245,8 +261,14 @@ pub fn serve_mlir(path: impl AsRef<Path>, port: u16) -> Result<()> {
     let mlir = fs::read_to_string(path.as_ref())?;
     let (inputs, outputs) = parse_signature(&mlir, &path_str)?;
     let executable = engine.compile(&mlir)?;
-    let in_texts: Vec<String> = inputs.iter().map(|p| format!("\"{}\"", port_text(p))).collect();
-    let out_texts: Vec<String> = outputs.iter().map(|p| format!("\"{}\"", port_text(p))).collect();
+    let in_texts: Vec<String> = inputs
+        .iter()
+        .map(|p| format!("\"{}\"", port_text(p)))
+        .collect();
+    let out_texts: Vec<String> = outputs
+        .iter()
+        .map(|p| format!("\"{}\"", port_text(p)))
+        .collect();
     let signature = format!(
         "{{\"inputs\":[{}],\"outputs\":[{}]}}",
         in_texts.join(","),
@@ -255,10 +277,8 @@ pub fn serve_mlir(path: impl AsRef<Path>, port: u16) -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port))?;
     println!("serving {} on http://0.0.0.0:{}", path_str, port);
     println!("  signature: {}", signature);
-    for stream in listener.incoming() {
-        if let Ok(mut stream) = stream {
-            handle(&mut stream, &signature, &inputs, &engine, &executable);
-        }
+    for mut stream in listener.incoming().flatten() {
+        handle(&mut stream, &signature, &inputs, &engine, &executable);
     }
     Ok(())
 }

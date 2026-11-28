@@ -2,10 +2,11 @@
 name = "jacobi-macros"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Zero-dependency #[module] and #[derive(Module)] macros for jacobi"
 license = "Apache-2.0"
 repository = "https://github.com/HenryNdubuaku/jacobi"
-homepage = "https://github.com/HenryNdubuaku/jacobi"
+homepage = "https://henryndubuaku.github.io/jacobi/"
 keywords = ["machine-learning", "autodiff", "macros", "proc-macro"]
 categories = ["science", "development-tools::procedural-macro-helpers"]
 

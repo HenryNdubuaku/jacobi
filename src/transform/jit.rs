@@ -1,0 +1,366 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::rc::Rc;
+
+use super::CloneViaLeaves;
+use crate::backend::pjrt::{Buffer, LoadedExecutable, PendingEvent};
+use crate::error::{Error, Result};
+use crate::ir::emit::{build_module, build_module_with_aliasing};
+use crate::ir::graph::{Dtype, Val};
+use crate::ir::trace::{find_engine, with_active_trace, with_autocast, with_new_trace};
+use crate::module::{Module, leaves, unflatten};
+use crate::runtime::{Engine, default_engine};
+use crate::tensor::{ConcreteTensor, Tensor};
+
+type SigKey = Vec<(Vec<usize>, Dtype)>;
+
+struct CompiledEntry<O> {
+    executable: Rc<LoadedExecutable>,
+    mlir: String,
+    captured: Vec<ConcreteTensor>,
+    out_template: O,
+    out_meta: Vec<(Vec<usize>, Dtype)>,
+    uses_rng: bool,
+}
+
+/// Handle to an asynchronously dispatched [`JitFn::call_async`] execution.
+///
+/// While the device executes in the background, the host thread can prepare or prefetch the next
+/// batch, then call [`PendingCall::wait`] to materialize the output [`Module`].
+pub struct PendingCall<O> {
+    engine: Engine,
+    _input_buffers: Vec<Buffer>,
+    out_buffers: Vec<Buffer>,
+    event: Option<PendingEvent>,
+    out_template: O,
+    out_meta: Vec<(Vec<usize>, Dtype)>,
+    uses_rng: bool,
+}
+
+impl<O: Module> PendingCall<O> {
+    /// Non-blocking check for whether the device execution has finished.
+    pub fn is_ready(&self) -> Result<bool> {
+        match &self.event {
+            Some(ev) => ev.is_ready(),
+            None => Ok(true),
+        }
+    }
+
+    /// Block until device execution finishes and return the output [`Module`].
+    pub fn wait(mut self) -> Result<O> {
+        if let Some(ev) = self.event.take() {
+            ev.wait()?;
+        }
+        if self.uses_rng {
+            if let Some(next_rng_buf) = self.out_buffers.pop() {
+                crate::rng::store_rng_device_buffer(self.engine.clone(), next_rng_buf);
+            }
+        }
+        let out_tensors: Vec<Tensor> = self
+            .out_buffers
+            .into_iter()
+            .zip(&self.out_meta)
+            .map(|(buf, (shape, dtype))| {
+                Tensor::from_device_buffer(self.engine.clone(), buf, shape.clone(), *dtype)
+            })
+            .collect();
+        unflatten(&self.out_template, &out_tensors)
+    }
+}
+
+/// A JIT-compiled function backed by XLA/PJRT.
+///
+/// Traces and compiles once per unique input `(shape, dtype)` signature and caches
+/// the resulting `LoadedExecutable` in memory (and on disk).
+pub struct JitFn<I, O, F> {
+    engine: Option<Engine>,
+    func: F,
+    cache: RefCell<HashMap<SigKey, CompiledEntry<O>>>,
+    donate_buffers: bool,
+    autocast_dtype: Option<Dtype>,
+    _marker: PhantomData<fn(I) -> O>,
+}
+
+/// Compile a Rust closure `I -> O` (for any [`Module`] input and output) into an XLA executable
+/// using the active default backend.
+pub fn jit<I, O, F>(func: F) -> JitFn<I, O, F>
+where
+    I: Module,
+    O: Module,
+    F: Fn(I) -> O,
+{
+    JitFn {
+        engine: None,
+        func,
+        cache: RefCell::new(HashMap::new()),
+        donate_buffers: true,
+        autocast_dtype: None,
+        _marker: PhantomData,
+    }
+}
+
+/// Compile a closure with automatic mixed precision (`Dtype::BF16` or `Dtype::F16`).
+///
+/// Parameters, reductions, norms, and losses stay in `f32` while matmuls and convolutions
+/// cast `f32` inputs to `dtype` with `f32` accumulation.
+pub fn jit_autocast<I, O, F>(dtype: Dtype, func: F) -> JitFn<I, O, F>
+where
+    I: Module,
+    O: Module,
+    F: Fn(I) -> O,
+{
+    jit(func).autocast(dtype)
+}
+
+/// Compile a closure onto an explicit [`Engine`] instance.
+pub fn jit_on<I, O, F>(engine: &Engine, func: F) -> JitFn<I, O, F>
+where
+    I: Module,
+    O: Module,
+    F: Fn(I) -> O,
+{
+    JitFn {
+        engine: Some(engine.clone()),
+        func,
+        cache: RefCell::new(HashMap::new()),
+        donate_buffers: true,
+        autocast_dtype: None,
+        _marker: PhantomData,
+    }
+}
+
+impl<I, O, F> JitFn<I, O, F>
+where
+    I: Module,
+    O: Module,
+    F: Fn(I) -> O,
+{
+    /// Enable or disable PJRT buffer donation (`tf.aliasing_output`) for matching uniquely-owned
+    /// input/output buffers (enabled by default).
+    pub fn donate(mut self, enabled: bool) -> Self {
+        self.donate_buffers = enabled;
+        self
+    }
+
+    /// Enable an automatic mixed-precision policy (`Dtype::BF16` or `Dtype::F16`) for this compiled
+    /// function, keeping parameters and reductions in `f32` while lowering matmuls/convs to `dtype`.
+    pub fn autocast(mut self, dtype: Dtype) -> Self {
+        self.autocast_dtype = Some(dtype);
+        self
+    }
+
+    fn resolve_engine(&self, in_leaves: &[Tensor]) -> Result<Engine> {
+        if let Some(ref e) = self.engine {
+            return Ok(e.clone());
+        }
+        let refs: Vec<&Tensor> = in_leaves.iter().collect();
+        if let Some(e) = find_engine(&refs)? {
+            return Ok(e);
+        }
+        default_engine()
+    }
+
+    fn get_or_compile(&self, engine: &Engine, input: &I) -> Result<SigKey> {
+        let in_leaves = leaves(input);
+        for t in &in_leaves {
+            t.check()?;
+        }
+        let key: SigKey = in_leaves.iter().map(|t| (t.shape(), t.dtype())).collect();
+        if self.cache.borrow().contains_key(&key) {
+            return Ok(key);
+        }
+
+        let (out_tree, trace) = with_new_trace(|| {
+            let param_tensors: Vec<Tensor> = with_active_trace(|tr| {
+                in_leaves
+                    .iter()
+                    .map(|t| {
+                        let bval = tr.add_param(t.shape(), t.dtype());
+                        tr.wrap(bval)
+                    })
+                    .collect()
+            })
+            .unwrap();
+            let traced_in = match unflatten(input, &param_tensors) {
+                Ok(v) => v,
+                Err(e) => {
+                    with_active_trace(|tr| tr.record_error(e));
+                    return None;
+                }
+            };
+            let run = || (self.func)(traced_in);
+            let out = match self.autocast_dtype {
+                Some(dt) => with_autocast(dt, run),
+                None => run(),
+            };
+            Some(out)
+        });
+
+        if let Some(err) = trace.error {
+            return Err(err);
+        }
+        let out_template = out_tree.ok_or_else(|| Error::msg("jit tracing failed"))?;
+        let out_leaves = leaves(&out_template);
+        let mut trace = trace;
+        let mut out_vals: Vec<Val> = Vec::with_capacity(out_leaves.len());
+        for t in &out_leaves {
+            let b = trace.lift(t)?;
+            if b.bdims != 0 {
+                return Err(Error::msg("jit output still has unclosed vmap batch dims"));
+            }
+            out_vals.push(b.val);
+        }
+
+        let uses_rng = trace.rng_param_id.is_some();
+        let user_out_count = out_vals.len();
+        let out_meta = out_vals
+            .iter()
+            .map(|v| (v.shape.clone(), v.dtype))
+            .collect();
+        if uses_rng {
+            if let Some(rng_out) = trace.rng_current.clone() {
+                out_vals.push(rng_out);
+            }
+        }
+
+        let param_ids = trace.all_param_ids();
+        let mut aliases: Vec<(usize, usize)> = Vec::new();
+        if self.donate_buffers && !engine.is_metal() {
+            let mut used_out = vec![false; out_vals.len()];
+            // Alias matching user input params (never captured constants) to outputs of identical
+            // shape & dtype so weight/optimizer updates reuse device memory in-place.
+            for (p_idx, &pid) in param_ids.iter().enumerate().take(in_leaves.len()) {
+                let pnode = &trace.graph.nodes[pid];
+                for o_idx in 0..user_out_count {
+                    if !used_out[o_idx]
+                        && out_vals[o_idx].shape == pnode.shape
+                        && out_vals[o_idx].dtype == pnode.dtype
+                    {
+                        aliases.push((p_idx, o_idx));
+                        used_out[o_idx] = true;
+                        break;
+                    }
+                }
+            }
+            // Hidden RNG state parameter is always uniquely owned and updated in-place.
+            if uses_rng && out_vals.len() > user_out_count {
+                aliases.push((param_ids.len() - 1, out_vals.len() - 1));
+            }
+        }
+
+        let mlir = build_module_with_aliasing(&trace.graph.nodes, &param_ids, &out_vals, &aliases);
+        let executable = engine.compile(&mlir)?;
+        let captured = trace.captured.into_iter().map(|(_, c)| c).collect();
+
+        self.cache.borrow_mut().insert(
+            key.clone(),
+            CompiledEntry {
+                executable,
+                mlir,
+                captured,
+                out_template,
+                out_meta,
+                uses_rng,
+            },
+        );
+        Ok(key)
+    }
+
+    /// Dispatch the compiled function asynchronously on device, returning a [`PendingCall`] so
+    /// host data loading or prefetching can overlap with device execution.
+    pub fn call_async(&self, input: I) -> Result<PendingCall<O>> {
+        let in_leaves_check = leaves(&input);
+        let engine = self.resolve_engine(&in_leaves_check)?;
+        let key = self.get_or_compile(&engine, &input)?;
+        drop(in_leaves_check);
+        let in_leaves = leaves(&input);
+        drop(input); // Drop input so uniquely-owned device buffers move with zero copy.
+
+        let cache = self.cache.borrow();
+        let entry = cache.get(&key).unwrap();
+        let mut buffers = Vec::with_capacity(
+            in_leaves.len() + entry.captured.len() + usize::from(entry.uses_rng),
+        );
+        for t in in_leaves {
+            buffers.push(t.take_or_duplicate_buffer(&engine)?);
+        }
+        for c in &entry.captured {
+            buffers.push(engine.duplicate(&c.buffer)?);
+        }
+        if entry.uses_rng {
+            buffers.push(crate::rng::take_rng_device_buffer(&engine)?);
+        }
+
+        let (out_buffers, event) = engine.run_buffers_async(&entry.executable, &buffers)?;
+        Ok(PendingCall {
+            engine,
+            _input_buffers: buffers,
+            out_buffers,
+            event,
+            out_template: entry.out_template.clone_via_leaves(),
+            out_meta: entry.out_meta.clone(),
+            uses_rng: entry.uses_rng,
+        })
+    }
+
+    /// Execute the compiled function on concrete [`Module`] inputs, keeping buffers on device.
+    pub fn call(&self, input: I) -> Result<O> {
+        self.call_async(input)?.wait()
+    }
+
+    /// Return the StableHLO MLIR module generated for the given example input shapes/dtypes.
+    pub fn mlir(&self, example: &I) -> Result<String> {
+        let in_leaves = leaves(example);
+        let engine = self.resolve_engine(&in_leaves)?;
+        let key = self.get_or_compile(&engine, example)?;
+        Ok(self.cache.borrow().get(&key).unwrap().mlir.clone())
+    }
+}
+
+/// Trace, compile, and immediately run a computation on the active default backend.
+pub fn eval<O: Module>(f: impl FnOnce() -> O) -> Result<O> {
+    let (out_template, mut trace) = with_new_trace(f);
+    if let Some(err) = trace.error {
+        return Err(err);
+    }
+    let out_leaves = leaves(&out_template);
+    let mut out_vals = Vec::with_capacity(out_leaves.len());
+    for t in &out_leaves {
+        let b = trace.lift(t)?;
+        out_vals.push(b.val);
+    }
+    let uses_rng = trace.rng_param_id.is_some();
+    let user_out_count = out_vals.len();
+    if uses_rng {
+        if let Some(rng_out) = trace.rng_current.clone() {
+            out_vals.push(rng_out);
+        }
+    }
+    let engine = match trace.captured.first() {
+        Some((_, c)) => c.engine.clone(),
+        None => default_engine()?,
+    };
+    let param_ids = trace.all_param_ids();
+    let mlir = build_module(&trace.graph.nodes, &param_ids, &out_vals);
+    let exec = engine.compile(&mlir)?;
+    let mut buffers = Vec::with_capacity(trace.captured.len() + usize::from(uses_rng));
+    for (_, c) in &trace.captured {
+        buffers.push(engine.duplicate(&c.buffer)?);
+    }
+    if uses_rng {
+        buffers.push(crate::rng::take_rng_device_buffer(&engine)?);
+    }
+    let mut out_buffers = engine.run_buffers(&exec, buffers)?;
+    if uses_rng {
+        if let Some(next_rng_buf) = out_buffers.pop() {
+            crate::rng::store_rng_device_buffer(engine.clone(), next_rng_buf);
+        }
+    }
+    let out_tensors: Vec<Tensor> = out_buffers
+        .into_iter()
+        .zip(&out_vals[..user_out_count])
+        .map(|(buf, v)| Tensor::from_device_buffer(engine.clone(), buf, v.shape.clone(), v.dtype))
+        .collect();
+    unflatten(&out_template, &out_tensors)
+}

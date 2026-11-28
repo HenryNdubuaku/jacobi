@@ -7,7 +7,7 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
 use std::rc::Rc;
 use std::slice;
@@ -42,7 +42,9 @@ mod dl {
             let msg = if err.is_null() {
                 "dlopen failed".to_string()
             } else {
-                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+                unsafe { CStr::from_ptr(err) }
+                    .to_string_lossy()
+                    .into_owned()
             };
             return Err(Error::msg(msg));
         }
@@ -56,7 +58,9 @@ mod dl {
             let msg = if err.is_null() {
                 "symbol not found".to_string()
             } else {
-                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+                unsafe { CStr::from_ptr(err) }
+                    .to_string_lossy()
+                    .into_owned()
             };
             return Err(Error::msg(msg));
         }
@@ -689,7 +693,8 @@ impl Api {
             };
             unsafe { msg_fn(&mut args) };
             if !args.message.is_null() && args.message_size > 0 {
-                let bytes = unsafe { slice::from_raw_parts(args.message as *const u8, args.message_size) };
+                let bytes =
+                    unsafe { slice::from_raw_parts(args.message as *const u8, args.message_size) };
                 String::from_utf8_lossy(bytes).into_owned()
             } else {
                 "PJRT error".to_string()
@@ -890,7 +895,9 @@ impl Client {
             };
             self.raw.api.check_err(load_fn(&mut args))?;
             if args.loaded_executable.is_null() {
-                return Err(Error::msg("PJRT_Executable_DeserializeAndLoad returned null"));
+                return Err(Error::msg(
+                    "PJRT_Executable_DeserializeAndLoad returned null",
+                ));
             }
             Ok(LoadedExecutable {
                 client: self.clone(),
@@ -907,7 +914,9 @@ impl Client {
                 .api
                 .raw()
                 .PJRT_Client_BufferFromHostBuffer
-                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Client_BufferFromHostBuffer"))?;
+                .ok_or_else(|| {
+                    Error::msg("PJRT plugin missing PJRT_Client_BufferFromHostBuffer")
+                })?;
             let mut args = PJRT_Client_BufferFromHostBuffer_Args {
                 struct_size: std::mem::size_of::<PJRT_Client_BufferFromHostBuffer_Args>(),
                 extension_start: ptr::null_mut(),
@@ -929,7 +938,9 @@ impl Client {
             let done_res = self.raw.api.await_event(args.done_with_host_buffer);
             if args.buffer.is_null() {
                 done_res?;
-                return Err(Error::msg("PJRT_Client_BufferFromHostBuffer returned null buffer"));
+                return Err(Error::msg(
+                    "PJRT_Client_BufferFromHostBuffer returned null buffer",
+                ));
             }
             let buf = Buffer {
                 client: self.clone(),
@@ -999,8 +1010,11 @@ impl Executable {
             };
             self.api.check_err(f(&mut args))?;
             let bytes = if !args.serialized_bytes.is_null() && args.serialized_bytes_size > 0 {
-                slice::from_raw_parts(args.serialized_bytes as *const u8, args.serialized_bytes_size)
-                    .to_vec()
+                slice::from_raw_parts(
+                    args.serialized_bytes as *const u8,
+                    args.serialized_bytes_size,
+                )
+                .to_vec()
             } else {
                 Vec::new()
             };
@@ -1097,7 +1111,9 @@ impl LoadedExecutable {
             };
             self.client.api().check_err(f(&mut args))?;
             if args.executable.is_null() {
-                return Err(Error::msg("PJRT_LoadedExecutable_GetExecutable returned null"));
+                return Err(Error::msg(
+                    "PJRT_LoadedExecutable_GetExecutable returned null",
+                ));
             }
             Ok(Executable {
                 api: self.client.api(),

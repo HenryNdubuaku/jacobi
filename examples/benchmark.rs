@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use jacobi::prelude::*;
-use jacobi::setup::installed_accelerator;
+use jacobi::runtime::installed_accelerator;
 
 #[module]
 struct BenchNet {
@@ -14,14 +14,19 @@ struct BenchNet {
 
 impl BenchNet {
     fn init(hidden: usize) -> Self {
-        let w1 = Tensor::arange(0.0, hidden as f64, 1.0).sin().reshape(&[1, hidden]);
+        let w1 = Tensor::arange(0.0, hidden as f64, 1.0)
+            .sin()
+            .reshape(&[1, hidden]);
         let b1 = Tensor::zeros(&[hidden]);
         let w2 = Tensor::arange(0.0, (hidden * hidden) as f64, 1.0)
             .sin()
             .reshape(&[hidden, hidden])
             * 0.03;
         let b2 = Tensor::zeros(&[hidden]);
-        let w3 = Tensor::arange(0.0, hidden as f64, 1.0).sin().reshape(&[hidden, 1]) * 0.05;
+        let w3 = Tensor::arange(0.0, hidden as f64, 1.0)
+            .sin()
+            .reshape(&[hidden, 1])
+            * 0.05;
         Self { w1, b1, w2, b2, w3 }
     }
 

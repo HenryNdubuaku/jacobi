@@ -5,9 +5,9 @@ use std::path::Path;
 use safetensors::tensor::{Dtype as StDtype, SafeTensors, TensorView};
 
 use crate::error::{Error, Result};
-use crate::graph::Dtype;
 use crate::io::mmap::MmapFile;
-use crate::module::{named_leaves, unflatten, Module};
+use crate::ir::graph::Dtype;
+use crate::module::{Module, named_leaves, unflatten};
 use crate::tensor::Tensor;
 
 fn map_st_dtype(dt: StDtype) -> Result<Dtype> {
@@ -124,7 +124,7 @@ pub fn save<M: Module>(tree: &M, path: impl AsRef<Path>) -> Result<()> {
                 return Err(Error::msg(format!(
                     "cannot save dtype {} to safetensors",
                     other
-                )))
+                )));
             }
         };
         owned.push((name, st_dtype, host.shape().to_vec(), host.le_bytes()));
