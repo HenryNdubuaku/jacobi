@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::SystemTime;
 
 pub use crate::backend::pjrt::{DeviceInfo, MemoryStats};
 pub use crate::backend::setup::installed_accelerator;
@@ -49,12 +50,32 @@ impl Backend {
     }
 }
 
+const DEFAULT_EXEC_CACHE_MAX: usize = 256;
+const DEFAULT_DISK_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+fn default_exec_cache_max() -> usize {
+    std::env::var("JACOBI_EXEC_CACHE_MAX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_EXEC_CACHE_MAX)
+}
+
+fn default_disk_cache_max_bytes() -> u64 {
+    std::env::var("JACOBI_DISK_CACHE_MAX_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_DISK_CACHE_MAX_BYTES)
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub backend: Backend,
     pub cache_dir: Option<PathBuf>,
     pub enable_disk_cache: bool,
     pub auto_download: bool,
+    pub max_cached_executables: usize,
+    pub max_disk_cache_bytes: u64,
 }
 
 impl Default for EngineConfig {
@@ -65,6 +86,8 @@ impl Default for EngineConfig {
             enable_disk_cache: true,
             auto_download: std::env::var_os("JACOBI_OFFLINE").is_none()
                 && std::env::var_os("VECTOR_OFFLINE").is_none(),
+            max_cached_executables: default_exec_cache_max(),
+            max_disk_cache_bytes: default_disk_cache_max_bytes(),
         }
     }
 }
@@ -87,6 +110,18 @@ impl EngineConfig {
 
     pub fn auto_download(mut self, enabled: bool) -> Self {
         self.auto_download = enabled;
+        self
+    }
+
+    /// Cap the number of compiled executables held in memory by this engine (LRU eviction).
+    pub fn max_cached_executables(mut self, max: usize) -> Self {
+        self.max_cached_executables = max;
+        self
+    }
+
+    /// Cap the total size in bytes of the on-disk compiled executable cache (oldest-first eviction).
+    pub fn max_disk_cache_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_disk_cache_bytes = max_bytes;
         self
     }
 }
@@ -156,13 +191,61 @@ pub fn all_memory_stats() -> Result<Vec<MemoryStats>> {
     default_engine()?.all_memory_stats()
 }
 
+struct ExecCache {
+    max_entries: usize,
+    tick: u64,
+    entries: HashMap<u64, (u64, Rc<LoadedExecutable>)>,
+}
+
+impl ExecCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: u64) -> Option<Rc<LoadedExecutable>> {
+        if let Some((last_used, exec)) = self.entries.get_mut(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            *last_used = self.tick;
+            return Some(exec.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, key: u64, exec: Rc<LoadedExecutable>) {
+        if self.max_entries == 0 {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            if let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (t, _))| *t) {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, (self.tick, exec));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 struct EngineInner {
     plugin_path: String,
     backend_name: String,
     cache_dir: Option<PathBuf>,
+    max_disk_cache_bytes: u64,
     api: Api,
     client: RefCell<Client>,
-    exec_cache: RefCell<HashMap<u64, Rc<LoadedExecutable>>>,
+    exec_cache: RefCell<ExecCache>,
+    compile_count: Cell<u64>,
 }
 
 impl Drop for EngineInner {
@@ -334,11 +417,28 @@ impl Engine {
                 plugin_path,
                 backend_name,
                 cache_dir,
+                max_disk_cache_bytes: config.max_disk_cache_bytes,
                 api,
                 client: RefCell::new(client),
-                exec_cache: RefCell::new(HashMap::new()),
+                exec_cache: RefCell::new(ExecCache::new(config.max_cached_executables)),
+                compile_count: Cell::new(0),
             }),
         })
+    }
+
+    /// Unique pointer-based identifier for this engine instance.
+    pub fn id(&self) -> usize {
+        Rc::as_ptr(&self.inner) as usize
+    }
+
+    /// Number of compiled executables currently resident in this engine's bounded LRU memory cache.
+    pub fn exec_cache_len(&self) -> usize {
+        self.inner.exec_cache.borrow().len()
+    }
+
+    /// Total number of XLA compilations performed by this engine (excludes memory and disk cache hits).
+    pub fn compile_count(&self) -> u64 {
+        self.inner.compile_count.get()
     }
 
     pub fn backend_name(&self) -> &str {
@@ -415,7 +515,13 @@ impl Engine {
     }
 
     pub fn compile(&self, mlir: &str) -> Result<Rc<LoadedExecutable>> {
-        self.compile_with_options(mlir, 1, 1, false)
+        self.compile_inner(mlir, 1, 1, false, true)
+    }
+
+    /// Compile a StableHLO MLIR module using only the bounded in-memory LRU cache (skipping the
+    /// on-disk cache). Used by lazy-eager flushes so transient graphs do not bloat `~/.jacobi/cache`.
+    pub fn compile_ephemeral(&self, mlir: &str) -> Result<Rc<LoadedExecutable>> {
+        self.compile_inner(mlir, 1, 1, false, false)
     }
 
     /// Compile a StableHLO MLIR module with explicit replica, partition, and SPMD options.
@@ -425,6 +531,17 @@ impl Engine {
         num_replicas: usize,
         num_partitions: usize,
         use_spmd: bool,
+    ) -> Result<Rc<LoadedExecutable>> {
+        self.compile_inner(mlir, num_replicas, num_partitions, use_spmd, true)
+    }
+
+    fn compile_inner(
+        &self,
+        mlir: &str,
+        num_replicas: usize,
+        num_partitions: usize,
+        use_spmd: bool,
+        use_disk_cache: bool,
     ) -> Result<Rc<LoadedExecutable>> {
         let flags = std::env::var("XLA_FLAGS").unwrap_or_default();
         let keyed = format!(
@@ -438,16 +555,18 @@ impl Engine {
             mlir
         );
         let hash = fnv64(keyed.as_bytes());
-        if let Some(exec) = self.inner.exec_cache.borrow().get(&hash) {
-            return Ok(exec.clone());
+        if let Some(exec) = self.inner.exec_cache.borrow_mut().get(hash) {
+            return Ok(exec);
         }
 
-        if let Some(dir) = &self.inner.cache_dir {
-            let client = self.inner.client.borrow().clone();
-            if let Some(exec) = load_cached(&client, dir, hash, &keyed) {
-                let rc = Rc::new(exec);
-                self.inner.exec_cache.borrow_mut().insert(hash, rc.clone());
-                return Ok(rc);
+        if use_disk_cache && self.inner.max_disk_cache_bytes > 0 {
+            if let Some(dir) = &self.inner.cache_dir {
+                let client = self.inner.client.borrow().clone();
+                if let Some(exec) = load_cached(&client, dir, hash, &keyed) {
+                    let rc = Rc::new(exec);
+                    self.inner.exec_cache.borrow_mut().insert(hash, rc.clone());
+                    return Ok(rc);
+                }
             }
         }
 
@@ -509,9 +628,20 @@ impl Engine {
                 .compile_mlir_with_options(mlir.as_bytes(), num_replicas, num_partitions, use_spmd)
                 .map_err(|e| Error::msg(format!("XLA compilation failed: {}", e)))?
         };
+        self.inner
+            .compile_count
+            .set(self.inner.compile_count.get() + 1);
 
-        if let Some(dir) = &self.inner.cache_dir {
-            store_cache(&executable, dir, hash, &keyed);
+        if use_disk_cache && self.inner.max_disk_cache_bytes > 0 {
+            if let Some(dir) = &self.inner.cache_dir {
+                store_cache(
+                    &executable,
+                    dir,
+                    hash,
+                    &keyed,
+                    self.inner.max_disk_cache_bytes,
+                );
+            }
         }
 
         let rc = Rc::new(executable);
@@ -1032,17 +1162,67 @@ fn load_cached(client: &Client, dir: &Path, hash: u64, keyed: &str) -> Option<Lo
     client.deserialize_and_load(&bytes).ok()
 }
 
-fn store_cache(executable: &LoadedExecutable, dir: &Path, hash: u64, keyed: &str) {
+fn store_cache(
+    executable: &LoadedExecutable,
+    dir: &Path,
+    hash: u64,
+    keyed: &str,
+    max_bytes: u64,
+) {
     let Ok(serialized) = executable.serialize() else {
         return;
     };
     if fs::create_dir_all(dir).is_err() {
         return;
     }
-    let mlir_path = dir.join(format!("{:016x}.mlir", hash));
-    let exec_path = dir.join(format!("{:016x}.exec", hash));
+    let stem = format!("{:016x}", hash);
+    let mlir_path = dir.join(format!("{}.mlir", stem));
+    let exec_path = dir.join(format!("{}.exec", stem));
     if fs::write(&exec_path, serialized).is_ok() {
         let _ = fs::write(&mlir_path, keyed);
+        evict_disk_cache(dir, max_bytes, &stem);
+    }
+}
+
+fn evict_disk_cache(dir: &Path, max_bytes: u64, keep_stem: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut pairs: Vec<(String, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("exec") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(exec_meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let mlir_size = fs::metadata(dir.join(format!("{}.mlir", stem)))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let size = exec_meta.len().saturating_add(mlir_size);
+        let mtime = exec_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(size);
+        pairs.push((stem.to_string(), size, mtime));
+    }
+    if total_bytes <= max_bytes {
+        return;
+    }
+    pairs.sort_by_key(|(_, _, mtime)| *mtime);
+    for (stem, size, _) in pairs {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if stem == keep_stem {
+            continue;
+        }
+        let _ = fs::remove_file(dir.join(format!("{}.exec", stem)));
+        let _ = fs::remove_file(dir.join(format!("{}.mlir", stem)));
+        total_bytes = total_bytes.saturating_sub(size);
     }
 }
 

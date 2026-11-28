@@ -3093,3 +3093,198 @@ fn sequential_layer_and_residual_training() {
         assert!((a - b).abs() < 1e-5);
     }
 }
+
+#[test]
+fn max_min_tie_gradients_vjp_and_jvp() -> Result<()> {
+    init_cpu();
+
+    // Reduce max/min split gradients equally across tied extrema (matching JAX/PyTorch)
+    let x = Tensor::from_f32(&[2.0, 2.0, 1.0], &[3]);
+    let g_max = grad(|t: Tensor| t.max(), &x).to_vec_f32()?;
+    assert_close(&g_max, &[0.5, 0.5, 0.0], 1e-6);
+
+    let x3 = Tensor::from_f32(&[5.0, 5.0, 5.0], &[3]);
+    let g_max3 = grad(|t: Tensor| t.max(), &x3).to_vec_f32()?;
+    assert_close(&g_max3, &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], 1e-5);
+
+    let xmin = Tensor::from_f32(&[1.0, 2.0, 1.0], &[3]);
+    let g_min = grad(|t: Tensor| t.min(), &xmin).to_vec_f32()?;
+    assert_close(&g_min, &[0.5, 0.0, 0.5], 1e-6);
+
+    // Elementwise maximum/minimum split ties symmetrically 0.5 / 0.5
+    let a = Tensor::from_f32(&[2.0, 3.0, 1.0], &[3]);
+    let b = Tensor::from_f32(&[2.0, 1.0, 4.0], &[3]);
+    let (da_max, db_max) = grad(|(u, v): (Tensor, Tensor)| u.maximum(&v).sum(), &(a.clone(), b.clone()));
+    assert_close(&da_max.to_vec_f32()?, &[0.5, 1.0, 0.0], 1e-6);
+    assert_close(&db_max.to_vec_f32()?, &[0.5, 0.0, 1.0], 1e-6);
+
+    let (da_min, db_min) = grad(|(u, v): (Tensor, Tensor)| u.minimum(&v).sum(), &(a.clone(), b.clone()));
+    assert_close(&da_min.to_vec_f32()?, &[0.5, 0.0, 1.0], 1e-6);
+    assert_close(&db_min.to_vec_f32()?, &[0.5, 1.0, 0.0], 1e-6);
+
+    // JVP matches the exact same tie-splitting adjoint
+    let tx = Tensor::from_f32(&[1.0, 0.0, 7.0], &[3]);
+    let (y_rmax, dy_rmax) = jvp(|t: Tensor| t.max(), &x, &tx);
+    assert!((y_rmax.item_f32()? - 2.0).abs() < 1e-6);
+    assert!((dy_rmax.item_f32()? - 0.5).abs() < 1e-6);
+
+    let ta = Tensor::from_f32(&[4.0, 10.0, 100.0], &[3]);
+    let tb = Tensor::from_f32(&[6.0, 20.0, 200.0], &[3]);
+    let (_, dy_emax) = jvp(
+        |(u, v): (Tensor, Tensor)| u.maximum(&v),
+        &(a, b),
+        &(ta, tb),
+    );
+    assert_close(&dy_emax.to_vec_f32()?, &[5.0, 10.0, 200.0], 1e-6);
+    Ok(())
+}
+
+#[test]
+fn jit_cache_key_respects_precision_autocast_and_engine() -> Result<()> {
+    init_cpu();
+    let f = jit(|(a, b): (Tensor, Tensor)| a.matmul(&b));
+    let a = Tensor::zeros(&[4, 4]);
+    let b = Tensor::zeros(&[4, 4]);
+
+    let mlir_default = f.mlir(&(a.clone(), b.clone()))?;
+    assert!(
+        !mlir_default.contains("HIGHEST"),
+        "default precision should not emit HIGHEST: {mlir_default}"
+    );
+
+    let mlir_highest = with_precision(Precision::Highest, || f.mlir(&(a.clone(), b.clone())))?;
+    assert!(
+        mlir_highest.contains("HIGHEST"),
+        "Precision::Highest must not reuse Default cache entry: {mlir_highest}"
+    );
+
+    let mlir_bf16 = with_autocast(Dtype::BF16, || f.mlir(&(a.clone(), b.clone())))?;
+    assert!(
+        mlir_bf16.contains("bf16"),
+        "BF16 autocast must not reuse f32 cache entry: {mlir_bf16}"
+    );
+
+    // Switching Engine instances must compile/run on the new engine, not reuse old engine's entry.
+    let e1 = jacobi::Engine::with_config(
+        jacobi::EngineConfig::default()
+            .backend(Backend::Cpu)
+            .disk_cache(false),
+    )?;
+    let e2 = jacobi::Engine::with_config(
+        jacobi::EngineConfig::default()
+            .backend(Backend::Cpu)
+            .disk_cache(false),
+    )?;
+    jacobi::set_engine(e1.clone());
+    let x1 = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+    jacobi::set_engine(e2.clone());
+    let x2 = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+    let g = jit(|t: Tensor| &t * 2.0);
+
+    let c1_before = e1.compile_count();
+    let c2_before = e2.compile_count();
+    let o1 = g.call(x1)?;
+    assert_eq!(e1.compile_count(), c1_before + 1);
+    assert_eq!(o1.engine().as_ref().map(jacobi::Engine::id), Some(e1.id()));
+
+    let o2 = g.call(x2)?;
+    assert_eq!(e2.compile_count(), c2_before + 1);
+    assert_eq!(o2.engine().as_ref().map(jacobi::Engine::id), Some(e2.id()));
+    assert_close(&o2.to_vec_f32()?, &[2.0, 4.0, 6.0, 8.0], 1e-6);
+    Ok(())
+}
+
+#[test]
+fn bounded_exec_cache_and_disk_cache_eviction() -> Result<()> {
+    // 1. Bounded in-memory LRU cache evicts least-recently-used executables.
+    let eng = jacobi::Engine::with_config(
+        jacobi::EngineConfig::default()
+            .backend(Backend::Cpu)
+            .disk_cache(false)
+            .max_cached_executables(3),
+    )?;
+    let mut mlirs = Vec::new();
+    for k in 1..=5 {
+        mlirs.push(format!(
+            "module {{\n  func.func @main(%0: tensor<{}xf32>) -> (tensor<{}xf32>) {{\n    %1 = stablehlo.add %0, %0 : tensor<{}xf32>\n    return %1 : tensor<{}xf32>\n  }}\n}}\n",
+            k, k, k, k
+        ));
+    }
+    for m in &mlirs[..3] {
+        eng.compile(m)?;
+    }
+    assert_eq!(eng.exec_cache_len(), 3);
+    assert_eq!(eng.compile_count(), 3);
+
+    // Touch mlirs[0] so mlirs[1] becomes the LRU entry, then insert mlirs[3].
+    eng.compile(&mlirs[0])?;
+    assert_eq!(eng.compile_count(), 3, "cache hit must not recompile");
+    eng.compile(&mlirs[3])?;
+    assert_eq!(eng.exec_cache_len(), 3, "cache must stay bounded at 3");
+    assert_eq!(eng.compile_count(), 4);
+
+    // mlirs[0] must still be cached; mlirs[1] was evicted so recompiles.
+    eng.compile(&mlirs[0])?;
+    assert_eq!(eng.compile_count(), 4, "MRU entry must remain cached");
+    eng.compile(&mlirs[1])?;
+    assert_eq!(eng.compile_count(), 5, "evicted LRU entry must recompile");
+    assert_eq!(eng.exec_cache_len(), 3);
+
+    // 2. Bounded disk cache evicts oldest .exec/.mlir pairs when exceeding cap.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "jacobi_disk_cache_evict_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let eng_disk = jacobi::Engine::with_config(
+        jacobi::EngineConfig::default()
+            .backend(Backend::Cpu)
+            .cache_dir(&tmp_dir)
+            .disk_cache(true)
+            .max_disk_cache_bytes(1),
+    )?;
+    for m in &mlirs[..3] {
+        eng_disk.compile(m)?;
+    }
+    let exec_files: Vec<_> = std::fs::read_dir(&tmp_dir)?
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("exec"))
+        .collect();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        exec_files.len() <= 1,
+        "disk cache should evict older entries above cap, found {}",
+        exec_files.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn rng_state_preserved_across_failed_execution() -> Result<()> {
+    init_cpu();
+
+    // Baseline sequence with seed 777
+    manual_seed(777);
+    let r0_ref = Tensor::rand(&[4]).to_vec_f32()?;
+    let r1_ref = Tensor::rand(&[4]).to_vec_f32()?;
+
+    // Seed 0 reference (to prove we did NOT accidentally reset to [0, 0])
+    manual_seed(0);
+    let zero_draw = Tensor::rand(&[4]).to_vec_f32()?;
+
+    // Repeat with a failing traced/eager op in between r0 and r1
+    manual_seed(777);
+    let r0 = Tensor::rand(&[4]).to_vec_f32()?;
+    assert_close(&r0, &r0_ref, 1e-7);
+
+    let bad = jit(|x: Tensor| {
+        let _u = Tensor::rand(&[4]);
+        x.matmul(&Tensor::zeros(&[9, 9]))
+    });
+    assert!(bad.call(Tensor::zeros(&[2, 3])).is_err());
+
+    let r1 = Tensor::rand(&[4]).to_vec_f32()?;
+    assert_close(&r1, &r1_ref, 1e-7);
+    assert_ne!(r1, zero_draw);
+    Ok(())
+}

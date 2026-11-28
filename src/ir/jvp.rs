@@ -506,9 +506,14 @@ impl Graph {
                             (0..a.shape.len()).filter(|d| !axes.contains(d)).collect();
                         let ob = self.broadcast_along(&out, &a.shape, kept);
                         let mask = self.compare("EQ", &a, &ob);
+                        let mask_f = self.convert(&mask, da.dtype);
                         let zero = self.zeros_like(&da);
                         let masked = self.select(&mask, &da, &zero);
-                        Ok(Some(self.reduce_sum(&masked, axes)))
+                        let num = self.reduce_sum(&masked, axes);
+                        let cnt = self.reduce_sum(&mask_f, axes);
+                        let one = self.constant(1.0, da.dtype);
+                        let safe_cnt = self.ewise("maximum", cnt, one)?;
+                        Ok(Some(self.ewise("divide", num, safe_cnt)?))
                     }
                     "and" | "or" => Ok(None),
                     _ => Err(Error::msg(format!(
@@ -623,11 +628,16 @@ impl Graph {
                         (None, None) => unreachable!(),
                     },
                     "maximum" | "minimum" => {
-                        let dir = if name == "maximum" { "GE" } else { "LE" };
-                        let pred = self.compare(dir, &a, &b);
+                        let dir = if name == "maximum" { "GT" } else { "LT" };
+                        let strict = self.compare(dir, &a, &b);
+                        let eq = self.compare("EQ", &a, &b);
                         let dx = da.unwrap_or_else(|| self.zeros_like(&out));
                         let dy = db.unwrap_or_else(|| self.zeros_like(&out));
-                        self.select(&pred, &dx, &dy)
+                        let sum = self.ewise("add", dx.clone(), dy.clone())?;
+                        let half = self.constant(0.5, out.dtype);
+                        let avg = self.ewise("multiply", sum, half)?;
+                        let non_eq = self.select(&strict, &dx, &dy);
+                        self.select(&eq, &avg, &non_eq)
                     }
                     "power" => {
                         let mut acc: Option<Val> = None;

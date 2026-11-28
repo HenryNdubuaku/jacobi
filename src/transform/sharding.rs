@@ -8,10 +8,10 @@ use super::parallel::{active_group_size, all_gather_in_group, all_reduce_tensor}
 use crate::backend::pjrt::{Buffer, LoadedExecutable};
 use crate::error::{Error, Result};
 use crate::ir::emit::build_module_with_aliasing;
-use crate::ir::graph::{BVal, Dtype, OpKind, Val};
+use crate::ir::graph::{BVal, Dtype, OpKind, Precision, Val};
 use crate::ir::trace::{
-    CollectiveContext, check_tensor_nans, emit_debug_host, find_engine, is_tracing,
-    with_active_trace, with_autocast, with_new_trace,
+    CollectiveContext, active_autocast, active_precision, check_tensor_nans, emit_debug_host,
+    find_engine, is_tracing, with_active_trace, with_autocast, with_new_trace,
 };
 use crate::module::{Module, leaves, module_map, unflatten};
 use crate::runtime::{Engine, default_engine};
@@ -655,7 +655,7 @@ pub fn barrier_on(engine: &Engine) -> Result<()> {
 // shard_map
 // ---------------------------------------------------------------------------
 
-type ShardSigKey = Vec<(Vec<usize>, Dtype)>;
+type ShardSigKey = (usize, Precision, Option<Dtype>, Vec<(Vec<usize>, Dtype)>);
 
 enum InputBuf {
     Owned(Buffer),
@@ -817,7 +817,14 @@ where
         for t in &in_leaves {
             t.check()?;
         }
-        let key: ShardSigKey = in_leaves.iter().map(|t| (t.shape(), t.dtype())).collect();
+        let sig: Vec<(Vec<usize>, Dtype)> =
+            in_leaves.iter().map(|t| (t.shape(), t.dtype())).collect();
+        let key: ShardSigKey = (
+            engine.id(),
+            active_precision(),
+            self.autocast_dtype.or_else(active_autocast),
+            sig,
+        );
         if self.cache.borrow().contains_key(&key) {
             return Ok(key);
         }
@@ -968,28 +975,29 @@ where
         let key = self.get_or_compile_local(&engine, &inputs[0])?;
         drop(first_leaves);
 
+        let expected_sig = &key.3;
         let mut all_dev_leaves: Vec<Vec<Tensor>> = Vec::with_capacity(n_devs);
         for (flat, item) in inputs.into_iter().enumerate() {
             let ls = leaves(&item);
-            if ls.len() != key.len() {
+            if ls.len() != expected_sig.len() {
                 return Err(Error::msg(format!(
                     "shard_map device {} has {} leaves, expected {}",
                     flat,
                     ls.len(),
-                    key.len()
+                    expected_sig.len()
                 )));
             }
             for (i, t) in ls.iter().enumerate() {
                 t.check()?;
-                if (t.shape(), t.dtype()) != key[i] {
+                if (t.shape(), t.dtype()) != expected_sig[i] {
                     return Err(Error::msg(format!(
                         "shard_map device {} leaf {} has {:?}:{}, expected {:?}:{}",
                         flat,
                         i,
                         t.shape(),
                         t.dtype(),
-                        key[i].0,
-                        key[i].1
+                        expected_sig[i].0,
+                        expected_sig[i].1
                     )));
                 }
             }

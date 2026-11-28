@@ -1402,11 +1402,16 @@ impl Graph {
                     Ok(vec![(ins[0].id, da), (ins[1].id, db)])
                 }
                 "maximum" | "minimum" => {
-                    let dir = if name == "maximum" { "GE" } else { "LE" };
-                    let pred = self.compare(dir, &ins[0], &ins[1]);
+                    let dir = if name == "maximum" { "GT" } else { "LT" };
+                    let strict = self.compare(dir, &ins[0], &ins[1]);
+                    let eq = self.compare("EQ", &ins[0], &ins[1]);
+                    let half = self.constant(0.5, g.dtype);
+                    let half_g = self.ewise("multiply", g.clone(), half)?;
                     let zero = self.zeros_like(g);
-                    let da = self.select(&pred, g, &zero);
-                    let db = self.select(&pred, &zero, g);
+                    let da_tie = self.select(&eq, &half_g, &zero);
+                    let da = self.select(&strict, g, &da_tie);
+                    let db_tie = self.select(&eq, &half_g, g);
+                    let db = self.select(&strict, &zero, &db_tie);
                     Ok(vec![(ins[0].id, da), (ins[1].id, db)])
                 }
                 "power" => {
@@ -1592,11 +1597,23 @@ impl Graph {
                         self.select(&cnt_eq_0, &grad_no_zero, &grad_with_zeros)
                     }
                     "and" | "or" => return Ok(vec![]),
-                    _ => {
-                        let ob = self.broadcast_along(&out, &ins[0].shape.clone(), kept);
+                    "maximum" | "minimum" => {
+                        let ob = self.broadcast_along(&out, &ins[0].shape.clone(), kept.clone());
                         let mask = self.compare("EQ", &ins[0], &ob);
-                        let zero = self.zeros_like(&gb);
-                        self.select(&mask, &gb, &zero)
+                        let mask_f = self.convert(&mask, gb.dtype);
+                        let tie_cnt = self.reduce("add", 0.0, &mask_f, axes);
+                        let tie_cnt_b = self.broadcast_along(&tie_cnt, &ins[0].shape.clone(), kept);
+                        let one = self.constant(1.0, gb.dtype);
+                        let safe_cnt = self.ewise("maximum", tie_cnt_b, one)?;
+                        let split_g = self.ewise("divide", gb, safe_cnt)?;
+                        let zero = self.zeros_like(&split_g);
+                        self.select(&mask, &split_g, &zero)
+                    }
+                    other => {
+                        return Err(Error::msg(format!(
+                            "no gradient rule for reduce({})",
+                            other
+                        )));
                     }
                 };
                 Ok(vec![(ins[0].id, da)])

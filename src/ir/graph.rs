@@ -517,15 +517,6 @@ impl Graph {
         lc: Vec<usize>,
         rc: Vec<usize>,
     ) -> Val {
-        if a.dtype == Dtype::F32 && b.dtype == Dtype::F32 {
-            if let Some(low) = crate::ir::trace::active_autocast() {
-                if matches!(low, Dtype::BF16 | Dtype::F16) {
-                    let a_lo = self.convert(a, low);
-                    let b_lo = self.convert(b, low);
-                    return self.dot_with_dtype(&a_lo, &b_lo, lb, rb, lc, rc, Dtype::F32);
-                }
-            }
-        }
         let out_dtype = if a.dtype.is_fp8_or_fp4() || b.dtype.is_fp8_or_fp4() {
             Dtype::F32
         } else {
@@ -546,6 +537,24 @@ impl Graph {
         out_dtype: Dtype,
     ) -> Val {
         let precision = crate::ir::trace::active_precision();
+        if a.dtype == Dtype::F32 && b.dtype == Dtype::F32 && out_dtype == Dtype::F32 {
+            if let Some(low) = crate::ir::trace::active_autocast() {
+                if matches!(low, Dtype::BF16 | Dtype::F16) {
+                    let a_lo = self.convert(a, low);
+                    let b_lo = self.convert(b, low);
+                    return self.dot_with_dtype_and_precision(
+                        &a_lo,
+                        &b_lo,
+                        lb,
+                        rb,
+                        lc,
+                        rc,
+                        Dtype::F32,
+                        precision,
+                    );
+                }
+            }
+        }
         self.dot_with_dtype_and_precision(a, b, lb, rb, lc, rc, out_dtype, precision)
     }
 

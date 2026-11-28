@@ -7,16 +7,22 @@ use super::CloneViaLeaves;
 use crate::backend::pjrt::{Buffer, LoadedExecutable};
 use crate::error::{Error, Result};
 use crate::ir::emit::build_module_with_aliasing;
-use crate::ir::graph::{BVal, Dtype, OpKind, Val};
+use crate::ir::graph::{BVal, Dtype, OpKind, Precision, Val};
 use crate::ir::trace::{
-    CollectiveContext, check_tensor_nans, emit_debug_host, find_engine, is_tracing,
-    with_active_trace, with_autocast, with_new_trace,
+    CollectiveContext, active_autocast, active_precision, check_tensor_nans, emit_debug_host,
+    find_engine, is_tracing, with_active_trace, with_autocast, with_new_trace,
 };
 use crate::module::{Module, leaves, module_map, unflatten};
 use crate::runtime::{Engine, default_engine};
 use crate::tensor::{ConcreteTensor, Tensor};
 
-type PmapSigKey = (usize, Vec<(Vec<usize>, Dtype)>);
+type PmapSigKey = (
+    usize,
+    usize,
+    Precision,
+    Option<Dtype>,
+    Vec<(Vec<usize>, Dtype)>,
+);
 
 enum InputBuf {
     Owned(Buffer),
@@ -142,7 +148,13 @@ where
         }
         let sig: Vec<(Vec<usize>, Dtype)> =
             in_leaves.iter().map(|t| (t.shape(), t.dtype())).collect();
-        let key: PmapSigKey = (n_devs, sig);
+        let key: PmapSigKey = (
+            engine.id(),
+            n_devs,
+            active_precision(),
+            self.autocast_dtype.or_else(active_autocast),
+            sig,
+        );
         if self.cache.borrow().contains_key(&key) {
             return Ok(key);
         }
@@ -299,7 +311,7 @@ where
         drop(first_leaves);
 
         // Validate matching leaf shapes/dtypes across all devices before execution.
-        let expected_sig = &key.1;
+        let expected_sig = &key.4;
         let mut all_dev_leaves: Vec<Vec<Tensor>> = Vec::with_capacity(expected_devs);
         for (d, item) in inputs.into_iter().enumerate() {
             let ls = leaves(&item);

@@ -7,16 +7,16 @@ use super::CloneViaLeaves;
 use crate::backend::pjrt::{Buffer, LoadedExecutable, PendingEvent};
 use crate::error::{Error, Result};
 use crate::ir::emit::{build_module, build_module_with_aliasing};
-use crate::ir::graph::{Dtype, Val};
+use crate::ir::graph::{Dtype, Precision, Val};
 use crate::ir::trace::{
-    check_tensor_nans, emit_debug_host, find_engine, with_active_trace, with_autocast,
-    with_new_trace,
+    active_autocast, active_precision, check_tensor_nans, emit_debug_host, find_engine,
+    with_active_trace, with_autocast, with_new_trace,
 };
 use crate::module::{Module, leaves, unflatten};
 use crate::runtime::{Engine, default_engine};
 use crate::tensor::{ConcreteTensor, Tensor};
 
-type SigKey = Vec<(Vec<usize>, Dtype)>;
+type SigKey = (usize, Precision, Option<Dtype>, Vec<(Vec<usize>, Dtype)>);
 
 enum InputBuf {
     Owned(Buffer),
@@ -198,7 +198,14 @@ where
         for t in &in_leaves {
             t.check()?;
         }
-        let key: SigKey = in_leaves.iter().map(|t| (t.shape(), t.dtype())).collect();
+        let sig: Vec<(Vec<usize>, Dtype)> =
+            in_leaves.iter().map(|t| (t.shape(), t.dtype())).collect();
+        let key: SigKey = (
+            engine.id(),
+            active_precision(),
+            self.autocast_dtype.or_else(active_autocast),
+            sig,
+        );
         if self.cache.borrow().contains_key(&key) {
             return Ok(key);
         }

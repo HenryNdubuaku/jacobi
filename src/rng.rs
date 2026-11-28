@@ -56,16 +56,20 @@ pub fn set_seed(seed: u64) {
 }
 
 pub(crate) fn take_rng_device_buffer(engine: &Engine) -> Result<Buffer> {
-    let state = DEFAULT_RNG.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        std::mem::replace(&mut *guard, DefaultRngState::Seed([0, 0]))
+    enum RngSnapshot {
+        Seed([u32; 2]),
+        Device(Tensor),
+    }
+    let snapshot = DEFAULT_RNG.with(|cell| match &*cell.borrow() {
+        DefaultRngState::Seed(pair) => RngSnapshot::Seed(*pair),
+        DefaultRngState::Device(t) => RngSnapshot::Device(t.clone()),
     });
-    match state {
-        DefaultRngState::Seed(pair) => {
+    match snapshot {
+        RngSnapshot::Seed(pair) => {
             let host = HostTensor::from_u32(pair.to_vec(), vec![2])?;
             engine.upload(&host)
         }
-        DefaultRngState::Device(t) => {
+        RngSnapshot::Device(t) => {
             if t.engine().as_ref() == Some(engine) {
                 t.take_or_duplicate_buffer(engine)
             } else {
