@@ -2954,3 +2954,33 @@ fn debugging_nans_print_and_memory_stats() {
         }
     }
 }
+
+#[test]
+fn rich_error_traces_pinpoint_caller_location() {
+    let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
+
+    // Eager matmul mismatch reports the exact user call site (file + line)
+    let a = Tensor::zeros(&[2, 3]);
+    let b = Tensor::zeros(&[4, 5]);
+    let err = a.matmul(&b).check().expect_err("matmul mismatch");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("tests/framework.rs:"),
+        "missing file trace: {msg}"
+    );
+
+    // Inside jit, operator + shape mismatch also preserves the exact call site
+    let bad = jit(|(x, y): (Tensor, Tensor)| &x + &y);
+    let jerr = bad
+        .call((Tensor::zeros(&[2, 3]), Tensor::zeros(&[2, 4])))
+        .expect_err("jit broadcast mismatch");
+    let jmsg = jerr.to_string();
+    assert!(
+        jmsg.contains("tests/framework.rs:"),
+        "missing jit file trace: {jmsg}"
+    );
+
+    // Reshape mismatch points directly to caller line
+    let rerr = a.reshape(&[5, 5]).check().expect_err("reshape mismatch");
+    assert!(rerr.to_string().contains("tests/framework.rs:"));
+}

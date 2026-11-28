@@ -9,6 +9,7 @@ impl Tensor {
     // ------------------------------------------------------------------
 
     /// Gather rows along axis 0 using scalar or 1D vector indices. Differentiable.
+    #[track_caller]
     pub fn take(&self, indices: &Tensor) -> Self {
         let eng = match find_engine(&[self, indices]) {
             Ok(e) => e,
@@ -67,6 +68,7 @@ impl Tensor {
     }
 
     /// Select a single row along axis 0 by static index (supports negative indices like `-1`).
+    #[track_caller]
     pub fn index(&self, idx: isize) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,

@@ -13,20 +13,23 @@ use crate::tensor::Tensor;
 /// Supports explicit (`"ij,jk->ik"`, `"bhqd,bhkd->bhqk"`, `"...ij,...jk->...ik"`, `"ii->"`)
 /// and implicit (`"ij,jk"`) subscripts, diagonals, traces, outer products, and multi-operand
 /// contractions. Differentiable through `grad` and compatible with `jit`, `vmap`, and `autocast`.
+#[track_caller]
 pub fn einsum(subscripts: &str, operands: &[&Tensor]) -> Tensor {
     einsum_impl(subscripts, operands, None)
 }
 
 /// Evaluate Einstein summation notation with an explicit accumulation and output [`Dtype`]
 /// (e.g. `BF16 x BF16 -> F32` or `I8 x I8 -> I32`).
+#[track_caller]
 pub fn einsum_in(subscripts: &str, operands: &[&Tensor], out_dtype: Dtype) -> Tensor {
     einsum_impl(subscripts, operands, Some(out_dtype))
 }
 
+#[track_caller]
 fn einsum_impl(subscripts: &str, operands: &[&Tensor], out_dtype: Option<Dtype>) -> Tensor {
     let eng = match find_engine(operands) {
         Ok(e) => e,
-        Err(e) => return Tensor::from_error(e),
+        Err(e) => return Tensor::from_error(e.with_location(std::panic::Location::caller())),
     };
     trace_or_eager(eng.as_ref(), |tr| {
         if operands.is_empty() {

@@ -488,15 +488,17 @@ pub fn with_active_trace<R>(f: impl FnOnce(&mut ActiveTrace) -> R) -> Option<R> 
 }
 
 /// Execute an op either inside the active trace or eagerly on the PJRT device.
+#[track_caller]
 pub fn trace_or_eager(
     engine_hint: Option<&Engine>,
     f: impl FnOnce(&mut ActiveTrace) -> Result<BVal>,
 ) -> Tensor {
+    let loc = std::panic::Location::caller();
     if is_tracing() {
         return with_active_trace(|tr| match f(tr) {
             Ok(bval) => tr.wrap(bval),
             Err(err) => {
-                tr.record_error(err.clone());
+                tr.record_error(err.with_location(loc));
                 let dummy = tr.dummy();
                 tr.wrap(dummy)
             }
@@ -508,17 +510,17 @@ pub fn trace_or_eager(
         Some(e) => e.clone(),
         None => match crate::runtime::default_engine() {
             Ok(e) => e,
-            Err(e) => return Tensor::from_error(e),
+            Err(e) => return Tensor::from_error(e.with_location(loc)),
         },
     };
 
     let (res, trace) = with_new_trace(|| with_active_trace(f).unwrap());
     let bval = match res {
         Ok(b) => b,
-        Err(e) => return Tensor::from_error(e),
+        Err(e) => return Tensor::from_error(e.with_location(loc)),
     };
     if let Some(e) = trace.error {
-        return Tensor::from_error(e);
+        return Tensor::from_error(e.with_location(loc));
     }
 
     let uses_rng = trace.rng_param_id.is_some();

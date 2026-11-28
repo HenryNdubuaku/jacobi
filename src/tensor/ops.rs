@@ -8,10 +8,11 @@ impl Tensor {
     // Elementwise & Scalar Ops
     // ------------------------------------------------------------------
 
+    #[track_caller]
     fn binop(&self, name: &str, other: &Tensor) -> Self {
         let eng = match find_engine(&[self, other]) {
             Ok(e) => e,
-            Err(e) => return Self::from_error(e),
+            Err(e) => return Self::from_error(e.with_location(std::panic::Location::caller())),
         };
         trace_or_eager(eng.as_ref(), |tr| {
             let a = tr.lift(self)?;
@@ -20,10 +21,11 @@ impl Tensor {
         })
     }
 
+    #[track_caller]
     pub(super) fn binop_scalar(&self, name: &str, scalar: f64, swap: bool) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
-            Err(e) => return Self::from_error(e),
+            Err(e) => return Self::from_error(e.with_location(std::panic::Location::caller())),
         };
         trace_or_eager(eng.as_ref(), |tr| {
             let a = tr.lift(self)?;
@@ -39,10 +41,11 @@ impl Tensor {
         })
     }
 
+    #[track_caller]
     fn unary_op(&self, name: &str) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
-            Err(e) => return Self::from_error(e),
+            Err(e) => return Self::from_error(e.with_location(std::panic::Location::caller())),
         };
         trace_or_eager(eng.as_ref(), |tr| {
             let a = tr.lift(self)?;
@@ -50,18 +53,23 @@ impl Tensor {
         })
     }
 
+    #[track_caller]
     pub fn add(&self, other: &Tensor) -> Self {
         self.binop("add", other)
     }
+    #[track_caller]
     pub fn sub(&self, other: &Tensor) -> Self {
         self.binop("subtract", other)
     }
+    #[track_caller]
     pub fn mul(&self, other: &Tensor) -> Self {
         self.binop("multiply", other)
     }
+    #[track_caller]
     pub fn div(&self, other: &Tensor) -> Self {
         self.binop("divide", other)
     }
+    #[track_caller]
     pub fn pow(&self, other: &Tensor) -> Self {
         self.binop("power", other)
     }
@@ -670,10 +678,11 @@ impl Tensor {
     // Linear Algebra & Shape Manipulation
     // ------------------------------------------------------------------
 
+    #[track_caller]
     pub fn matmul(&self, other: &Tensor) -> Self {
         let eng = match find_engine(&[self, other]) {
             Ok(e) => e,
-            Err(e) => return Self::from_error(e),
+            Err(e) => return Self::from_error(e.with_location(std::panic::Location::caller())),
         };
         trace_or_eager(eng.as_ref(), |tr| {
             let a = tr.lift(self)?;
@@ -684,10 +693,11 @@ impl Tensor {
 
     /// Matrix multiplication with an explicit accumulation / output [`Dtype`]
     /// (e.g. `bf16 x bf16 -> f32`, `f8E4M3FN x f8E4M3FN -> f32`, `f4E2M1FN x f4E2M1FN -> f32`).
+    #[track_caller]
     pub fn matmul_in(&self, other: &Tensor, out_dtype: Dtype) -> Self {
         let eng = match find_engine(&[self, other]) {
             Ok(e) => e,
-            Err(e) => return Self::from_error(e),
+            Err(e) => return Self::from_error(e.with_location(std::panic::Location::caller())),
         };
         trace_or_eager(eng.as_ref(), |tr| {
             let a = tr.lift(self)?;

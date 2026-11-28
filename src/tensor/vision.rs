@@ -9,11 +9,13 @@ impl Tensor {
     // ------------------------------------------------------------------
 
     /// 1D convolution on `[L, C]` or `[B, L, C]` with kernel `[KL, C_in, C_out]`.
+    #[track_caller]
     pub fn conv1d(&self, kernel: &Tensor, stride: usize, pad: (i64, i64)) -> Self {
         self.conv_nd(kernel, &[stride], &[pad], 1)
     }
 
     /// Grouped or depthwise 1D convolution (`kernel`: `[KL, C_in / groups, C_out]`).
+    #[track_caller]
     pub fn conv1d_grouped(
         &self,
         kernel: &Tensor,
@@ -26,11 +28,13 @@ impl Tensor {
 
     /// 2D convolution on `[H, W, C]` (or batched `[B, H, W, C]` directly or via `vmap`).
     /// Kernel shape `[KH, KW, C_in, C_out]`.
+    #[track_caller]
     pub fn conv2d(&self, kernel: &Tensor, stride: [usize; 2], pad: [(i64, i64); 2]) -> Self {
         self.conv_nd(kernel, &stride, &pad, 1)
     }
 
     /// Grouped or depthwise 2D convolution (`kernel`: `[KH, KW, C_in / groups, C_out]`).
+    #[track_caller]
     pub fn conv2d_grouped(
         &self,
         kernel: &Tensor,
@@ -42,6 +46,7 @@ impl Tensor {
     }
 
     /// 3D convolution on `[D, H, W, C]` or `[B, D, H, W, C]` with kernel `[KD, KH, KW, C_in, C_out]`.
+    #[track_caller]
     pub fn conv3d(&self, kernel: &Tensor, stride: [usize; 3], pad: [(i64, i64); 3]) -> Self {
         self.conv_nd(kernel, &stride, &pad, 1)
     }
@@ -213,6 +218,7 @@ impl Tensor {
         })
     }
 
+    #[track_caller]
     fn conv_nd(
         &self,
         kernel: &Tensor,

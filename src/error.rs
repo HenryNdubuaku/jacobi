@@ -1,4 +1,5 @@
 use std::fmt;
+use std::panic::Location;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub String);
@@ -8,6 +9,36 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub fn msg(s: impl Into<String>) -> Self {
         Self(s.into())
+    }
+
+    /// Attach a caller source location (`at file:line:col`) if the error does not already
+    /// carry a source trace from an earlier failing op.
+    pub fn with_location(self, loc: &'static Location<'static>) -> Self {
+        if self.0.contains("\n  at ") {
+            return self;
+        }
+        Self(format!(
+            "{}\n  at {}:{}:{}",
+            self.0,
+            loc.file(),
+            loc.line(),
+            loc.column()
+        ))
+    }
+
+    /// Attach a named operation context (such as `"matmul"` or `"reshape"`) plus caller location.
+    pub fn with_op_location(self, op: &str, loc: &'static Location<'static>) -> Self {
+        if self.0.contains("\n  at ") {
+            return self;
+        }
+        Self(format!(
+            "{}\n  at {} ({}:{}:{})",
+            self.0,
+            op,
+            loc.file(),
+            loc.line(),
+            loc.column()
+        ))
     }
 }
 

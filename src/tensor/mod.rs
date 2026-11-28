@@ -687,24 +687,28 @@ macro_rules! impl_binop {
     ($trait:ident, $method:ident, $op:ident) => {
         impl $trait<&Tensor> for &Tensor {
             type Output = Tensor;
+            #[track_caller]
             fn $method(self, rhs: &Tensor) -> Tensor {
                 self.$op(rhs)
             }
         }
         impl $trait<Tensor> for &Tensor {
             type Output = Tensor;
+            #[track_caller]
             fn $method(self, rhs: Tensor) -> Tensor {
                 self.$op(&rhs)
             }
         }
         impl $trait<&Tensor> for Tensor {
             type Output = Tensor;
+            #[track_caller]
             fn $method(self, rhs: &Tensor) -> Tensor {
                 (&self).$op(rhs)
             }
         }
         impl $trait<Tensor> for Tensor {
             type Output = Tensor;
+            #[track_caller]
             fn $method(self, rhs: Tensor) -> Tensor {
                 (&self).$op(&rhs)
             }
@@ -721,24 +725,28 @@ macro_rules! impl_scalar_binop {
     ($trait:ident, $method:ident, $op_name:expr, $scalar:ty) => {
         impl $trait<$scalar> for &Tensor {
             type Output = Tensor;
+            #[track_caller]
             fn $method(self, rhs: $scalar) -> Tensor {
                 self.binop_scalar($op_name, rhs as f64, false)
             }
         }
         impl $trait<$scalar> for Tensor {
             type Output = Tensor;
+            #[track_caller]
             fn $method(self, rhs: $scalar) -> Tensor {
                 self.binop_scalar($op_name, rhs as f64, false)
             }
         }
         impl $trait<&Tensor> for $scalar {
             type Output = Tensor;
+            #[track_caller]
             fn $method(self, rhs: &Tensor) -> Tensor {
                 rhs.binop_scalar($op_name, self as f64, true)
             }
         }
         impl $trait<Tensor> for $scalar {
             type Output = Tensor;
+            #[track_caller]
             fn $method(self, rhs: Tensor) -> Tensor {
                 rhs.binop_scalar($op_name, self as f64, true)
             }

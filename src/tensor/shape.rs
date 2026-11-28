@@ -4,10 +4,11 @@ use crate::ir::graph::{BVal, Dtype, OpKind, Val, broadcast_shape, per_shape};
 use crate::ir::trace::{find_engine, trace_or_eager};
 
 impl Tensor {
+    #[track_caller]
     pub fn reshape(&self, dims: &[usize]) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
-            Err(e) => return Self::from_error(e),
+            Err(e) => return Self::from_error(e.with_location(std::panic::Location::caller())),
         };
         let dims = dims.to_vec();
         trace_or_eager(eng.as_ref(), |tr| {
@@ -29,39 +30,46 @@ impl Tensor {
         })
     }
 
+    #[track_caller]
     pub fn flatten(&self) -> Self {
         let n: usize = self.shape().iter().product();
         self.reshape(&[n])
     }
 
+    #[track_caller]
     pub fn unsqueeze(&self, axis: usize) -> Self {
         let mut s = self.shape();
         if axis > s.len() {
-            return Self::from_error(Error::msg(format!(
-                "unsqueeze axis {} out of range for shape {:?}",
-                axis, s
-            )));
+            return Self::from_error(
+                Error::msg(format!(
+                    "unsqueeze axis {} out of range for shape {:?}",
+                    axis, s
+                ))
+                .with_location(std::panic::Location::caller()),
+            );
         }
         s.insert(axis, 1);
         self.reshape(&s)
     }
 
+    #[track_caller]
     pub fn squeeze(&self, axis: usize) -> Self {
         let mut s = self.shape();
         if axis >= s.len() || s[axis] != 1 {
-            return Self::from_error(Error::msg(format!(
-                "cannot squeeze axis {} of shape {:?}",
-                axis, s
-            )));
+            return Self::from_error(
+                Error::msg(format!("cannot squeeze axis {} of shape {:?}", axis, s))
+                    .with_location(std::panic::Location::caller()),
+            );
         }
         s.remove(axis);
         self.reshape(&s)
     }
 
+    #[track_caller]
     pub fn broadcast_to(&self, target: &[usize]) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
-            Err(e) => return Self::from_error(e),
+            Err(e) => return Self::from_error(e.with_location(std::panic::Location::caller())),
         };
         let target = target.to_vec();
         trace_or_eager(eng.as_ref(), |tr| {
@@ -85,10 +93,11 @@ impl Tensor {
 
     /// 2D matrix transpose (swaps the last two axes for higher-rank tensors too if `transpose_last2`,
     /// or requires rank 2 for `transpose`).
+    #[track_caller]
     pub fn transpose(&self) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
-            Err(e) => return Self::from_error(e),
+            Err(e) => return Self::from_error(e.with_location(std::panic::Location::caller())),
         };
         trace_or_eager(eng.as_ref(), |tr| {
             let v = tr.lift(self)?;
@@ -113,6 +122,7 @@ impl Tensor {
         })
     }
 
+    #[track_caller]
     pub fn permute(&self, axes: &[usize]) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,

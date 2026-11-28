@@ -5,7 +5,7 @@
 # Jacobi
 
 A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
-Jacobi feels like PyTorch and runs fast like JAX, and integrates well with the the ML ecosystem (HuggingFace, ONNX, Safetensors, Numpy, etc.). 
+Jacobi feels like PyTorch and runs fast like JAX, and integrates well with the ML ecosystem (HuggingFace, ONNX, Safetensors, Numpy, etc.).
 
 ## Quick Start
 
