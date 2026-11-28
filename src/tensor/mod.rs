@@ -530,6 +530,13 @@ impl Tensor {
         Ok(self.to_host()?.to_vec_f64())
     }
 
+    /// Inspect this tensor's runtime values eagerly or inside `jit`/`grad`/`pmap`, returning
+    /// `self.clone()` for fluent chaining.
+    pub fn debug_print(&self, label: &str) -> Self {
+        crate::ir::trace::debug_print(label, self);
+        self.clone()
+    }
+
     /// Stop gradients from flowing through this tensor (PyTorch-style `detach()`).
     pub fn detach(&self) -> Self {
         let eng = match find_engine(&[self]) {

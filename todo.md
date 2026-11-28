@@ -60,5 +60,5 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
   Wire `PJRT_FFI_Extension` and `stablehlo.custom_call` (including `__cudnn$fmha` variable-length FlashAttention) so custom CUDA/PTX/C++ kernels run directly on the active device stream with zero host copies.
 - [x] **DLPack interop (`from_dlpack`, `to_dlpack`)**
   Zero-copy GPU buffer sharing with PyTorch or other runtimes.
-- [ ] **Debugging and memory profiling**
+- [x] **Debugging and memory profiling**
   Add `debug_nans`, inside-`jit` `debug_print`, and `PJRT_Device_MemoryStats`.

@@ -81,6 +81,7 @@ pub struct ActiveTrace {
     pub rng_current: Option<Val>,
     pub loop_rng_stack: Vec<LoopRngFrame>,
     pub collective: Option<CollectiveContext>,
+    pub debug_prints: Vec<(String, Val)>,
     pub error: Option<Error>,
 }
 
@@ -99,6 +100,7 @@ impl ActiveTrace {
             rng_current: None,
             loop_rng_stack: Vec::new(),
             collective: None,
+            debug_prints: Vec::new(),
             error: None,
         }
     }
@@ -226,6 +228,159 @@ thread_local! {
     static ACTIVE_TRACE: RefCell<Option<ActiveTrace>> = const { RefCell::new(None) };
     static AUTOCAST_DTYPE: RefCell<Option<Dtype>> = const { RefCell::new(None) };
     static ACTIVE_PRECISION: RefCell<Precision> = const { RefCell::new(Precision::Default) };
+    static DEBUG_NANS: RefCell<bool> = const { RefCell::new(false) };
+    static DEBUG_PRINT_CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Enable or disable runtime `NaN`/`Inf` checking on all floating-point outputs produced by
+/// eager ops, `eval`, `jit`, `pmap`, and `shard_map` (also enabled when `JACOBI_DEBUG_NANS=1`).
+pub fn set_debug_nans(enabled: bool) {
+    DEBUG_NANS.with(|cell| {
+        *cell.borrow_mut() = enabled;
+    });
+}
+
+/// Return whether `NaN`/`Inf` runtime checking is currently enabled.
+pub fn debug_nans_enabled() -> bool {
+    DEBUG_NANS.with(|cell| *cell.borrow())
+        || std::env::var("JACOBI_DEBUG_NANS").ok().as_deref() == Some("1")
+}
+
+struct DebugNansGuard {
+    prev: bool,
+}
+
+impl Drop for DebugNansGuard {
+    fn drop(&mut self) {
+        DEBUG_NANS.with(|cell| {
+            *cell.borrow_mut() = self.prev;
+        });
+    }
+}
+
+/// Run a closure with runtime `NaN`/`Inf` checking temporarily set to `enabled`.
+pub fn with_debug_nans<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    let prev = DEBUG_NANS.with(|cell| {
+        let old = *cell.borrow();
+        *cell.borrow_mut() = enabled;
+        old
+    });
+    let _guard = DebugNansGuard { prev };
+    f()
+}
+
+/// Check a concrete floating-point tensor for `NaN` or `Inf` when `debug_nans` is enabled.
+pub(crate) fn check_tensor_nans(label: &str, tensor: &Tensor) -> Result<()> {
+    if !debug_nans_enabled() || !tensor.dtype().is_float() {
+        return Ok(());
+    }
+    let host = tensor.to_host()?;
+    let vals = host.to_vec_f64();
+    let mut nans = 0usize;
+    let mut infs = 0usize;
+    for &v in &vals {
+        if v.is_nan() {
+            nans += 1;
+        } else if v.is_infinite() {
+            infs += 1;
+        }
+    }
+    if nans > 0 || infs > 0 {
+        return Err(Error::msg(format!(
+            "debug_nans: detected {} NaN and {} Inf values in {} (shape {:?}, dtype {})",
+            nans,
+            infs,
+            label,
+            tensor.shape(),
+            tensor.dtype()
+        )));
+    }
+    Ok(())
+}
+
+struct DebugCaptureGuard {
+    prev: Option<Vec<String>>,
+}
+
+impl Drop for DebugCaptureGuard {
+    fn drop(&mut self) {
+        DEBUG_PRINT_CAPTURE.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// Run a closure while capturing all [`debug_print`] output lines instead of printing to stderr.
+pub fn with_debug_print_capture<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let prev = DEBUG_PRINT_CAPTURE.with(|cell| cell.borrow_mut().replace(Vec::new()));
+    let mut guard = DebugCaptureGuard { prev };
+    let res = f();
+    let lines = DEBUG_PRINT_CAPTURE
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    DEBUG_PRINT_CAPTURE.with(|cell| {
+        *cell.borrow_mut() = guard.prev.take();
+    });
+    (res, lines)
+}
+
+pub(crate) fn emit_debug_line(line: String) {
+    let captured = DEBUG_PRINT_CAPTURE.with(|cell| {
+        if let Some(ref mut buf) = *cell.borrow_mut() {
+            buf.push(line.clone());
+            true
+        } else {
+            false
+        }
+    });
+    if !captured {
+        eprintln!("{}", line);
+    }
+}
+
+pub(crate) fn emit_debug_host(label: &str, host: &crate::runtime::HostTensor, dtype: Dtype) {
+    let vals = host.to_vec_f64();
+    let max_show = 16usize;
+    let preview = if vals.len() <= max_show {
+        format!("{:?}", vals)
+    } else {
+        format!(
+            "[{}, ... ({} elements total)]",
+            vals[..max_show]
+                .iter()
+                .map(|v| format!("{:?}", v))
+                .collect::<Vec<_>>()
+                .join(", "),
+            vals.len()
+        )
+    };
+    emit_debug_line(format!(
+        "[jacobi debug] {} shape={:?} dtype={} values={}",
+        label,
+        host.shape(),
+        dtype,
+        preview
+    ));
+}
+
+/// Inspect a tensor's runtime values both eagerly and inside compiled `jit`, `eval`, `grad`,
+/// `pmap`, and `shard_map` blocks without breaking compilation or autodiff.
+///
+/// Inside a trace, the value is tapped as an auxiliary output and printed as soon as the compiled
+/// execution finishes.
+pub fn debug_print(label: &str, tensor: &Tensor) {
+    if is_tracing() {
+        let _ = with_active_trace(|tr| {
+            if let Ok(bval) = tr.lift(tensor) {
+                tr.debug_prints.push((label.to_string(), bval.val));
+            }
+        });
+        return;
+    }
+    match tensor.to_host() {
+        Ok(host) => emit_debug_host(label, &host, tensor.dtype()),
+        Err(e) => emit_debug_line(format!("[jacobi debug] {} <error: {}>", label, e)),
+    }
 }
 
 /// Return the currently active matmul/conv [`Precision`] policy.
@@ -414,7 +569,11 @@ pub fn trace_or_eager(
         }
     }
     let buf = outputs.remove(0);
-    Tensor::from_device_buffer(engine, buf, out_val.shape, out_val.dtype)
+    let out = Tensor::from_device_buffer(engine, buf, out_val.shape, out_val.dtype);
+    if let Err(e) = check_tensor_nans("eager output", &out) {
+        return Tensor::from_error(e);
+    }
+    out
 }
 
 /// Find an `Engine` from a slice of tensors (returning the first error if any tensor is an Error).

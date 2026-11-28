@@ -8,7 +8,10 @@ use crate::backend::pjrt::{Buffer, LoadedExecutable, PendingEvent};
 use crate::error::{Error, Result};
 use crate::ir::emit::{build_module, build_module_with_aliasing};
 use crate::ir::graph::{Dtype, Val};
-use crate::ir::trace::{find_engine, with_active_trace, with_autocast, with_new_trace};
+use crate::ir::trace::{
+    check_tensor_nans, emit_debug_host, find_engine, with_active_trace, with_autocast,
+    with_new_trace,
+};
 use crate::module::{Module, leaves, unflatten};
 use crate::runtime::{Engine, default_engine};
 use crate::tensor::{ConcreteTensor, Tensor};
@@ -37,6 +40,7 @@ struct CompiledEntry<O> {
     out_template: O,
     out_meta: Vec<(Vec<usize>, Dtype)>,
     uses_rng: bool,
+    debug_meta: Vec<(String, Dtype)>,
 }
 
 /// Handle to an asynchronously dispatched [`JitFn::call_async`] execution.
@@ -51,6 +55,7 @@ pub struct PendingCall<O> {
     out_template: O,
     out_meta: Vec<(Vec<usize>, Dtype)>,
     uses_rng: bool,
+    debug_meta: Vec<(String, Dtype)>,
 }
 
 impl<O: Module> PendingCall<O> {
@@ -67,6 +72,15 @@ impl<O: Module> PendingCall<O> {
         if let Some(ev) = self.event.take() {
             ev.wait()?;
         }
+        if !self.debug_meta.is_empty() {
+            let split_at = self.out_buffers.len().saturating_sub(self.debug_meta.len());
+            let debug_bufs = self.out_buffers.split_off(split_at);
+            for (buf, (label, dt)) in debug_bufs.iter().zip(&self.debug_meta) {
+                if let Ok(host) = self.engine.download(buf) {
+                    emit_debug_host(label, &host, *dt);
+                }
+            }
+        }
         if self.uses_rng {
             if let Some(next_rng_buf) = self.out_buffers.pop() {
                 crate::rng::store_rng_device_buffer(self.engine.clone(), next_rng_buf);
@@ -80,6 +94,9 @@ impl<O: Module> PendingCall<O> {
                 Tensor::from_device_buffer(self.engine.clone(), buf, shape.clone(), *dtype)
             })
             .collect();
+        for (idx, t) in out_tensors.iter().enumerate() {
+            check_tensor_nans(&format!("jit output[{}]", idx), t)?;
+        }
         unflatten(&self.out_template, &out_tensors)
     }
 }
@@ -233,10 +250,17 @@ where
             .iter()
             .map(|v| (v.shape.clone(), v.dtype))
             .collect();
+        let mut rng_out_idx = None;
         if uses_rng {
             if let Some(rng_out) = trace.rng_current.clone() {
+                rng_out_idx = Some(out_vals.len());
                 out_vals.push(rng_out);
             }
+        }
+        let mut debug_meta: Vec<(String, Dtype)> = Vec::with_capacity(trace.debug_prints.len());
+        for (label, val) in &trace.debug_prints {
+            debug_meta.push((label.clone(), val.dtype));
+            out_vals.push(val.clone());
         }
 
         let param_ids = trace.all_param_ids();
@@ -261,8 +285,8 @@ where
                 }
             }
             // Hidden RNG state parameter is always uniquely owned and updated in-place.
-            if uses_rng && out_vals.len() > user_out_count {
-                aliases.push((param_ids.len() - 1, out_vals.len() - 1));
+            if let Some(r_idx) = rng_out_idx {
+                aliases.push((param_ids.len() - 1, r_idx));
             }
         }
 
@@ -280,6 +304,7 @@ where
                 out_template,
                 out_meta,
                 uses_rng,
+                debug_meta,
             },
         );
         Ok(key)
@@ -326,6 +351,7 @@ where
             out_template: entry.out_template.clone_via_leaves(),
             out_meta: entry.out_meta.clone(),
             uses_rng: entry.uses_rng,
+            debug_meta: entry.debug_meta.clone(),
         })
     }
 
@@ -372,6 +398,11 @@ pub fn eval<O: Module>(f: impl FnOnce() -> O) -> Result<O> {
             out_vals.push(rng_out);
         }
     }
+    let mut debug_meta: Vec<(String, Dtype)> = Vec::with_capacity(trace.debug_prints.len());
+    for (label, val) in &trace.debug_prints {
+        debug_meta.push((label.clone(), val.dtype));
+        out_vals.push(val.clone());
+    }
     let engine = match trace.captured.first() {
         Some((_, c)) => c.engine.clone(),
         None => default_engine()?,
@@ -392,6 +423,15 @@ pub fn eval<O: Module>(f: impl FnOnce() -> O) -> Result<O> {
         buf_refs.push(rng_buf);
     }
     let mut out_buffers = engine.run_buffer_refs(&exec, &buf_refs)?;
+    if !debug_meta.is_empty() {
+        let split_at = out_buffers.len().saturating_sub(debug_meta.len());
+        let debug_bufs = out_buffers.split_off(split_at);
+        for (buf, (label, dt)) in debug_bufs.iter().zip(&debug_meta) {
+            if let Ok(host) = engine.download(buf) {
+                emit_debug_host(label, &host, *dt);
+            }
+        }
+    }
     if uses_rng {
         if let Some(next_rng_buf) = out_buffers.pop() {
             crate::rng::store_rng_device_buffer(engine.clone(), next_rng_buf);
@@ -402,6 +442,9 @@ pub fn eval<O: Module>(f: impl FnOnce() -> O) -> Result<O> {
         .zip(&out_vals[..user_out_count])
         .map(|(buf, v)| Tensor::from_device_buffer(engine.clone(), buf, v.shape.clone(), v.dtype))
         .collect();
+    for (idx, t) in out_tensors.iter().enumerate() {
+        check_tensor_nans(&format!("eval output[{}]", idx), t)?;
+    }
     unflatten(&out_template, &out_tensors)
 }
 

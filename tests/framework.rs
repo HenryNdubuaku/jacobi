@@ -2867,3 +2867,90 @@ fn ffi_custom_call_and_flash_attention() {
     }
     assert_eq!(vl_grad.shape(), q.shape());
 }
+
+#[test]
+fn debugging_nans_print_and_memory_stats() {
+    let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
+
+    // 1) debug_nans catches NaN and Inf inside jit, eval, and eager ops, and passes finite outputs.
+    assert!(!debug_nans_enabled());
+    let div_jit = jit(|(a, b): (Tensor, Tensor)| &a / &b);
+    let ok = with_debug_nans(true, || {
+        assert!(debug_nans_enabled());
+        div_jit.call((
+            Tensor::from_f32(&[4.0, 6.0], &[2]),
+            Tensor::from_f32(&[2.0, 3.0], &[2]),
+        ))
+    })
+    .expect("finite jit should pass");
+    assert_eq!(ok.to_vec_f32().unwrap(), vec![2.0, 2.0]);
+    assert!(!debug_nans_enabled());
+
+    let nan_err = with_debug_nans(true, || {
+        div_jit.call((
+            Tensor::from_f32(&[0.0, 1.0], &[2]),
+            Tensor::from_f32(&[0.0, 1.0], &[2]),
+        ))
+    })
+    .expect_err("NaN must trigger debug_nans error");
+    assert!(nan_err.to_string().contains("NaN"), "{nan_err}");
+
+    let inf_err = with_debug_nans(true, || {
+        eval(|| Tensor::from_f32(&[1.0], &[1]) / Tensor::from_f32(&[0.0], &[1]))
+    })
+    .expect_err("Inf must trigger debug_nans error");
+    assert!(inf_err.to_string().contains("Inf"), "{inf_err}");
+
+    // Eager NaN detection
+    let eager_nan = with_debug_nans(true, || {
+        let z = Tensor::from_f32(&[0.0], &[1]);
+        (&z / &z).check()
+    });
+    assert!(eager_nan.is_err());
+
+    // 2) debug_print works eagerly, inside jit, AND inside grad without breaking autodiff.
+    let (res, lines) = with_debug_print_capture(|| {
+        let eager_t = Tensor::from_f32(&[10.0, 20.0], &[2]);
+        debug_print("eager_val", &eager_t);
+
+        let f = jit(|x: Tensor| {
+            let (loss, g) = value_and_grad(
+                |v: Tensor| {
+                    let mid = (&v * &v).debug_print("squared");
+                    mid.sum()
+                },
+                &x,
+            );
+            debug_print("grad_val", &g);
+            (loss, g)
+        });
+        f.call(Tensor::from_f32(&[2.0, 3.0], &[2]))
+            .expect("jit with debug_print")
+    });
+    let (loss, g) = res;
+    assert!((loss.item_f32().unwrap() - 13.0).abs() < 1e-4);
+    assert_eq!(g.to_vec_f32().unwrap(), vec![4.0, 6.0]);
+    assert_eq!(lines.len(), 3, "captured lines: {lines:?}");
+    assert!(lines[0].contains("eager_val") && lines[0].contains("10.0"));
+    assert!(lines[1].contains("squared") && lines[1].contains("4.0") && lines[1].contains("9.0"));
+    assert!(lines[2].contains("grad_val") && lines[2].contains("4.0") && lines[2].contains("6.0"));
+
+    // 3) PJRT_Device_MemoryStats returns either valid MemoryStats or a clean UNIMPLEMENTED error on CPU.
+    match memory_stats() {
+        Ok(st) => {
+            assert_eq!(st.device_index, 0);
+            assert!(st.bytes_in_use >= 0);
+        }
+        Err(e) => {
+            let msg = e.to_string().to_lowercase();
+            assert!(
+                msg.contains("unimplemented")
+                    || msg.contains("not implemented")
+                    || msg.contains("not supported")
+                    || msg.contains("allocator")
+                    || msg.contains("memory"),
+                "unexpected memory_stats error: {e}"
+            );
+        }
+    }
+}

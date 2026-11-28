@@ -43,7 +43,10 @@ pub use io::text::SentencePiece;
 #[cfg(feature = "hf")]
 pub use io::text::Tokenizer;
 pub use ir::graph::{Dtype, Precision};
-pub use ir::trace::{set_default_precision, with_autocast, with_precision};
+pub use ir::trace::{
+    debug_nans_enabled, debug_print, set_debug_nans, set_default_precision, with_autocast,
+    with_debug_nans, with_debug_print_capture, with_precision,
+};
 pub use jacobi_macros::{Module, module};
 pub use module::{
     Module, Unravel, leaves, module_map, module_zip_map, named_leaves, ravel_module, unflatten,
@@ -54,8 +57,8 @@ pub use rng::{
 };
 pub use runtime::{
     Backend, DataLoader, Dataset, DeviceInfo, Engine, EngineConfig, HostData, HostTensor,
-    Prefetcher, backend_name, default_engine, devices, installed_accelerator, num_devices,
-    set_engine, use_backend,
+    MemoryStats, Prefetcher, all_memory_stats, backend_name, default_engine, devices,
+    installed_accelerator, memory_stats, memory_stats_on, num_devices, set_engine, use_backend,
 };
 pub use tensor::{Tensor, einsum, einsum_in};
 pub use transform::{
@@ -80,7 +83,10 @@ pub mod prelude {
     #[cfg(feature = "hf")]
     pub use crate::io::text::Tokenizer;
     pub use crate::ir::graph::{Dtype, Precision};
-    pub use crate::ir::trace::{set_default_precision, with_autocast, with_precision};
+    pub use crate::ir::trace::{
+        debug_nans_enabled, debug_print, set_debug_nans, set_default_precision, with_autocast,
+        with_debug_nans, with_debug_print_capture, with_precision,
+    };
     pub use crate::module::{Module, Unravel, ravel_module};
     pub use crate::nn::{
         self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, ConvTranspose1d,
@@ -93,8 +99,9 @@ pub mod prelude {
         randn, randperm, sample_top_k, sample_top_p, set_seed, truncated_normal,
     };
     pub use crate::runtime::{
-        Backend, DataLoader, Dataset, DeviceInfo, HostTensor, Prefetcher, backend_name, devices,
-        num_devices, use_backend,
+        Backend, DataLoader, Dataset, DeviceInfo, HostTensor, MemoryStats, Prefetcher,
+        all_memory_stats, backend_name, devices, memory_stats, memory_stats_on, num_devices,
+        use_backend,
     };
     pub use crate::tensor::{Tensor, einsum, einsum_in};
     pub use crate::transform::{

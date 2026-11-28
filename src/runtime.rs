@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
-pub use crate::backend::pjrt::DeviceInfo;
+pub use crate::backend::pjrt::{DeviceInfo, MemoryStats};
 pub use crate::backend::setup::installed_accelerator;
 use crate::error::{Error, Result};
 use crate::ir::graph::Dtype;
@@ -136,6 +136,23 @@ pub fn devices() -> Result<Vec<DeviceInfo>> {
 /// Return the number of addressable PJRT devices on the active default backend.
 pub fn num_devices() -> Result<usize> {
     default_engine()?.num_devices()
+}
+
+/// Query device allocator memory statistics (`PJRT_Device_MemoryStats`) for device `0` on the
+/// active default backend.
+pub fn memory_stats() -> Result<MemoryStats> {
+    default_engine()?.memory_stats(0)
+}
+
+/// Query device allocator memory statistics (`PJRT_Device_MemoryStats`) for addressable device
+/// `device_idx` on the active default backend.
+pub fn memory_stats_on(device_idx: usize) -> Result<MemoryStats> {
+    default_engine()?.memory_stats(device_idx)
+}
+
+/// Query device allocator memory statistics for all addressable devices on the active backend.
+pub fn all_memory_stats() -> Result<Vec<MemoryStats>> {
+    default_engine()?.all_memory_stats()
 }
 
 struct EngineInner {
@@ -343,6 +360,21 @@ impl Engine {
     /// Return the number of addressable PJRT devices managed by this engine.
     pub fn num_devices(&self) -> Result<usize> {
         self.inner.client.borrow().num_devices()
+    }
+
+    /// Query `PJRT_Device_MemoryStats` for addressable device `device_idx`.
+    pub fn memory_stats(&self, device_idx: usize) -> Result<MemoryStats> {
+        self.inner.client.borrow().memory_stats(device_idx)
+    }
+
+    /// Query `PJRT_Device_MemoryStats` for every addressable device managed by this engine.
+    pub fn all_memory_stats(&self) -> Result<Vec<MemoryStats>> {
+        let n = self.num_devices()?;
+        let mut out = Vec::with_capacity(n);
+        for d in 0..n {
+            out.push(self.memory_stats(d)?);
+        }
+        Ok(out)
     }
 
     /// Return whether the loaded PJRT plugin supports `PJRT_FFI_Extension` custom kernel registration.

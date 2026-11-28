@@ -9,7 +9,8 @@ use crate::error::{Error, Result};
 use crate::ir::emit::build_module_with_aliasing;
 use crate::ir::graph::{BVal, Dtype, OpKind, Val};
 use crate::ir::trace::{
-    CollectiveContext, find_engine, is_tracing, with_active_trace, with_autocast, with_new_trace,
+    CollectiveContext, check_tensor_nans, emit_debug_host, find_engine, is_tracing,
+    with_active_trace, with_autocast, with_new_trace,
 };
 use crate::module::{Module, leaves, module_map, unflatten};
 use crate::runtime::{Engine, default_engine};
@@ -40,6 +41,7 @@ struct CompiledPmapEntry<O> {
     out_template: O,
     out_meta: Vec<(Vec<usize>, Dtype)>,
     uses_rng: bool,
+    debug_meta: Vec<(String, Dtype)>,
 }
 
 /// Multi-device data-parallel compiled function created by [`pmap`] (or [`pmap_on`]).
@@ -193,10 +195,17 @@ where
             .iter()
             .map(|v| (v.shape.clone(), v.dtype))
             .collect();
+        let mut rng_out_idx = None;
         if uses_rng {
             if let Some(rng_out) = trace.rng_current.clone() {
+                rng_out_idx = Some(out_vals.len());
                 out_vals.push(rng_out);
             }
+        }
+        let mut debug_meta: Vec<(String, Dtype)> = Vec::with_capacity(trace.debug_prints.len());
+        for (label, val) in &trace.debug_prints {
+            debug_meta.push((label.clone(), val.dtype));
+            out_vals.push(val.clone());
         }
 
         let param_ids = trace.all_param_ids();
@@ -218,8 +227,8 @@ where
                     }
                 }
             }
-            if uses_rng && out_vals.len() > user_out_count {
-                aliases.push((param_ids.len() - 1, out_vals.len() - 1));
+            if let Some(r_idx) = rng_out_idx {
+                aliases.push((param_ids.len() - 1, r_idx));
             }
         }
 
@@ -252,6 +261,7 @@ where
                 out_template,
                 out_meta,
                 uses_rng,
+                debug_meta,
             },
         );
         Ok(key)
@@ -384,6 +394,18 @@ where
         let mut all_out_bufs = engine.run_multi(&entry.executable, &per_dev_refs)?;
         drop(owned_per_dev);
 
+        if !entry.debug_meta.is_empty() {
+            for (d, dev_out) in all_out_bufs.iter_mut().enumerate() {
+                let split_at = dev_out.len().saturating_sub(entry.debug_meta.len());
+                let debug_bufs = dev_out.split_off(split_at);
+                for (buf, (label, dt)) in debug_bufs.iter().zip(&entry.debug_meta) {
+                    if let Ok(host) = engine.download(buf) {
+                        emit_debug_host(&format!("{}[dev={}]", label, d), &host, *dt);
+                    }
+                }
+            }
+        }
+
         if entry.uses_rng {
             // Advance thread-local RNG state from device 0's updated RNG output.
             if let Some(first_dev) = all_out_bufs.first_mut() {
@@ -397,7 +419,7 @@ where
         }
 
         let mut results = Vec::with_capacity(expected_devs);
-        for dev_bufs in all_out_bufs {
+        for (d, dev_bufs) in all_out_bufs.into_iter().enumerate() {
             let tensors: Vec<Tensor> = dev_bufs
                 .into_iter()
                 .zip(&entry.out_meta)
@@ -405,6 +427,9 @@ where
                     Tensor::from_device_buffer(engine.clone(), buf, shape.clone(), *dtype)
                 })
                 .collect();
+            for (idx, t) in tensors.iter().enumerate() {
+                check_tensor_nans(&format!("pmap dev {} output[{}]", d, idx), t)?;
+            }
             results.push(unflatten(&entry.out_template, &tensors)?);
         }
         Ok(results)

@@ -338,6 +338,36 @@ struct PJRT_Device_LocalHardwareId_Args {
 }
 
 #[repr(C)]
+struct PJRT_Device_MemoryStats_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    device: *mut PJRT_Device,
+    bytes_in_use: i64,
+    peak_bytes_in_use: i64,
+    peak_bytes_in_use_is_set: bool,
+    num_allocs: i64,
+    num_allocs_is_set: bool,
+    largest_alloc_size: i64,
+    largest_alloc_size_is_set: bool,
+    bytes_limit: i64,
+    bytes_limit_is_set: bool,
+    bytes_reserved: i64,
+    bytes_reserved_is_set: bool,
+    peak_bytes_reserved: i64,
+    peak_bytes_reserved_is_set: bool,
+    bytes_reservable_limit: i64,
+    bytes_reservable_limit_is_set: bool,
+    largest_free_block_bytes: i64,
+    largest_free_block_bytes_is_set: bool,
+    pool_bytes: i64,
+    pool_bytes_is_set: bool,
+    peak_pool_bytes: i64,
+    peak_pool_bytes_is_set: bool,
+    peak_allocated_bytes: i64,
+    peak_allocated_bytes_is_set: bool,
+}
+
+#[repr(C)]
 struct PJRT_Client_AddressableDevices_Args {
     struct_size: usize,
     extension_start: *mut PJRT_Extension_Base,
@@ -610,7 +640,8 @@ struct PJRT_Api {
         Option<unsafe extern "C" fn(*mut PJRT_Device_LocalHardwareId_Args) -> *mut PJRT_Error>,
     _device_addressable_memories: *const c_void,
     _device_default_memory: *const c_void,
-    _device_memory_stats: *const c_void,
+    PJRT_Device_MemoryStats:
+        Option<unsafe extern "C" fn(*mut PJRT_Device_MemoryStats_Args) -> *mut PJRT_Error>,
     _memory_id: *const c_void,
     _memory_kind: *const c_void,
     _memory_debug_string: *const c_void,
@@ -698,6 +729,9 @@ const PJRT_DEVICE_LOCAL_HW_ARGS_STRUCT_SIZE: usize =
         + std::mem::size_of::<c_int>();
 const PJRT_FFI_REGISTER_HANDLER_ARGS_STRUCT_SIZE: usize =
     std::mem::offset_of!(PJRT_FFI_Register_Handler_Args, traits) + std::mem::size_of::<c_uint>();
+const PJRT_DEVICE_MEMORY_STATS_ARGS_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_Device_MemoryStats_Args, peak_allocated_bytes_is_set)
+        + std::mem::size_of::<bool>();
 
 /// `PJRT_HostBufferSemantics::kImmutableUntilTransferCompletes`
 const HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES: c_uint = 1;
@@ -751,6 +785,24 @@ pub struct DeviceInfo {
     pub local_hardware_id: i32,
     pub kind: String,
     pub debug_string: String,
+}
+
+/// Device allocator memory statistics returned by `PJRT_Device_MemoryStats`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub device_index: usize,
+    pub bytes_in_use: i64,
+    pub peak_bytes_in_use: Option<i64>,
+    pub num_allocs: Option<i64>,
+    pub largest_alloc_size: Option<i64>,
+    pub bytes_limit: Option<i64>,
+    pub bytes_reserved: Option<i64>,
+    pub peak_bytes_reserved: Option<i64>,
+    pub bytes_reservable_limit: Option<i64>,
+    pub largest_free_block_bytes: Option<i64>,
+    pub pool_bytes: Option<i64>,
+    pub peak_pool_bytes: Option<i64>,
+    pub peak_allocated_bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1081,6 +1133,56 @@ impl Client {
 
     pub fn num_devices(&self) -> Result<usize> {
         Ok(self.addressable_devices()?.len())
+    }
+
+    pub fn memory_stats(&self, device_idx: usize) -> Result<MemoryStats> {
+        let devs = self.addressable_devices()?;
+        let dev = *devs.get(device_idx).ok_or_else(|| {
+            Error::msg(format!(
+                "device index {} out of range ({} addressable devices)",
+                device_idx,
+                devs.len()
+            ))
+        })?;
+        unsafe {
+            let f = self
+                .raw
+                .api
+                .raw()
+                .PJRT_Device_MemoryStats
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Device_MemoryStats"))?;
+            let mut args: PJRT_Device_MemoryStats_Args = std::mem::zeroed();
+            args.struct_size = PJRT_DEVICE_MEMORY_STATS_ARGS_STRUCT_SIZE;
+            args.device = dev;
+            self.raw.api.check_err(f(&mut args))?;
+            Ok(MemoryStats {
+                device_index: device_idx,
+                bytes_in_use: args.bytes_in_use,
+                peak_bytes_in_use: args
+                    .peak_bytes_in_use_is_set
+                    .then_some(args.peak_bytes_in_use),
+                num_allocs: args.num_allocs_is_set.then_some(args.num_allocs),
+                largest_alloc_size: args
+                    .largest_alloc_size_is_set
+                    .then_some(args.largest_alloc_size),
+                bytes_limit: args.bytes_limit_is_set.then_some(args.bytes_limit),
+                bytes_reserved: args.bytes_reserved_is_set.then_some(args.bytes_reserved),
+                peak_bytes_reserved: args
+                    .peak_bytes_reserved_is_set
+                    .then_some(args.peak_bytes_reserved),
+                bytes_reservable_limit: args
+                    .bytes_reservable_limit_is_set
+                    .then_some(args.bytes_reservable_limit),
+                largest_free_block_bytes: args
+                    .largest_free_block_bytes_is_set
+                    .then_some(args.largest_free_block_bytes),
+                pool_bytes: args.pool_bytes_is_set.then_some(args.pool_bytes),
+                peak_pool_bytes: args.peak_pool_bytes_is_set.then_some(args.peak_pool_bytes),
+                peak_allocated_bytes: args
+                    .peak_allocated_bytes_is_set
+                    .then_some(args.peak_allocated_bytes),
+            })
+        }
     }
 
     pub fn devices(&self) -> Result<Vec<DeviceInfo>> {
