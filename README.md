@@ -6,9 +6,11 @@
 
 A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 
-- Downloads PJRT plugins automatically on first run with no `protoc` or `libclang` required.
-- Supports `jit`, `grad`, `vmap`, `for_loop`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), implicit RNG, and `BF16` / `FP16` / `FP8` / `FP4` mixed-precision training.
-- Integrates with Hugging Face `tokenizers`, `safetensors` (including sharded checkpoints), `hf-hub`, and Datasets, plus `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
+- Downloads PJRT plugins automatically on first run. No `protoc` or `libclang` required.
+- Supports `jit`, `grad`, `vmap`, and `for_loop`.
+- Includes `Sgd`, `Adam`, and `AdamW` optimizers, implicit RNG, and `BF16`, `FP16`, `FP8`, and `FP4` training.
+- Integrates with Hugging Face `tokenizers`, `safetensors`, `hf-hub`, and Datasets.
+- Supports `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
 
 ## Quick Start
 
