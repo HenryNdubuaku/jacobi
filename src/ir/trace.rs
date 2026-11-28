@@ -4,7 +4,7 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
-use crate::ir::emit::build_module;
+use crate::ir::emit::build_module_for_target;
 use crate::ir::graph::{BVal, Dtype, Graph, OpKind, Precision, Val};
 use crate::runtime::Engine;
 use crate::tensor::{ConcreteTensor, LazyHandle, LazySlot, Tensor, TensorInner, TracedTensor};
@@ -412,7 +412,15 @@ pub fn flush_lazy_graph() {
     }
 
     let param_ids = trace.all_param_ids();
-    let mlir = build_module(&trace.graph.nodes, &param_ids, &out_vals);
+    let mlir = build_module_for_target(
+        &trace.graph.nodes,
+        &param_ids,
+        &out_vals,
+        &[],
+        &[],
+        &[],
+        engine.emit_target(),
+    );
     let exec = match engine.compile_ephemeral(&mlir) {
         Ok(e) => e,
         Err(e) => {

@@ -412,7 +412,7 @@ impl Engine {
             None
         };
 
-        Ok(Self {
+        let engine = Self {
             inner: Rc::new(EngineInner {
                 plugin_path,
                 backend_name,
@@ -423,7 +423,11 @@ impl Engine {
                 exec_cache: RefCell::new(ExecCache::new(config.max_cached_executables)),
                 compile_count: Cell::new(0),
             }),
-        })
+        };
+        if engine.backend_name() == "cpu" {
+            let _ = crate::backend::accel_cpu::register(&engine);
+        }
+        Ok(engine)
     }
 
     /// Unique pointer-based identifier for this engine instance.
@@ -451,6 +455,18 @@ impl Engine {
 
     pub fn is_metal(&self) -> bool {
         self.inner.plugin_path.contains("metal")
+    }
+
+    pub(crate) fn emit_target(&self) -> crate::ir::emit::EmitTarget {
+        if self.inner.backend_name == "cpu" {
+            if crate::backend::accel_cpu::enabled() && self.has_ffi() {
+                crate::ir::emit::EmitTarget::MacOsAccelCpu
+            } else {
+                crate::ir::emit::EmitTarget::Cpu
+            }
+        } else {
+            crate::ir::emit::EmitTarget::Accelerator
+        }
     }
 
     /// List all addressable PJRT devices managed by this engine.

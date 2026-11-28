@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::CloneViaLeaves;
 use crate::backend::pjrt::{Buffer, LoadedExecutable};
 use crate::error::{Error, Result};
-use crate::ir::emit::build_module_with_aliasing;
+use crate::ir::emit::build_module_for_target;
 use crate::ir::graph::{BVal, Dtype, OpKind, Precision, Val};
 use crate::ir::trace::{
     CollectiveContext, active_autocast, active_precision, check_tensor_nans, emit_debug_host,
@@ -244,7 +244,15 @@ where
             }
         }
 
-        let mlir = build_module_with_aliasing(&trace.graph.nodes, &param_ids, &out_vals, &aliases);
+        let mlir = build_module_for_target(
+            &trace.graph.nodes,
+            &param_ids,
+            &out_vals,
+            &aliases,
+            &[],
+            &[],
+            engine.emit_target(),
+        );
         let executable = engine.compile_with_options(&mlir, n_devs, 1, false)?;
 
         // Replicate any captured outer tensors onto each participating device once at compile time.

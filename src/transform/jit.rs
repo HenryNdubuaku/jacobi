@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::CloneViaLeaves;
 use crate::backend::pjrt::{Buffer, LoadedExecutable, PendingEvent};
 use crate::error::{Error, Result};
-use crate::ir::emit::{build_module, build_module_with_aliasing};
+use crate::ir::emit::build_module_for_target;
 use crate::ir::graph::{Dtype, Precision, Val};
 use crate::ir::trace::{
     active_autocast, active_precision, check_tensor_nans, emit_debug_host, find_engine,
@@ -297,7 +297,15 @@ where
             }
         }
 
-        let mlir = build_module_with_aliasing(&trace.graph.nodes, &param_ids, &out_vals, &aliases);
+        let mlir = build_module_for_target(
+            &trace.graph.nodes,
+            &param_ids,
+            &out_vals,
+            &aliases,
+            &[],
+            &[],
+            engine.emit_target(),
+        );
         let executable = engine.compile(&mlir)?;
         let captured = trace.captured.into_iter().map(|(_, c)| c).collect();
 
@@ -415,7 +423,15 @@ pub fn eval<O: Module>(f: impl FnOnce() -> O) -> Result<O> {
         None => default_engine()?,
     };
     let param_ids = trace.all_param_ids();
-    let mlir = build_module(&trace.graph.nodes, &param_ids, &out_vals);
+    let mlir = build_module_for_target(
+        &trace.graph.nodes,
+        &param_ids,
+        &out_vals,
+        &[],
+        &[],
+        &[],
+        engine.emit_target(),
+    );
     let exec = engine.compile(&mlir)?;
     let mut owned_rng: Option<Buffer> = None;
     if uses_rng {

@@ -2,6 +2,19 @@ use std::collections::HashSet;
 
 use crate::ir::graph::{Dtype, FftKind, Node, OpKind, Val};
 
+/// Backend code-generation target passed to MLIR emission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmitTarget {
+    /// Pure, portable StableHLO (used for `.mlir` export).
+    Portable,
+    /// XLA CPU backend (canonicalizes transposed-LHS rank-2 GEMMs for YNNPACK fusion).
+    Cpu,
+    /// Apple Silicon CPU backend with `Accelerate` + GCD `cblas_sgemm` XLA FFI handlers.
+    MacOsAccelCpu,
+    /// GPU / TPU accelerator backend (CUDA, Metal, ROCm, TPU).
+    Accelerator,
+}
+
 pub fn tensor_type(shape: &[usize], dtype: Dtype) -> String {
     let dims: String = shape.iter().map(|d| format!("{}x", d)).collect();
     format!("tensor<{}{}>", dims, dtype.mlir_name())
@@ -452,7 +465,14 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
     }
 }
 
-fn write_while(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
+fn write_while(
+    s: &mut String,
+    id: usize,
+    nodes: &[Node],
+    live: &[bool],
+    target: EmitTarget,
+    indent: usize,
+) {
     let OpKind::While {
         iter_args,
         results,
@@ -489,7 +509,7 @@ fn write_while(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     s.push_str(&format!("{} cond {{\n", ind));
     match cond {
         Some((cond_nodes, cond_val)) => {
-            write_region(s, cond_nodes, nodes, indent + 2);
+            write_region(s, cond_nodes, nodes, live, target, indent + 2);
             s.push_str(&format!(
                 "{}  stablehlo.return {} : tensor<i1>\n",
                 ind,
@@ -514,7 +534,7 @@ fn write_while(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
         }
     }
     s.push_str(&format!("{} }} do {{\n", ind));
-    write_region(s, body, nodes, indent + 2);
+    write_region(s, body, nodes, live, target, indent + 2);
     let rnames: Vec<String> = results.iter().map(|&r| val_name(r, nodes)).collect();
     s.push_str(&format!(
         "{}  stablehlo.return {} : {}\n",
@@ -817,7 +837,14 @@ fn write_fft(
     }
 }
 
-fn write_case(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
+fn write_case(
+    s: &mut String,
+    id: usize,
+    nodes: &[Node],
+    live: &[bool],
+    target: EmitTarget,
+    indent: usize,
+) {
     let OpKind::Case {
         is_if,
         branches,
@@ -852,7 +879,7 @@ fn write_case(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
             s.push_str(", ");
         }
         s.push_str("{\n");
-        write_region(s, body, nodes, indent + 2);
+        write_region(s, body, nodes, live, target, indent + 2);
         let rnames: Vec<String> = results.iter().map(|&r| val_name(r, nodes)).collect();
         if rnames.is_empty() {
             s.push_str(&format!("{}  stablehlo.return\n", ind));
@@ -1021,8 +1048,174 @@ fn write_custom_call(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     ));
 }
 
-fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
+fn has_side_effect(node: &Node) -> bool {
+    matches!(
+        &node.kind,
+        OpKind::AllReduce { .. }
+            | OpKind::AllGather { .. }
+            | OpKind::OptBarrier
+            | OpKind::CustomCall {
+                has_side_effect: true,
+                ..
+            }
+    )
+}
+
+fn compute_live_nodes(nodes: &[Node], outputs: &[Val]) -> Vec<bool> {
+    let mut live = vec![false; nodes.len()];
+    let mut stack: Vec<usize> = outputs.iter().map(|v| v.id).collect();
+    for (id, n) in nodes.iter().enumerate() {
+        if has_side_effect(n) {
+            stack.push(id);
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if id >= nodes.len() || live[id] {
+            continue;
+        }
+        live[id] = true;
+        let node = &nodes[id];
+        for &inp in &node.inputs {
+            stack.push(inp);
+        }
+        match &node.kind {
+            OpKind::Proj(k) => {
+                let w = node.inputs[0];
+                if let OpKind::Remat { results, .. } | OpKind::CustomVjp { results, .. } =
+                    &nodes[w].kind
+                {
+                    if let Some(&r) = results.get(*k) {
+                        stack.push(r);
+                    }
+                }
+            }
+            OpKind::While {
+                results,
+                limit,
+                cond,
+                ..
+            } => {
+                for &r in results {
+                    stack.push(r);
+                }
+                if let Some((_, cond_val)) = cond {
+                    stack.push(*cond_val);
+                } else {
+                    stack.push(*limit);
+                }
+            }
+            OpKind::Case { branches, .. } => {
+                for (_, results) in branches {
+                    for &r in results {
+                        stack.push(r);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    live
+}
+
+fn write_dot(
+    s: &mut String,
+    id: usize,
+    nodes: &[Node],
+    target: EmitTarget,
+    indent: usize,
+) {
+    let node = &nodes[id];
+    let OpKind::Dot(lb, rb, lc, rc, precision) = &node.kind else {
+        unreachable!()
+    };
+    let ind = " ".repeat(indent);
+    let lhs_node = &nodes[node.inputs[0]];
+    let rhs_node = &nodes[node.inputs[1]];
+    let lhs_name = val_name(node.inputs[0], nodes);
+    let rhs_name = val_name(node.inputs[1], nodes);
+    let lt = tensor_type(&lhs_node.shape, lhs_node.dtype);
+    let rt = tensor_type(&rhs_node.shape, rhs_node.dtype);
+    let out = tensor_type(&node.shape, node.dtype);
+
+    if lb.is_empty()
+        && rb.is_empty()
+        && lhs_node.shape.len() == 2
+        && rhs_node.shape.len() == 2
+        && node.shape.len() == 2
+        && lc.len() == 1
+        && rc.len() == 1
+    {
+        let m = node.shape[0];
+        let n = node.shape[1];
+        let k = lhs_node.shape[lc[0]];
+        let flops = (m as u64) * (n as u64) * (k as u64);
+
+        if target == EmitTarget::MacOsAccelCpu
+            && node.dtype == Dtype::F32
+            && lhs_node.dtype == Dtype::F32
+            && rhs_node.dtype == Dtype::F32
+            && m >= 256
+            && n >= 256
+            && k >= 256
+            && flops >= 64_000_000
+        {
+            let target_name = match (lc[0], rc[0]) {
+                (1, 0) => Some("jacobi$sgemm_nn"),
+                (1, 1) => Some("jacobi$sgemm_nt"),
+                (0, 0) => Some("jacobi$sgemm_tn"),
+                (0, 1) => Some("jacobi$sgemm_tt"),
+                _ => None,
+            };
+            if let Some(call_name) = target_name {
+                s.push_str(&format!(
+                    "{ind}%{id} = \"stablehlo.custom_call\"({lhs_name}, {rhs_name}) {{api_version = 4 : i32, backend_config = {{}}, call_target_name = \"{call_name}\", has_side_effect = false}} : ({lt}, {rt}) -> {out}\n"
+                ));
+                return;
+            }
+        }
+
+        if target == EmitTarget::Cpu
+            && lc[0] == 0
+            && rc[0] == 0
+            && m >= 256
+            && n >= 256
+            && k >= 256
+        {
+            // Canonicalize transposed-LHS rank-2 GEMM (`a.T @ b`) into `transpose + barrier +
+            // dot([1]x[0])` so XLA:CPU lowers it to YNNPACK fusion instead of fallback Eigen dot.
+            let lt_t = tensor_type(&[lhs_node.shape[1], lhs_node.shape[0]], lhs_node.dtype);
+            let prec = match precision.mlir_name() {
+                Some(p) => format!(", precision = [{}, {}]", p, p),
+                None => String::new(),
+            };
+            s.push_str(&format!(
+                "{ind}%dt_{id} = stablehlo.transpose {lhs_name}, dims = [1, 0] : ({lt}) -> {lt_t}\n"
+            ));
+            s.push_str(&format!(
+                "{ind}%db_{id} = stablehlo.optimization_barrier %dt_{id} : {lt_t}\n"
+            ));
+            s.push_str(&format!(
+                "{ind}%{id} = stablehlo.dot_general %db_{id}, {rhs_name}, contracting_dims = [1] x [0]{prec} : ({lt_t}, {rt}) -> {out}\n"
+            ));
+            return;
+        }
+    }
+
+    s.push_str(&format!("{ind}%{id} = {}\n", node_text(node, nodes)));
+}
+
+fn write_region(
+    s: &mut String,
+    ids: &[usize],
+    nodes: &[Node],
+    live: &[bool],
+    target: EmitTarget,
+    indent: usize,
+) {
     for &id in ids {
+        if !live[id] {
+            continue;
+        }
         match &nodes[id].kind {
             OpKind::Input
             | OpKind::IterArg
@@ -1032,8 +1225,9 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
             | OpKind::Remat { .. }
             | OpKind::CustomVjp { .. } => {}
             OpKind::Unary(name) if name == "logistic" => write_logistic(s, id, nodes, indent),
-            OpKind::While { .. } => write_while(s, id, nodes, indent),
-            OpKind::Case { .. } => write_case(s, id, nodes, indent),
+            OpKind::Dot(..) => write_dot(s, id, nodes, target, indent),
+            OpKind::While { .. } => write_while(s, id, nodes, live, target, indent),
+            OpKind::Case { .. } => write_case(s, id, nodes, live, target, indent),
             OpKind::Sort { .. } => write_sort(s, id, nodes, indent),
             OpKind::TopK { k } => {
                 let node = &nodes[id];
@@ -1063,22 +1257,24 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
 }
 
 pub fn build_module(nodes: &[Node], params: &[usize], outputs: &[Val]) -> String {
-    build_module_with_aliasing(nodes, params, outputs, &[])
+    build_module_for_target(nodes, params, outputs, &[], &[], &[], EmitTarget::Portable)
 }
 
 /// Emit a StableHLO MLIR module with optional PJRT buffer donation (`tf.aliasing_output`)
 /// annotations on `(param_index, output_index)` pairs.
+#[allow(dead_code)]
 pub fn build_module_with_aliasing(
     nodes: &[Node],
     params: &[usize],
     outputs: &[Val],
     aliases: &[(usize, usize)],
 ) -> String {
-    build_module_with_sharding(nodes, params, outputs, aliases, &[], &[])
+    build_module_for_target(nodes, params, outputs, aliases, &[], &[], EmitTarget::Portable)
 }
 
 /// Emit a StableHLO MLIR module with optional PJRT buffer donation (`tf.aliasing_output`)
 /// and GSPMD sharding (`mhlo.sharding`) annotations on parameters and outputs.
+#[allow(dead_code)]
 pub fn build_module_with_sharding(
     nodes: &[Node],
     params: &[usize],
@@ -1087,6 +1283,28 @@ pub fn build_module_with_sharding(
     param_shardings: &[Option<String>],
     out_shardings: &[Option<String>],
 ) -> String {
+    build_module_for_target(
+        nodes,
+        params,
+        outputs,
+        aliases,
+        param_shardings,
+        out_shardings,
+        EmitTarget::Portable,
+    )
+}
+
+/// Emit a StableHLO MLIR module with target-aware lowering and dead-code elimination.
+pub fn build_module_for_target(
+    nodes: &[Node],
+    params: &[usize],
+    outputs: &[Val],
+    aliases: &[(usize, usize)],
+    param_shardings: &[Option<String>],
+    out_shardings: &[Option<String>],
+    target: EmitTarget,
+) -> String {
+    let live = compute_live_nodes(nodes, outputs);
     let types: Vec<String> = outputs
         .iter()
         .map(|v| tensor_type(&v.shape, v.dtype))
@@ -1163,7 +1381,7 @@ pub fn build_module_with_sharding(
         params_str.join(", "),
         signature
     ));
-    write_region(&mut s, &top, nodes, 4);
+    write_region(&mut s, &top, nodes, &live, target, 4);
     s.push_str(&ret);
     s.push_str("  }\n}\n");
     s

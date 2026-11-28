@@ -7,7 +7,7 @@ use super::CloneViaLeaves;
 use super::parallel::{active_group_size, all_gather_in_group, all_reduce_tensor};
 use crate::backend::pjrt::{Buffer, LoadedExecutable};
 use crate::error::{Error, Result};
-use crate::ir::emit::build_module_with_aliasing;
+use crate::ir::emit::build_module_for_target;
 use crate::ir::graph::{BVal, Dtype, OpKind, Precision, Val};
 use crate::ir::trace::{
     CollectiveContext, active_autocast, active_precision, check_tensor_nans, emit_debug_host,
@@ -923,7 +923,15 @@ where
             }
         }
 
-        let mlir = build_module_with_aliasing(&trace.graph.nodes, &param_ids, &out_vals, &aliases);
+        let mlir = build_module_for_target(
+            &trace.graph.nodes,
+            &param_ids,
+            &out_vals,
+            &aliases,
+            &[],
+            &[],
+            engine.emit_target(),
+        );
         let executable = engine.compile_with_options(&mlir, n_devs, 1, false)?;
 
         let captured_outer: Vec<ConcreteTensor> =
