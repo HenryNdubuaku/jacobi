@@ -10,7 +10,9 @@ Full source in [`examples/benchmark.rs`](https://github.com/HenryNdubuaku/jacobi
 
 ## Reference Results
 
-200 full-batch training steps of a `1-1024-1024-1` tanh network on 2,048 points of `sin(x)` (`f32`), median of 5 runs after 1 warm-up. All frameworks start from identical weights and produce identical losses (`0.3586 -> 0.0133`).
+- **Workload** 200 full-batch steps of a `1-1024-1024-1` tanh MLP on 2,048 points of `sin(x)` (`f32`)
+- **Methodology** median of 5 runs after 1 warm-up, identical initial weights and final loss (`0.3586 -> 0.0133`), reproducible via `./benchmark.sh`
+- **Notes** JAX ran `0.12.1` on B300 and M5 Max and `0.11.1` on B200, MLX Linux CPU is 1 timed run, and `N/A` marks unsupported backends (`jax-metal` on JAX 0.12, `dfdx` on Metal, `mlx-cuda-13` on B300 `sm_103`)
 
 | Framework | Nvidia B300 | Nvidia B300 CPU | Nvidia B200 | Nvidia B200 CPU | Apple M5 Max GPU | Apple M5 Max CPU |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -21,11 +23,13 @@ Full source in [`examples/benchmark.rs`](https://github.com/HenryNdubuaku/jacobi
 | **dfdx 0.13.0** | `0.1054s` | `15.07s` | `0.1164s` | `24.14s` | `N/A` | `19.25s` |
 | **MLX 0.32.5** | `N/A` | `677.31s` | `0.0639s` | `692.62s` | **`0.15s`** | `3.86s` |
 
-JAX ran `0.12.1` on Nvidia B300 and Apple M5 Max, and `0.11.1` on Nvidia B200. `N/A` marks unsupported backends (`jax-metal 0.1.1` with JAX 0.12, `dfdx 0.13.0` on Metal, and `mlx-cuda-13 0.32.5` on B300 `sm_103`). MLX CPU on Linux x86_64 reflects 1 timed run. At 2,000 steps on Nvidia B200 (loss `0.3586 -> 0.0006`), Jacobi runs in `0.1726s` and JAX runs in `0.1716s`.
+At 2,000 steps on Nvidia B200 (`0.3586 -> 0.0006`), Jacobi runs in `0.1726s` and JAX runs in `0.1716s`.
 
 ## Distributed Cluster Benchmarks
 
-Measured directly in Jacobi using `pmap`, `shard_map`, and AOT `compile_for` with [`examples/inkling_mini_2_26b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs) and [`examples/deepseek_v4_flash.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs).
+- **Parallelism** pure-Rust `pmap` and `shard_map` over PJRT with AOT `compile_for` and zero Python overhead
+- **Models** full 25.85B Inkling-2-Mini ([`inkling_mini_2_26b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs)) and full 282.64B DeepSeek-V4-Flash ([`deepseek_v4_flash.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs))
+- **Clusters** 16x Nvidia RTX PRO 6000 Blackwell MIG 24GB (384 GB total VRAM) and 1x Nvidia H100 80GB HBM3
 
 | Model / Workload | Hardware | Setup | Median Latency | Throughput | Peak Memory / GPU |
 | --- | --- | --- | --- | --- | --- |
