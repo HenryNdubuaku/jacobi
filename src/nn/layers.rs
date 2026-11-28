@@ -319,3 +319,83 @@ impl Dropout {
         }
     }
 }
+
+/// Group Normalization (channels-last `[B, ..., C]` layout).
+///
+/// Splits the channel axis `C` into `num_groups` groups and normalizes each group over spatial
+/// dimensions and group channels in `f32` automatically when inputs are low-precision.
+#[module]
+#[derive(Debug)]
+pub struct GroupNorm {
+    pub weight: Tensor,
+    pub bias: Tensor,
+    pub num_groups: usize,
+    pub num_channels: usize,
+    pub eps: f64,
+}
+
+impl GroupNorm {
+    pub fn new(num_groups: usize, num_channels: usize) -> Self {
+        assert!(
+            num_groups > 0 && num_channels % num_groups == 0,
+            "GroupNorm num_channels ({}) must be divisible by num_groups ({})",
+            num_channels,
+            num_groups
+        );
+        Self {
+            weight: Tensor::ones(&[num_channels]),
+            bias: Tensor::zeros(&[num_channels]),
+            num_groups,
+            num_channels,
+            eps: 1e-5,
+        }
+    }
+
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        let shape = x.shape();
+        if shape.len() < 2 || shape[shape.len() - 1] != self.num_channels {
+            return Tensor::from_error(crate::error::Error::msg(format!(
+                "GroupNorm expects [B, ..., {}], got {:?}",
+                self.num_channels, shape
+            )));
+        }
+        let orig_dtype = x.dtype();
+        let x32 = if orig_dtype.is_low_precision() {
+            x.to_f32()
+        } else {
+            x.clone()
+        };
+        let w32 = if self.weight.dtype().is_low_precision() {
+            self.weight.to_f32()
+        } else {
+            self.weight.clone()
+        };
+        let b32 = if self.bias.dtype().is_low_precision() {
+            self.bias.to_f32()
+        } else {
+            self.bias.clone()
+        };
+        let batch = shape[0];
+        let spatial: usize = shape[1..shape.len() - 1].iter().product::<usize>().max(1);
+        let g = self.num_groups;
+        let cpg = self.num_channels / g;
+        let grouped = x32.reshape(&[batch, spatial, g, cpg]);
+        let mean = grouped.mean_axes(&[1, 3]).reshape(&[batch, 1, g, 1]);
+        let diff = &grouped - &mean;
+        let var = (&diff * &diff)
+            .mean_axes(&[1, 3])
+            .reshape(&[batch, 1, g, 1]);
+        let norm = (diff * (var + self.eps).rsqrt()).reshape(&shape);
+        let out = norm * w32 + b32;
+        if orig_dtype.is_low_precision() {
+            out.to_dtype(orig_dtype)
+        } else {
+            out
+        }
+    }
+}

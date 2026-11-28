@@ -1550,3 +1550,76 @@ fn eval_shape_and_ravel_module() -> Result<()> {
     assert_close(&g_flat.to_vec_f32()?, &g_struct_flat.to_vec_f32()?, 1e-4);
     Ok(())
 }
+
+#[test]
+fn rope_groupnorm_gqa_kvcache_and_dataloader() -> Result<()> {
+    init_cpu();
+    manual_seed(42);
+
+    // 1. GroupNorm (channels-last NHWC)
+    let gn = GroupNorm::new(2, 6);
+    let gx = Tensor::randn(&[2, 4, 4, 6]) * 3.0 + 5.0;
+    let gy = gn.forward(&gx);
+    assert_eq!(gy.shape(), vec![2, 4, 4, 6]);
+    // Each group has ~0 mean and ~1 variance per sample
+    let grouped = gy.reshape(&[2, 16, 2, 3]);
+    let gmean = grouped.mean_axes(&[1, 3]).to_vec_f32()?;
+    let gvar = (&grouped * &grouped).mean_axes(&[1, 3]).to_vec_f32()?;
+    assert!(gmean.iter().all(|v| v.abs() < 1e-4));
+    assert!(gvar.iter().all(|v| (v - 1.0).abs() < 1e-3));
+
+    // 2. RoPE norm preservation & offset consistency
+    let rope = RoPE::new(8, 16);
+    let q = Tensor::randn(&[2, 4, 6, 8]);
+    let q_rot = rope.apply(&q, 0);
+    assert_eq!(q_rot.shape(), vec![2, 4, 6, 8]);
+    // Rotation preserves L2 norm of every vector
+    let norm_before = (&q * &q).sum_axis(3).to_vec_f32()?;
+    let norm_after = (&q_rot * &q_rot).sum_axis(3).to_vec_f32()?;
+    assert_close(&norm_before, &norm_after, 1e-4);
+    // Offset slice matches full-sequence slice
+    let q_tail = rope.apply(&q.slice_axis(2, 3, 6), 3);
+    assert_close(
+        &q_rot.slice_axis(2, 3, 6).to_vec_f32()?,
+        &q_tail.to_vec_f32()?,
+        1e-5,
+    );
+
+    // 3. MultiheadAttention (GQA: 4 Q heads, 2 KV heads, head_dim = 4) with RoPE + KvCache parity!
+    let mha = MultiheadAttention::gqa(16, 4, 2);
+    let mha_rope = RoPE::new(4, 16);
+    let seq = Tensor::randn(&[2, 5, 16]);
+    let causal = nn::causal_mask(5);
+    let full_out = mha.forward_with_rope(&seq, &mha_rope, 0, Some(&causal));
+    assert_eq!(full_out.shape(), vec![2, 5, 16]);
+
+    // Prefill 3 tokens, then decode 2 tokens one-by-one using KvCache -> must match full causal pass!
+    let mut cache = KvCache::new(2, 2, 16, 4);
+    let prefill = seq.slice_axis(1, 0, 3);
+    let prefill_mask = nn::causal_mask(3);
+    let out_0_3 =
+        mha.forward_with_cache(&prefill, Some(&mha_rope), &mut cache, Some(&prefill_mask));
+    let tok3 = seq.slice_axis(1, 3, 4);
+    let out_3 = mha.forward_with_cache(&tok3, Some(&mha_rope), &mut cache, None);
+    let tok4 = seq.slice_axis(1, 4, 5);
+    let out_4 = mha.forward_with_cache(&tok4, Some(&mha_rope), &mut cache, None);
+    let cached_out = Tensor::concat(&[&out_0_3, &out_3, &out_4], 1);
+    assert_eq!(cache.len, 5);
+    assert_close(&full_out.to_vec_f32()?, &cached_out.to_vec_f32()?, 1e-4);
+
+    // 4. Dataset + DataLoader with deterministic per-epoch shuffling and drop_last
+    let data = std::sync::Arc::new((0usize..10).collect::<Vec<_>>());
+    let loader = DataLoader::new(data, 3, |batch: Vec<usize>| batch)
+        .shuffle(true)
+        .drop_last(true)
+        .seed(123)
+        .prefetch(2);
+    assert_eq!(loader.num_batches(), 3);
+    let ep0_a: Vec<Vec<usize>> = loader.iter_epoch(0).collect();
+    let ep0_b: Vec<Vec<usize>> = loader.iter_epoch(0).collect();
+    let ep1: Vec<Vec<usize>> = loader.iter_epoch(1).collect();
+    assert_eq!(ep0_a, ep0_b);
+    assert_ne!(ep0_a, ep1);
+    assert!(ep0_a.iter().all(|b| b.len() == 3));
+    Ok(())
+}

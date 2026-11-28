@@ -14,7 +14,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
   Add `kaiming_normal`, `kaiming_uniform`, `bernoulli`, `truncated_normal`, and `sample_top_k` / `sample_top_p` (temperature and nucleus sampling).
 - [x] **Shape-only tracing and flat packing (`transform`, `module`)**
   Add `eval_shape` (trace shapes and dtypes without compiling or allocating) and `ravel_module` (pack any `#[module]` into one flat 1D vector).
-- [ ] **LLM layers and data loading (`nn`, `runtime`)**
+- [x] **LLM layers and data loading (`nn`, `runtime`)**
   Add `RoPE`, `GroupNorm`, `MultiheadAttention` (with GQA/MQA), `KvCache`, and a `Dataset` + `DataLoader` wrapper over `Prefetcher`.
 
 ## Tier 2 (Small StableHLO Op Additions)

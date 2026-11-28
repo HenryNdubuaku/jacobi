@@ -43,8 +43,8 @@ pub use rng::{
     randperm, sample_top_k, sample_top_p, set_seed, truncated_normal,
 };
 pub use runtime::{
-    Backend, Engine, EngineConfig, HostData, HostTensor, Prefetcher, backend_name, default_engine,
-    installed_accelerator, set_engine, use_backend,
+    Backend, DataLoader, Dataset, Engine, EngineConfig, HostData, HostTensor, Prefetcher,
+    backend_name, default_engine, installed_accelerator, set_engine, use_backend,
 };
 pub use tensor::{Tensor, einsum};
 pub use transform::{
@@ -62,15 +62,17 @@ pub mod prelude {
     pub use crate::ir::trace::with_autocast;
     pub use crate::module::{Module, Unravel, ravel_module};
     pub use crate::nn::{
-        self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, Dropout, Embedding, LayerNorm,
-        Linear, RmsNorm,
+        self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, Dropout, Embedding, GroupNorm,
+        KvCache, LayerNorm, Linear, MultiheadAttention, RmsNorm, RoPE,
     };
     pub use crate::optim::{self, Adam, AdamW, Ema, Muon, RMSprop, Sgd};
     pub use crate::rng::{
         bernoulli, kaiming_normal, kaiming_uniform, manual_seed, rand, rand_uniform, randint,
         randn, randperm, sample_top_k, sample_top_p, set_seed, truncated_normal,
     };
-    pub use crate::runtime::{Backend, HostTensor, Prefetcher, backend_name, use_backend};
+    pub use crate::runtime::{
+        Backend, DataLoader, Dataset, HostTensor, Prefetcher, backend_name, use_backend,
+    };
     pub use crate::tensor::{Tensor, einsum};
     pub use crate::transform::{
         JitFn, PendingCall, TensorSpec, eval, eval_shape, for_loop, grad, jacobian, jit,

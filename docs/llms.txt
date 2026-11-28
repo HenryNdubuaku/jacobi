@@ -21,10 +21,10 @@ use jacobi::prelude::*;
 
 `jacobi::prelude` exports:
 `Error`, `Result`, `Dtype`, `with_autocast`, `Module`, `#[module]`, `Tensor`, `einsum`,
-`nn` (`Linear`, `Conv1d`, `Conv2d`, `Conv3d`, `BatchNorm2d`, `BatchNormStats`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`),
+`nn` (`Linear`, `Conv1d`, `Conv2d`, `Conv3d`, `BatchNorm2d`, `BatchNormStats`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `RoPE`, `MultiheadAttention`, `KvCache`),
 `optim` (`Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`),
 `manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`, `bernoulli`, `truncated_normal`, `kaiming_normal`, `kaiming_uniform`, `sample_top_k`, `sample_top_p`,
-`Backend`, `HostTensor`, `Prefetcher`, `use_backend`, `backend_name`,
+`Backend`, `HostTensor`, `Prefetcher`, `Dataset`, `DataLoader`, `use_backend`, `backend_name`,
 `jit`, `jit_autocast`, `eval`, `eval_shape`, `TensorSpec`, `ravel_module`, `Unravel`, `grad`, `value_and_grad`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `JitFn`, `PendingCall`,
 and (under default `hf` feature) `hub` and `Tokenizer`.
 
@@ -122,6 +122,10 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `Conv2d::new(in_ch, out_ch, k)`, `Conv2d::new_2d(in_ch, out_ch, [kh, kw])`, `Conv2d::grouped(in_ch, out_ch, k, groups)`, `Conv2d::depthwise(ch, k)`, `.stride(s)`, `.stride_2d([sh, sw])`, `.padding(p)`, `.padding_2d(...)` -> `.forward(&x)`
 - `Conv3d::new(in_ch, out_ch, k)`, `Conv3d::grouped(in_ch, out_ch, k, groups)`, `Conv3d::depthwise(ch, k)`, `.stride(s)`, `.stride_3d([sd, sh, sw])`, `.padding(p)` -> `.forward(&x)`
 - `BatchNorm2d::new(num_features).momentum(0.1).eps(1e-5)` -> `.forward_train(&x) -> (Tensor, BatchNormStats)`, `.apply_stats(stats)`, `.forward_eval(&x)`, `.forward(&x, training)`, `.forward_mut(&mut self, &x, training)`
+- `GroupNorm::new(num_groups, num_channels).eps(1e-5)` -> `.forward(&x)` (channels-last `[B, ..., C]`)
+- `RoPE::new(head_dim, max_seq_len)` / `RoPE::with_base(head_dim, max_seq_len, base)` -> `.apply(&x, offset)`, `.apply_dynamic(&x, &pos)`
+- `KvCache::new(batch, num_kv_heads, max_seq_len, head_dim)` / `with_dtype(...)` -> `.append(&k, &v)`, `.reset()`
+- `MultiheadAttention::new(embed_dim, num_heads)` / `MultiheadAttention::gqa(embed_dim, num_heads, num_kv_heads)` -> `.forward(&x, mask)`, `.forward_with_rope(&x, &rope, offset, mask)`, `.forward_with_cache(&x, rope, &mut cache, mask)`
 - `Dropout::new(p)` -> `.forward(&x, training)`
 
 ### Functional `nn` Helpers
@@ -147,7 +151,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ## 7. Runtime, Hugging Face, and I/O
 
-- Runtime (`jacobi::runtime`): `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal | Backend::Tpu | Backend::Rocm | Backend::OneApi | Backend::Auto | Backend::PluginPath(path))`, `backend_name()`, `installed_accelerator()`, `Engine::with_config(EngineConfig::default()...)`, `Prefetcher::new(iter, depth)`
+- Runtime (`jacobi::runtime`): `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal | Backend::Tpu | Backend::Rocm | Backend::OneApi | Backend::Auto | Backend::PluginPath(path))`, `backend_name()`, `installed_accelerator()`, `Engine::with_config(EngineConfig::default()...)`, `Prefetcher::new(iter, depth)`, `Dataset` trait, `DataLoader::new(Arc::new(dataset), batch_size, collate).shuffle(true).drop_last(false).prefetch(2).seed(42).iter_epoch(ep)`
 - Hugging Face (`jacobi::hub`, `Tokenizer`, default `hf` feature): `Tokenizer::from_pretrained(repo)`, `Tokenizer::from_file(path)`, `Tokenizer::from_bytes(bytes)`, `tok.encode(text)`, `tok.encode_tensor(text)`, `tok.decode(&ids)`, `tok.decode_tensor(&t)`, `hub::download(repo, file)`, `hub::dataset_file(repo, file)`, `hub::load_config(repo)`, `hub::load_safetensors(repo)`, `hub::load_into(&model, repo)`, `hub::load_dataset(repo, config, split)` (`.rows`, `.column_strings`, `.column_f32`, `.column_i32`, `.tokenize_column`)
 - I/O (`jacobi::io`): `io::safetensors::{save, load_map, load_bytes, load_sharded, load_into, load_from_map}`, `io::onnx::{export_onnx, trace_export_onnx}`, `io::export::{export_mlir, trace_export_mlir}`, `io::serve::serve_mlir(path, port: u16)`, `io::npy::{load_npy, save_npy, load_npy_host, save_npy_host, load_idx_gz}`, `io::image::{load_png, save_png}`, `io::audio::{load_wav, save_wav}`, `io::table::{load_csv, save_csv}`, `io::text::{load_bytes, decode_bytes, Tokenizer}`, `io::plot::Figure` (`.title`, `.xlabel`, `.ylabel`, `.plot`, `.scatter`, `.imshow`, `.render_svg`, `.save_svg`, `.evcxr_display`)
 
