@@ -20,7 +20,7 @@ use jacobi::prelude::*;
 ```
 
 `jacobi::prelude` exports:
-`Error`, `Result`, `Dtype`, `Precision`, `with_autocast`, `with_precision`, `set_default_precision`, `Module`, `#[module]`, `Tensor`, `einsum`, `einsum_in`,
+`Error`, `Result`, `Dtype`, `Precision`, `with_autocast`, `with_precision`, `set_default_precision`, `Module`, `#[module]`, `Tensor`, `einsum`, `einsum_in`, `SentencePiece`,
 `nn` (`Linear`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`, `BatchNorm2d`, `BatchNormStats`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `RoPE`, `MultiheadAttention`, `KvCache`),
 `optim` (`Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`),
 `manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`, `bernoulli`, `truncated_normal`, `kaiming_normal`, `kaiming_uniform`, `sample_top_k`, `sample_top_p`,
@@ -44,14 +44,14 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ## 3. Dtypes (`Dtype`)
 
-`Dtype::F32`, `Dtype::F64`, `Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, `Dtype::F4E2M1FN`, `Dtype::I1`, `Dtype::I8`, `Dtype::I32`, `Dtype::I64`, `Dtype::U8`, `Dtype::U32`.
+`Dtype::F32`, `Dtype::F64`, `Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, `Dtype::F4E2M1FN`, `Dtype::I1`, `Dtype::I8`, `Dtype::I16`, `Dtype::I32`, `Dtype::I64`, `Dtype::U8`, `Dtype::U32`.
 
 ## 4. Tensor API (`jacobi::Tensor`)
 
 ### Constructors
 - `Tensor::from_f32(data: &[f32], shape: &[usize]) -> Tensor`
 - `Tensor::from_f64(data: &[f64], shape: &[usize]) -> Tensor`
-- `Tensor::from_i8(data: &[i8], shape: &[usize]) -> Tensor`, `Tensor::from_u8(data: &[u8], shape: &[usize]) -> Tensor`
+- `Tensor::from_i8(data: &[i8], shape: &[usize]) -> Tensor`, `Tensor::from_i16(data: &[i16], shape: &[usize]) -> Tensor`, `Tensor::from_u8(data: &[u8], shape: &[usize]) -> Tensor`
 - `Tensor::from_i32(data: &[i32], shape: &[usize]) -> Tensor`
 - `Tensor::from_i64(data: &[i64], shape: &[usize]) -> Tensor`
 - `Tensor::from_bool(data: &[bool], shape: &[usize]) -> Tensor`
@@ -71,8 +71,8 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 ### Metadata, Host Reads, and Casts
 - `shape() -> Vec<usize>`, `ndim() -> usize`, `numel() -> usize`, `dtype() -> Dtype`
 - `check() -> Result<()>`, `detach() -> Tensor`
-- `item() -> Result<f32>`, `item_f64() -> Result<f64>`, `to_vec_f32() -> Result<Vec<f32>>`, `to_vec_f64() -> Result<Vec<f64>>`, `to_host() -> Result<HostTensor>`
-- `cast(dtype)` / `to_dtype(dtype)`, `to_f32()`, `to_f64()`, `to_bf16()`, `to_f16()`, `to_fp8_e4m3()`, `to_fp8_e5m2()`, `to_fp4()`, `to_i8()`, `to_i32()`, `to_i64()`, `to_u8()`, `to_u32()`
+- `item() -> Result<f32>`, `item_f64() -> Result<f64>`, `to_vec_f32() -> Result<Vec<f32>>`, `to_vec_f64() -> Result<Vec<f64>>`, `to_host() -> Result<HostTensor>`, `to_raw_bytes() -> Result<Vec<u8>>`
+- `cast(dtype)` / `to_dtype(dtype)`, `to_f32()`, `to_f64()`, `to_bf16()`, `to_f16()`, `to_fp8_e4m3()`, `to_fp8_e5m2()`, `to_fp4()`, `to_i8()`, `to_i16()`, `to_i32()`, `to_i64()`, `to_u8()`, `to_u32()`
 
 ### Elementwise, Activations, Comparisons, and Reductions
 - Binary: `add`, `sub`, `mul`, `div`, `pow(&Tensor)`, `powf(f64)`, `atan2(&Tensor)`, `maximum`, `minimum`, `max_scalar(f64)`, `min_scalar(f64)`, `clamp(lo, hi)`, `modulo`
@@ -160,7 +160,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 - Runtime (`jacobi::runtime`): `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal | Backend::Tpu | Backend::Rocm | Backend::OneApi | Backend::Auto | Backend::PluginPath(path))`, `backend_name()`, `installed_accelerator()`, `Engine::with_config(EngineConfig::default()...)`, `Prefetcher::new(iter, depth)`, `Dataset` trait, `DataLoader::new(Arc::new(dataset), batch_size, collate).shuffle(true).drop_last(false).prefetch(2).seed(42).iter_epoch(ep)`
 - Hugging Face (`jacobi::hub`, `Tokenizer`, default `hf` feature): `Tokenizer::from_pretrained(repo)`, `Tokenizer::from_file(path)`, `Tokenizer::from_bytes(bytes)`, `tok.encode(text)`, `tok.encode_tensor(text)`, `tok.decode(&ids)`, `tok.decode_tensor(&t)`, `hub::download(repo, file)`, `hub::dataset_file(repo, file)`, `hub::load_config(repo)`, `hub::load_safetensors(repo)`, `hub::load_into(&model, repo)`, `hub::load_dataset(repo, config, split)` (`.rows`, `.column_strings`, `.column_f32`, `.column_i32`, `.tokenize_column`)
-- I/O (`jacobi::io`): `io::safetensors::{save, load_map, load_bytes, load_sharded, load_into, load_from_map}`, `io::onnx::{export_onnx, trace_export_onnx}`, `io::export::{export_mlir, trace_export_mlir}`, `io::serve::serve_mlir(path, port: u16)`, `io::npy::{load_npy, save_npy, load_npy_host, save_npy_host, load_idx_gz}`, `io::image::{load_png, save_png}`, `io::audio::{load_wav, save_wav}`, `io::table::{load_csv, save_csv}`, `io::text::{load_bytes, decode_bytes, Tokenizer}`, `io::plot::Figure` (`.title`, `.xlabel`, `.ylabel`, `.plot`, `.scatter`, `.imshow`, `.render_svg`, `.save_svg`, `.evcxr_display`)
+- I/O (`jacobi::io`): `io::safetensors::{save, save_with_metadata, read_metadata, read_metadata_bytes, load_map, load_bytes, load_sharded, load_into, load_from_map}` (preserves native `BF16`, `F16`, `FP8`, `I16`, `I8`), `io::onnx::{export_onnx, trace_export_onnx}`, `io::export::{export_mlir, trace_export_mlir}`, `io::serve::serve_mlir(path, port: u16)`, `io::npy::{load_npy, save_npy, load_npy_host, save_npy_host, load_idx_gz}`, `io::image::{load_png, save_png}`, `io::audio::{load_wav, load_wav_i16, save_wav}`, `io::table::{load_csv, save_csv}`, `io::text::{load_bytes, decode_bytes, SentencePiece, Tokenizer}` (`SentencePiece::from_file`/`from_bytes`, `.encode_with_offsets`, `.decode`), `io::plot::Figure` (`.title`, `.xlabel`, `.ylabel`, `.plot`, `.scatter`, `.imshow`, `.render_svg`, `.save_svg`, `.evcxr_display`)
 
 ## 8. Canonical Example
 

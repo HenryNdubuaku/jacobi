@@ -36,7 +36,7 @@ fn join_i64(xs: &[i64]) -> String {
 fn dense_text(vals: &[f64], shape: &[usize], dtype: Dtype) -> String {
     if shape.is_empty() {
         return match dtype {
-            Dtype::I8 | Dtype::I32 | Dtype::I64 => format!("{}", vals[0] as i64),
+            Dtype::I8 | Dtype::I16 | Dtype::I32 | Dtype::I64 => format!("{}", vals[0] as i64),
             Dtype::U8 | Dtype::U32 => format!("{}", vals[0] as u32),
             Dtype::I1 => {
                 if vals[0] != 0.0 {
@@ -159,7 +159,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
                         "false".into()
                     }
                 }
-                Dtype::I8 | Dtype::I32 | Dtype::I64 => format!("{}", *n as i64),
+                Dtype::I8 | Dtype::I16 | Dtype::I32 | Dtype::I64 => format!("{}", *n as i64),
                 Dtype::U8 | Dtype::U32 => format!("{}", *n as u32),
                 Dtype::F32 if !n.is_finite() => format!("0x{:08X}", (*n as f32).to_bits()),
                 _ => mlir_float(*n),

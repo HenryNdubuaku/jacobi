@@ -276,3 +276,119 @@ fn onnx_export_mlp_cnn_and_transformer() -> Result<()> {
     }
     Ok(())
 }
+
+fn pb_varint(buf: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        buf.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_bytes_field(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+    pb_varint(buf, ((field as u64) << 3) | 2);
+    pb_varint(buf, data.len() as u64);
+    buf.extend_from_slice(data);
+}
+
+fn pb_piece(piece: &str, score: f32, kind: u64) -> Vec<u8> {
+    let mut b = Vec::new();
+    pb_bytes_field(&mut b, 1, piece.as_bytes());
+    pb_varint(&mut b, (2 << 3) | 5);
+    b.extend_from_slice(&score.to_le_bytes());
+    pb_varint(&mut b, 3 << 3);
+    pb_varint(&mut b, kind);
+    b
+}
+
+#[test]
+fn i16_bf16_f16_safetensors_metadata_and_sentencepiece() -> Result<()> {
+    init_cpu();
+
+    // 1. Dtype::I16 across Tensor, PCM WAV, .npy, and .safetensors
+    let pcm = Tensor::from_i16(&[-32768, -100, 0, 1234, 32767], &[5]);
+    assert_eq!(pcm.dtype(), Dtype::I16);
+    assert_eq!(pcm.to_host()?.as_i16()?, &[-32768, -100, 0, 1234, 32767]);
+    let wav_i16 = io::audio::load_wav_i16("tests/fixtures/mono16.wav")?;
+    assert_eq!(wav_i16.samples.dtype(), Dtype::I16);
+    assert!(wav_i16.samples.numel() > 0);
+    let npy_i16 = std::env::temp_dir().join("jacobi_test_i16.npy");
+    io::npy::save_npy(&pcm, &npy_i16)?;
+    let pcm_rt = io::npy::load_npy(&npy_i16)?;
+    assert_eq!(pcm_rt.dtype(), Dtype::I16);
+    assert_eq!(pcm_rt.to_host()?.as_i16()?, &[-32768, -100, 0, 1234, 32767]);
+    let _ = fs::remove_file(&npy_i16);
+
+    // 2. Native BF16 / F16 / I16 safetensors roundtrip with __metadata__
+    let mut ckpt = std::collections::BTreeMap::new();
+    ckpt.insert(
+        "w_bf16".to_string(),
+        Tensor::from_f32(&[1.0, -2.5, 3.25], &[3]).to_bf16(),
+    );
+    ckpt.insert(
+        "w_f16".to_string(),
+        Tensor::from_f32(&[0.5, -1.5, 4.0], &[3]).to_f16(),
+    );
+    ckpt.insert("pcm_i16".to_string(), pcm.clone());
+    let mut meta = std::collections::HashMap::new();
+    meta.insert("step".to_string(), "1024".to_string());
+    meta.insert("format".to_string(), "jacobi".to_string());
+    let st_path = std::env::temp_dir().join("jacobi_test_bf16_meta.safetensors");
+    io::safetensors::save_with_metadata(&ckpt, meta, &st_path)?;
+
+    let read_meta = io::safetensors::read_metadata(&st_path)?;
+    assert_eq!(read_meta.get("step").map(String::as_str), Some("1024"));
+    assert_eq!(read_meta.get("format").map(String::as_str), Some("jacobi"));
+
+    let reloaded = io::safetensors::load_map(&st_path)?;
+    assert_eq!(reloaded["w_bf16"].dtype(), Dtype::BF16);
+    assert_eq!(reloaded["w_f16"].dtype(), Dtype::F16);
+    assert_eq!(reloaded["pcm_i16"].dtype(), Dtype::I16);
+    assert_eq!(reloaded["w_bf16"].to_vec_f32()?, vec![1.0, -2.5, 3.25]);
+    assert_eq!(reloaded["w_f16"].to_vec_f32()?, vec![0.5, -1.5, 4.0]);
+    assert_eq!(
+        reloaded["pcm_i16"].to_host()?.as_i16()?,
+        &[-32768, -100, 0, 1234, 32767]
+    );
+    let _ = fs::remove_file(&st_path);
+
+    // 3. Raw SentencePiece `.model` protobuf (Unigram + byte fallback + exact byte offsets)
+    let mut model_bytes = Vec::new();
+    for (piece, score, kind) in [
+        ("<unk>", 0.0, 2),
+        ("<s>", 0.0, 3),
+        ("</s>", 0.0, 3),
+        ("\u{2581}hello", -1.0, 1),
+        ("\u{2581}world", -1.0, 1),
+        ("\u{2581}", -5.0, 1),
+        ("h", -4.0, 1),
+        ("e", -4.0, 1),
+        ("l", -4.0, 1),
+        ("o", -4.0, 1),
+        ("<0x21>", 0.0, 6), // '!' byte fallback
+    ] {
+        let p = pb_piece(piece, score, kind);
+        pb_bytes_field(&mut model_bytes, 1, &p);
+    }
+    let sp = SentencePiece::from_bytes(&model_bytes)?;
+    assert_eq!(sp.vocab_size(), 11);
+    assert_eq!(sp.bos_id(), Some(1));
+    assert_eq!(sp.eos_id(), Some(2));
+    let text = "hello world!";
+    let tok_offsets = sp.encode_with_offsets(text);
+    assert_eq!(tok_offsets, vec![(3, 0, 5), (4, 5, 11), (10, 11, 12)]);
+    assert_eq!(&text[tok_offsets[0].1..tok_offsets[0].2], "hello");
+    assert_eq!(&text[tok_offsets[1].1..tok_offsets[1].2], " world");
+    assert_eq!(&text[tok_offsets[2].1..tok_offsets[2].2], "!");
+    let ids: Vec<u32> = tok_offsets.iter().map(|&(id, _, _)| id).collect();
+    assert_eq!(sp.decode(&ids), "hello world!");
+    let sp_tensor = sp.encode_tensor(text)?;
+    assert_eq!(sp.decode_tensor(&sp_tensor)?, "hello world!");
+    Ok(())
+}

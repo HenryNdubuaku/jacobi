@@ -928,6 +928,8 @@ fn extreme_init(dtype: Dtype, largest: bool) -> (&'static str, f64) {
     let init = match (dtype, largest) {
         (Dtype::I8, true) => i8::MIN as f64,
         (Dtype::I8, false) => i8::MAX as f64,
+        (Dtype::I16, true) => i16::MIN as f64,
+        (Dtype::I16, false) => i16::MAX as f64,
         (Dtype::I32, true) => i32::MIN as f64,
         (Dtype::I32, false) => i32::MAX as f64,
         (Dtype::I64, true) => (i64::MIN / 2) as f64,

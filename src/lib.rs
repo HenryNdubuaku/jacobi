@@ -30,6 +30,7 @@ pub mod tensor;
 pub mod transform;
 
 pub use error::{Error, Result};
+pub use io::text::SentencePiece;
 #[cfg(feature = "hf")]
 pub use io::text::Tokenizer;
 pub use ir::graph::{Dtype, Precision};
@@ -57,6 +58,7 @@ pub mod prelude {
     pub use crate::error::{Error, Result};
     #[cfg(feature = "hf")]
     pub use crate::hub;
+    pub use crate::io::text::SentencePiece;
     #[cfg(feature = "hf")]
     pub use crate::io::text::Tokenizer;
     pub use crate::ir::graph::{Dtype, Precision};

@@ -121,6 +121,35 @@ pub fn load_wav(path: impl AsRef<Path>) -> Result<AudioClip> {
     })
 }
 
+/// Load a 16-bit PCM `.wav` file directly as a `Dtype::I16` tensor without scaling to `f32`.
+pub fn load_wav_i16(path: impl AsRef<Path>) -> Result<AudioClip> {
+    let path_str = path.as_ref().to_string_lossy();
+    let bytes = fs::read(path.as_ref())?;
+    let w = parse_wav(&bytes, &path_str)?;
+    if w.format != 1 || w.bits != 16 {
+        return Err(Error::msg(format!(
+            "{} is not 16-bit PCM (format {}, {} bits)",
+            path_str, w.format, w.bits
+        )));
+    }
+    let frame = w.channels * 2;
+    let n = w.data_len / frame;
+    if n == 0 {
+        return Err(Error::msg(format!("{} has no samples", path_str)));
+    }
+    let shape = if w.channels == 1 {
+        vec![n]
+    } else {
+        vec![n, w.channels]
+    };
+    let payload = &bytes[w.data_start..w.data_start + n * frame];
+    let samples = Tensor::from_raw_bytes(payload, &shape, crate::ir::graph::Dtype::I16)?;
+    Ok(AudioClip {
+        samples,
+        sample_rate: w.rate,
+    })
+}
+
 pub fn save_wav(samples: &Tensor, sample_rate: u32, path: impl AsRef<Path>) -> Result<()> {
     if sample_rate == 0 {
         return Err(Error::msg("wav sample_rate must be positive"));

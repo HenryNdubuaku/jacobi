@@ -581,6 +581,7 @@ const DEFAULT_COMPILE_OPTIONS: &[u8] = &[
 pub enum BufferType {
     Pred = 1,
     S8 = 2,
+    S16 = 3,
     S32 = 4,
     S64 = 5,
     U8 = 6,
@@ -599,6 +600,7 @@ impl BufferType {
         match v {
             1 => Ok(Self::Pred),
             2 => Ok(Self::S8),
+            3 => Ok(Self::S16),
             4 => Ok(Self::S32),
             5 => Ok(Self::S64),
             6 => Ok(Self::U8),

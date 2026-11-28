@@ -171,6 +171,13 @@ impl Tensor {
         }
     }
 
+    pub fn from_i16(data: &[i16], shape: &[usize]) -> Self {
+        match HostTensor::from_i16(data.to_vec(), shape.to_vec()) {
+            Ok(host) => Self::from_host(&host),
+            Err(e) => Self::from_error(e),
+        }
+    }
+
     pub fn from_i32(data: &[i32], shape: &[usize]) -> Self {
         match HostTensor::from_i32(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -420,6 +427,18 @@ impl Tensor {
         }
     }
 
+    /// Download raw native-endian bytes preserving the exact device dtype (`BF16`, `F16`, `FP8`,
+    /// `I16`, `I8`, etc.) without upcasting to `f32`.
+    pub fn to_raw_bytes(&self) -> Result<Vec<u8>> {
+        match &self.inner {
+            TensorInner::Concrete(c) => Ok(c.engine.download_raw(&c.buffer)?.2),
+            TensorInner::Traced(_) => Err(Error::msg(
+                "cannot call to_raw_bytes() on a traced tensor inside jit/grad/vmap",
+            )),
+            TensorInner::Error(e) => Err(e.clone()),
+        }
+    }
+
     pub fn to_vec_f32(&self) -> Result<Vec<f32>> {
         Ok(self.to_host()?.to_vec_f32())
     }
@@ -552,6 +571,9 @@ impl Tensor {
     }
     pub fn to_i8(&self) -> Self {
         self.cast(Dtype::I8)
+    }
+    pub fn to_i16(&self) -> Self {
+        self.cast(Dtype::I16)
     }
     pub fn to_i32(&self) -> Self {
         self.cast(Dtype::I32)

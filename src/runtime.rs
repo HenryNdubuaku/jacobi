@@ -407,6 +407,7 @@ impl Engine {
             HostData::F32(v) => (BufferType::F32, slice_as_bytes(v)),
             HostData::F64(v) => (BufferType::F64, slice_as_bytes(v)),
             HostData::I8(v) => (BufferType::S8, slice_as_bytes(v)),
+            HostData::I16(v) => (BufferType::S16, slice_as_bytes(v)),
             HostData::I32(v) => (BufferType::S32, slice_as_bytes(v)),
             HostData::I64(v) => (BufferType::S64, slice_as_bytes(v)),
             HostData::U8(v) => (BufferType::U8, slice_as_bytes(v)),
@@ -447,6 +448,7 @@ impl Engine {
             Dtype::F4E2M1FN => BufferType::F4E2M1FN,
             Dtype::I1 => BufferType::Pred,
             Dtype::I8 => BufferType::S8,
+            Dtype::I16 => BufferType::S16,
             Dtype::I32 => BufferType::S32,
             Dtype::I64 => BufferType::S64,
             Dtype::U8 => BufferType::U8,
@@ -463,6 +465,31 @@ impl Engine {
         buffer
             .duplicate()
             .map_err(|e| Error::msg(format!("cannot duplicate device buffer: {}", e)))
+    }
+
+    /// Download raw native-endian bytes from a PJRT device buffer without dtype conversion
+    /// (preserves exact `BF16`, `F16`, `FP8`, `I16`, `I8`, etc. bit representations).
+    pub fn download_raw(&self, buffer: &Buffer) -> Result<(Dtype, Vec<usize>, Vec<u8>)> {
+        let (ty, shape, raw) = buffer
+            .to_host_bytes()
+            .map_err(|e| Error::msg(format!("device-to-host transfer failed: {}", e)))?;
+        let dtype = match ty {
+            BufferType::F32 => Dtype::F32,
+            BufferType::F64 => Dtype::F64,
+            BufferType::BF16 => Dtype::BF16,
+            BufferType::F16 => Dtype::F16,
+            BufferType::F8E4M3FN => Dtype::F8E4M3FN,
+            BufferType::F8E5M2 => Dtype::F8E5M2,
+            BufferType::F4E2M1FN => Dtype::F4E2M1FN,
+            BufferType::Pred => Dtype::I1,
+            BufferType::S8 => Dtype::I8,
+            BufferType::S16 => Dtype::I16,
+            BufferType::S32 => Dtype::I32,
+            BufferType::S64 => Dtype::I64,
+            BufferType::U8 => Dtype::U8,
+            BufferType::U32 => Dtype::U32,
+        };
+        Ok((dtype, shape, raw))
     }
 
     pub fn download(&self, buffer: &Buffer) -> Result<HostTensor> {
@@ -487,6 +514,13 @@ impl Engine {
             BufferType::S8 => {
                 let vals: Vec<i8> = raw.into_iter().map(|b| b as i8).collect();
                 HostTensor::from_i8(vals, shape)
+            }
+            BufferType::S16 => {
+                let vals: Vec<i16> = raw
+                    .chunks_exact(2)
+                    .map(|c| i16::from_ne_bytes([c[0], c[1]]))
+                    .collect();
+                HostTensor::from_i16(vals, shape)
             }
             BufferType::S32 => {
                 let vals: Vec<i32> = raw
@@ -857,6 +891,7 @@ pub enum HostData {
     F32(Vec<f32>),
     F64(Vec<f64>),
     I8(Vec<i8>),
+    I16(Vec<i16>),
     I32(Vec<i32>),
     I64(Vec<i64>),
     U8(Vec<u8>),
@@ -892,6 +927,14 @@ impl HostTensor {
         check_len(data.len(), &shape)?;
         Ok(Self {
             data: HostData::I8(data),
+            shape,
+        })
+    }
+
+    pub fn from_i16(data: Vec<i16>, shape: Vec<usize>) -> Result<Self> {
+        check_len(data.len(), &shape)?;
+        Ok(Self {
+            data: HostData::I16(data),
             shape,
         })
     }
@@ -988,6 +1031,7 @@ impl HostTensor {
             HostData::F32(_) => Dtype::F32,
             HostData::F64(_) => Dtype::F64,
             HostData::I8(_) => Dtype::I8,
+            HostData::I16(_) => Dtype::I16,
             HostData::I32(_) => Dtype::I32,
             HostData::I64(_) => Dtype::I64,
             HostData::U8(_) => Dtype::U8,
@@ -1005,6 +1049,16 @@ impl HostTensor {
             HostData::I8(v) => Ok(v),
             _ => Err(Error::msg(format!(
                 "expected i8 tensor, got {}",
+                self.dtype()
+            ))),
+        }
+    }
+
+    pub fn as_i16(&self) -> Result<&[i16]> {
+        match &self.data {
+            HostData::I16(v) => Ok(v),
+            _ => Err(Error::msg(format!(
+                "expected i16 tensor, got {}",
                 self.dtype()
             ))),
         }
@@ -1065,6 +1119,7 @@ impl HostTensor {
             HostData::F32(v) => v.clone(),
             HostData::F64(v) => v.iter().map(|&x| x as f32).collect(),
             HostData::I8(v) => v.iter().map(|&x| x as f32).collect(),
+            HostData::I16(v) => v.iter().map(|&x| x as f32).collect(),
             HostData::I32(v) => v.iter().map(|&x| x as f32).collect(),
             HostData::I64(v) => v.iter().map(|&x| x as f32).collect(),
             HostData::U8(v) => v.iter().map(|&x| x as f32).collect(),
@@ -1078,6 +1133,7 @@ impl HostTensor {
             HostData::F32(v) => v.iter().map(|&x| x as f64).collect(),
             HostData::F64(v) => v.clone(),
             HostData::I8(v) => v.iter().map(|&x| x as f64).collect(),
+            HostData::I16(v) => v.iter().map(|&x| x as f64).collect(),
             HostData::I32(v) => v.iter().map(|&x| x as f64).collect(),
             HostData::I64(v) => v.iter().map(|&x| x as f64).collect(),
             HostData::U8(v) => v.iter().map(|&x| x as f64).collect(),
@@ -1113,6 +1169,7 @@ impl HostTensor {
             HostData::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             HostData::F64(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             HostData::I8(v) => v.iter().map(|&x| x as u8).collect(),
+            HostData::I16(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             HostData::I32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             HostData::I64(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             HostData::U8(v) => v.clone(),
@@ -1153,6 +1210,7 @@ impl fmt::Display for HostTensor {
             HostData::F32(v) => format_typed(v, &self.shape),
             HostData::F64(v) => format_typed(v, &self.shape),
             HostData::I8(v) => format_typed(v, &self.shape),
+            HostData::I16(v) => format_typed(v, &self.shape),
             HostData::I32(v) => format_typed(v, &self.shape),
             HostData::I64(v) => format_typed(v, &self.shape),
             HostData::U8(v) => format_typed(v, &self.shape),
