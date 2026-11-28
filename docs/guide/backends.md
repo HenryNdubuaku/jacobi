@@ -2,10 +2,6 @@
 
 Jacobi compiles graphs through XLA and PJRT. On first run it checks your hardware, downloads the matching pinned PJRT plugin into `~/.jacobi/` after verifying its SHA-256 checksum, and caches compiled executables in memory (bounded LRU, default 256 entries) and on disk (`~/.jacobi/cache/`, bounded at 512 MiB by default).
 
-## Backend Support Status
-
-Continuous integration tests the CPU backend and virtual multi-device CPU execution (`XLA_FLAGS="--xla_force_host_platform_device_count=4"`). Accelerator backends (CUDA, Metal, TPU, ROCm, and OneAPI) are currently **experimental** and are not exercised in automated CI.
-
 ## Selecting a Backend
 
 By default, Jacobi picks the best available accelerator (CUDA, Metal, ROCm, or TPU) and falls back to CPU if none is available.

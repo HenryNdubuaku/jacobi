@@ -10,22 +10,26 @@
 
 # Jacobi
 
-A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs and experimental accelerator backends (CUDA, Metal, TPU, ROCm, OneAPI).
+A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 Jacobi feels like PyTorch, compiles like JAX, and integrates with the ML ecosystem (Hugging Face, ONNX, Safetensors, NumPy, Candle).
-
-CI currently tests the CPU backend and virtual multi-device CPU execution (`XLA_FLAGS="--xla_force_host_platform_device_count=4"`). CUDA, Metal, TPU, ROCm, OneAPI, multi-GPU `pmap`, and SPMD `shard_map` are **experimental**.
 
 ## Benchmark
 
-200 full-batch training steps of a `1-1024-1024-1` tanh MLP on 2,048 points of `sin(x)` (`f32`), median of 5 runs after 1 warm-up on Apple M5 Max (36 GB). All frameworks start from identical weights and reach the exact same loss (`0.3586 -> 0.0133`). Reproduce with `./benchmark.sh`.
+200 full-batch training steps of a `1-1024-1024-1` tanh MLP on 2,048 points of `sin(x)` (`f32`), median of 5 runs after 1 warm-up. All frameworks start from identical weights and reach the exact same loss (`0.3586 -> 0.0133`). Reproduce with `./benchmark.sh`.
 
-| Framework | Backend | Loss | Median Time |
-| --- | --- | --- | --- |
-| Jacobi 0.1.0 (`jit` + `for_loop`) | Metal (experimental) | `0.3586 -> 0.0133` | `0.29s` |
-| PyTorch 2.15.0 (eager) | MPS | `0.3586 -> 0.0133` | `0.31s` |
-| JAX 0.12.1 (`jax.jit` + `fori_loop`) | CPU | `0.3586 -> 0.0133` | `1.22s` |
-| Jacobi 0.1.0 (`jit` + `for_loop`) | CPU | `0.3586 -> 0.0133` | `1.58s` |
-| PyTorch 2.15.0 (eager) | CPU | `0.3586 -> 0.0133` | `2.23s` |
+| Hardware | Framework | Backend | Loss | Median Time |
+| --- | --- | --- | --- | --- |
+| NVIDIA B200 | Jacobi 0.1.0 (`jit` + `for_loop`) | CUDA | `0.3586 -> 0.0133` | `0.0175s` |
+| NVIDIA B200 | JAX 0.11.1 (`jax.jit` + `fori_loop`) | CUDA | `0.3586 -> 0.0133` | `0.0175s` |
+| Apple M5 Max | Jacobi 0.1.0 (`jit` + `for_loop`) | Metal | `0.3586 -> 0.0133` | `0.29s` |
+| Apple M5 Max | PyTorch 2.15.0 (eager) | MPS | `0.3586 -> 0.0133` | `0.31s` |
+| Apple M5 Max | JAX 0.12.1 (`jax.jit` + `fori_loop`) | CPU | `0.3586 -> 0.0133` | `1.22s` |
+| Apple M5 Max | Jacobi 0.1.0 (`jit` + `for_loop`) | CPU | `0.3586 -> 0.0133` | `1.58s` |
+| Apple M5 Max | PyTorch 2.15.0 (eager) | CPU | `0.3586 -> 0.0133` | `2.23s` |
+| Linux x86_64 | Jacobi 0.1.0 (`jit` + `for_loop`) | CPU | `0.3586 -> 0.0133` | `2.66s` |
+| Linux x86_64 | JAX 0.11.1 (`jax.jit` + `fori_loop`) | CPU | `0.3586 -> 0.0133` | `2.67s` |
+
+At 2,000 steps on NVIDIA B200 (loss `0.3586 -> 0.0006`), Jacobi runs in `0.1726s` and JAX runs in `0.1716s`.
 
 ## History
 
