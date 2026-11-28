@@ -116,4 +116,4 @@ cargo run --release --example benchmark
 cargo test --workspace -- --test-threads=1
 ```
 
-See [docs/guide.md](docs/guide.md) for the API guide and [todo.md](todo.md) for the roadmap.
+See the [documentation](https://henryndubuaku.github.io/jacobi/), [API guide](docs/guide.md), and [roadmap](todo.md).

@@ -12,7 +12,7 @@
 //!   through `jit`, `for_loop`, `while_loop`, and `vmap`, plus stateful optimizers
 //!   (`Sgd`, `Adam`, `AdamW` with `opt.step(&mut model, &grads)`).
 //! - **`#[module]` macro:** Marks any Rust struct as differentiable, serializable,
-//!   and compatible with [`jit`], [`grad`], [`vmap`], [`for_loop`], and optimizers.
+//!   and compatible with [`jit`], [`grad()`], [`vmap`], [`for_loop`], and optimizers.
 
 extern crate self as jacobi;
 

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo and PJRT plugin
+        uses: actions/cache@v4
+        with:
+          path: |
+            target
+            ~/.jacobi
+          key: ${{ runner.os }}-jacobi-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-jacobi-
+
+      - name: Check workspace & examples
+        run: cargo check --workspace --all-targets
+
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+
+      - name: Run integration tests (CPU PJRT)
+        env:
+          JACOBI_BACKEND: cpu
+        run: cargo test --workspace -- --test-threads=1

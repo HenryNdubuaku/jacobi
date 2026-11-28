@@ -1,0 +1,48 @@
+site_name: Jacobi
+site_description: Minimalist, zero-dependency ML framework for Rust compiled via XLA/PJRT
+site_url: https://henryndubuaku.github.io/jacobi/
+repo_name: HenryNdubuaku/jacobi
+repo_url: https://github.com/HenryNdubuaku/jacobi
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: deep purple
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: deep purple
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tabs
+    - navigation.top
+    - content.code.copy
+    - search.suggest
+    - search.highlight
+
+markdown_extensions:
+  - admonition
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+  - pymdownx.inlinehilite
+  - pymdownx.tabbed:
+      alternate_style: true
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Guide: guide.md
+  - Examples: examples.md
+  - API Reference: https://henryndubuaku.github.io/jacobi/api/jacobi/
