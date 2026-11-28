@@ -10,7 +10,7 @@ Jacobi is a machine learning framework for Rust compiled via [XLA/PJRT](https://
 - Supports `jit`, `grad`, `vmap`, and `for_loop`.
 - Includes `Sgd`, `Adam`, and `AdamW` optimizers, implicit RNG, and `BF16`, `FP16`, `FP8`, and `FP4` training.
 - Integrates with Hugging Face `tokenizers`, `safetensors`, `hf-hub`, and Datasets.
-- Supports `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
+- Supports `.npy`, `.png`, `.wav`, `.csv`, StableHLO and ONNX export, and HTTP serving.
 
 ## A Quick Taste
 

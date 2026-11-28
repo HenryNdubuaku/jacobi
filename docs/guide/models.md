@@ -22,6 +22,7 @@ Every `#[module]` gains helper methods out of the box.
 - `model.num_params()` returns total scalar parameter count.
 - `model.save("model.safetensors")?` and `model.load("model.safetensors")?` save and reload PyTorch-compatible checkpoints.
 - `model.export(&sample_x, |m, x| m.forward(&x), "model.mlir")?` exports standalone StableHLO MLIR with weights baked in.
+- `model.export_onnx(&sample_x, |m, x| m.forward(&x), "model.onnx")?` exports a standalone ONNX model (IR v9, Opset 18) with named weights.
 - `model.to_bf16()`, `model.to_f16()`, `model.to_f32()`, and `model.to_dtype(dtype)` cast all floating-point parameters.
 
 ## Built-in Layers (`jacobi::nn`)

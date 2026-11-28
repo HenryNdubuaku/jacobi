@@ -33,6 +33,7 @@ If you want a minimal core build without `tokenizers` or `hf-hub`, disable the d
 | `io::table` | `load_csv`, `save_csv` |
 | `io::plot` | `Figure` (renders SVG line, scatter, and `imshow` charts) |
 | `io::export` | `export_mlir`, `trace_export_mlir` |
+| `io::onnx` | `export_onnx`, `trace_export_onnx` (ONNX IR v9, Opset 18) |
 | `io::serve` | `serve_mlir` (HTTP JSON inference server for exported `.mlir` models) |
 
 ## Hardware Backends and Environment Variables

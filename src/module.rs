@@ -97,6 +97,16 @@ pub trait Module: Sized {
     ) -> Result<()> {
         crate::io::export::export_mlir(self, example_input, forward, path)
     }
+
+    /// Export this module's forward pass as a binary `.onnx` model (ONNX IR v9, Opset 18).
+    fn export_onnx<I: Module, O: Module>(
+        &self,
+        example_input: &I,
+        forward: impl Fn(&Self, I) -> O,
+        path: impl AsRef<Path>,
+    ) -> Result<()> {
+        crate::io::onnx::export_onnx(self, example_input, forward, path)
+    }
 }
 
 impl Module for Tensor {

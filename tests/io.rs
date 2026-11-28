@@ -164,3 +164,108 @@ fn hf_tokenizer_sharded_safetensors_plot_and_mlir_export() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn onnx_export_mlp_cnn_and_transformer() -> Result<()> {
+    init_cpu();
+    manual_seed(42);
+
+    // 1. MLP + LayerNorm + GELU
+    #[module]
+    struct Mlp {
+        l1: Linear,
+        ln: LayerNorm,
+        l2: Linear,
+    }
+    impl Mlp {
+        fn forward(&self, x: &Tensor) -> Tensor {
+            self.l2.forward(&self.ln.forward(&self.l1.forward(x)).gelu())
+        }
+    }
+    let mlp = Mlp {
+        l1: Linear::new(4, 8),
+        ln: LayerNorm::new(8),
+        l2: Linear::new(8, 2),
+    };
+    let mlp_in = Tensor::from_f32(&[1.0, -2.0, 0.5, 3.0], &[1, 4]);
+    let mlp_expected = eval(|| mlp.forward(&mlp_in))?;
+    let mlp_path = std::env::temp_dir().join("jacobi_test_mlp.onnx");
+    mlp.export_onnx(&mlp_in, |m, x| m.forward(&x), &mlp_path)?;
+    let mlp_bytes = fs::read(&mlp_path)?;
+    assert!(mlp_bytes.len() > 100);
+    assert!(mlp_bytes.windows(6).any(|w| w == b"jacobi"));
+    assert!(mlp_bytes.windows(4).any(|w| w == b"l1.w"));
+    let _ = fs::remove_file(&mlp_path);
+
+    // 2. CNN + MaxPool + AvgPool + Pad
+    #[module]
+    struct Cnn {
+        c1: Conv2d,
+        head: Linear,
+    }
+    impl Cnn {
+        fn forward(&self, x: &Tensor) -> Tensor {
+            let h = self.c1.forward(x).relu();
+            let p1 = h.max_pool2d([2, 2], [2, 2], [(0, 0), (0, 0)]);
+            let p2 = h.avg_pool2d([2, 2], [2, 2], [(0, 0), (0, 0)]);
+            let p = (&p1 + &p2).pad(&[(0, 0), (1, 1), (1, 1), (0, 0)], 0.0);
+            let g = p.mean_axes(&[1, 2]);
+            self.head.forward(&g)
+        }
+    }
+    let cnn = Cnn {
+        c1: Conv2d::new(1, 4, 3).stride(1).padding(1),
+        head: Linear::new(4, 2),
+    };
+    let cnn_in = Tensor::randn(&[1, 8, 8, 1]);
+    let cnn_expected = eval(|| cnn.forward(&cnn_in))?;
+    let cnn_bytes = io::onnx::trace_export_onnx(&cnn, &cnn_in, |m, x| m.forward(&x))?;
+    assert!(cnn_bytes.windows(4).any(|w| w == b"Conv"));
+    assert!(cnn_bytes.windows(7).any(|w| w == b"MaxPool"));
+    assert!(cnn_bytes.windows(11).any(|w| w == b"AveragePool"));
+
+    // 3. Embedding + Causal Self-Attention + Slice + Concat + Reverse
+    #[module]
+    struct MiniAttn {
+        emb: Embedding,
+        qkv: Linear,
+        out: Linear,
+    }
+    impl MiniAttn {
+        fn forward(&self, ids: &Tensor) -> Tensor {
+            let x = self.emb.forward(ids); // [4, 8]
+            let q = x.matmul(&self.qkv.w).reshape(&[1, 4, 8]);
+            let mask = nn::causal_mask(4);
+            let attn = nn::scaled_dot_product_attention(&q, &q, &q, Some(&mask)).reshape(&[4, 8]);
+            let first = attn.slice_axis(0, 0, 2).reverse(&[0]);
+            let second = attn.slice_axis(0, 2, 4);
+            let joined = Tensor::concat(&[&first, &second], 0);
+            self.out.forward(&joined)
+        }
+    }
+    let attn = MiniAttn {
+        emb: Embedding::new(16, 8),
+        qkv: Linear::new(8, 8),
+        out: Linear::new(8, 16),
+    };
+    let ids = Tensor::from_i32(&[1, 2, 3, 4], &[4]);
+    let attn_expected = eval(|| attn.forward(&ids))?;
+    let attn_bytes = io::onnx::trace_export_onnx(&attn, &ids, |m, x| m.forward(&x))?;
+    assert!(attn_bytes.windows(6).any(|w| w == b"Gather"));
+    assert!(attn_bytes.windows(6).any(|w| w == b"MatMul"));
+
+    if let Ok(dir) = std::env::var("JACOBI_ONNX_DUMP_DIR") {
+        let dir = std::path::Path::new(&dir);
+        fs::create_dir_all(dir)?;
+        fs::write(dir.join("mlp.onnx"), &mlp_bytes)?;
+        io::npy::save_npy(&mlp_in, dir.join("mlp_in.npy"))?;
+        io::npy::save_npy(&mlp_expected, dir.join("mlp_out.npy"))?;
+        fs::write(dir.join("cnn.onnx"), &cnn_bytes)?;
+        io::npy::save_npy(&cnn_in, dir.join("cnn_in.npy"))?;
+        io::npy::save_npy(&cnn_expected, dir.join("cnn_out.npy"))?;
+        fs::write(dir.join("attn.onnx"), &attn_bytes)?;
+        io::npy::save_npy(&ids, dir.join("attn_in.npy"))?;
+        io::npy::save_npy(&attn_expected, dir.join("attn_out.npy"))?;
+    }
+    Ok(())
+}

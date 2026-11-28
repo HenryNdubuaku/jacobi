@@ -3,6 +3,7 @@ pub mod export;
 pub mod image;
 pub mod net;
 pub mod npy;
+pub mod onnx;
 pub mod plot;
 pub mod safetensors;
 pub mod serve;

@@ -10,7 +10,7 @@ A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.or
 - Supports `jit`, `grad`, `vmap`, and `for_loop`.
 - Includes `Sgd`, `Adam`, and `AdamW` optimizers, implicit RNG, and `BF16`, `FP16`, `FP8`, and `FP4` training.
 - Integrates with Hugging Face `tokenizers`, `safetensors`, `hf-hub`, and Datasets.
-- Supports `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
+- Supports `.npy`, `.png`, `.wav`, `.csv`, StableHLO and ONNX export, and HTTP serving.
 
 ## Quick Start
 
@@ -80,9 +80,10 @@ fn main() -> Result<()> {
     // Save PyTorch-compatible safetensors (l1.w, l1.b, l2.w, l2.b)
     model.save("mlp.safetensors")?;
 
-    // Export standalone StableHLO MLIR with weights baked in
+    // Export standalone StableHLO MLIR or ONNX with weights baked in
     let eval_x = Tensor::linspace(-3.14, 3.14, 9).reshape(&[9, 1]);
     model.export(&eval_x, |m, x| m.forward(&x), "mlp.mlir")?;
+    model.export_onnx(&eval_x, |m, x| m.forward(&x), "mlp.onnx")?;
     Ok(())
 }
 ```
