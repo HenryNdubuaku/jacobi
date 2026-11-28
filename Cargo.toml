@@ -10,7 +10,6 @@ rust-version = "1.85"
 description = "A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs, and TPUs"
 license = "Apache-2.0"
 repository = "https://github.com/HenryNdubuaku/jacobi"
-homepage = "https://henryndubuaku.github.io/jacobi/"
 documentation = "https://henryndubuaku.github.io/jacobi/"
 readme = "README.md"
 keywords = ["machine-learning", "deep-learning", "xla", "pjrt", "autodiff"]

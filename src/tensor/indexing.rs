@@ -40,28 +40,27 @@ impl Tensor {
                 );
             }
             let iper = per_shape(&idx);
-            if iper.len() > 1 {
-                return Err(Error::msg(format!(
-                    "take indices must be scalar or 1D vector, got {:?}",
-                    iper
-                )));
-            }
-            let scalar = iper.is_empty();
-            let iv = if scalar {
-                tr.graph.reshape(&idx.val, vec![1])
-            } else {
+            let total_idx: usize = iper.iter().product::<usize>().max(1);
+            let iv = if iper.len() == 1 {
                 idx.val.clone()
+            } else {
+                tr.graph.reshape(&idx.val, vec![total_idx])
             };
             let iv = tr.graph.convert(&iv, Dtype::I64);
-            let mut shape = vec![iv.shape[0]];
-            shape.extend(&x.val.shape[1..]);
-            let val = tr
-                .graph
-                .emit(OpKind::Gather(1), vec![x.val.id, iv.id], shape, x.val.dtype);
-            let val = if scalar {
-                tr.graph.reshape(&val, x.val.shape[1..].to_vec())
-            } else {
+            let mut gather_shape = vec![total_idx];
+            gather_shape.extend(&x.val.shape[1..]);
+            let val = tr.graph.emit(
+                OpKind::Gather(1),
+                vec![x.val.id, iv.id],
+                gather_shape,
+                x.val.dtype,
+            );
+            let mut out_shape = iper;
+            out_shape.extend(&x.val.shape[1..]);
+            let val = if val.shape == out_shape {
                 val
+            } else {
+                tr.graph.reshape(&val, out_shape)
             };
             Ok(BVal { val, bdims: 0 })
         })
@@ -1066,13 +1065,6 @@ fn blelloch_scan(
 }
 
 fn one_hot_bval(graph: &mut crate::ir::graph::Graph, v: BVal, depth: usize) -> Result<BVal> {
-    let per = per_shape(&v);
-    if per.len() > 1 {
-        return Err(Error::msg(format!(
-            "one_hot expects a scalar or 1D vector, got shape {:?}",
-            per
-        )));
-    }
     if depth == 0 {
         return Err(Error::msg("one_hot depth must be positive"));
     }

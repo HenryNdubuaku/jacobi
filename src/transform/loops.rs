@@ -163,10 +163,12 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
     if steps == 0 {
         return init;
     }
-    let grad_depth = with_active_trace(|tr| tr.grad_depth).unwrap();
-    // Higher-order derivatives (grad(grad(...))) still unroll cleanly; first-order grad uses
-    // compiled gradient-checkpointed While VJP with O(1) graph size (no unrolling!).
-    if grad_depth > 1 {
+    let (grad_depth, region_depth) =
+        with_active_trace(|tr| (tr.grad_depth, tr.region_depth)).unwrap();
+    // Higher-order derivatives (grad(grad(...))) and inner loops nested inside a compiled
+    // checkpointed While body unroll cleanly; top-level first-order grad uses a compiled
+    // While VJP with O(1) graph size (no unrolling!).
+    if grad_depth > 1 || (grad_depth == 1 && region_depth > 0) {
         let mut state = init;
         for k in 0..steps {
             let step_t = with_active_trace(|tr| {

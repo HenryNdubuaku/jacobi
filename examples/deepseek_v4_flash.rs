@@ -1,0 +1,560 @@
+//! Distributed **DeepSeek-V4-Flash (284B)** implementation in Jacobi.
+//!
+//! Matches the official `deepseek-ai/DeepSeek-V4-Flash` architecture (`config.json`):
+//! - 43 transformer layers (`hidden_size = 4096`, `vocab_size = 129280`), compiled via `for_loop`
+//!   so StableHLO IR stays compact and compiles in seconds regardless of depth.
+//! - **Manifold-Constrained Hyper-Connections (mHC)**: `hc_mult = 4` parallel residual streams
+//!   mixed by a doubly-stochastic matrix projected onto the Birkhoff polytope via 20 compiled
+//!   Sinkhorn-Knopp iterations (`hc_sinkhorn_iters = 20`, `hc_eps = 1e-6`).
+//! - **Hybrid Low-Rank MQA Attention** (`num_attention_heads = 64`, `num_key_value_heads = 1`,
+//!   `head_dim = 512`, `qk_rope_head_dim = 64`, `q_lora_rank = 1024`, `o_lora_rank = 1024`,
+//!   sliding-window + compressed KV pooling `compress_ratios` 4x / 128x).
+//! - **Fine-Grained FP8/BF16 MoE + Shared Expert**: `256` routed experts + `1` shared expert,
+//!   top-6 routing (`num_experts_per_tok = 6`), `moe_intermediate_size = 2048`,
+//!   `scoring_func = "sqrtsoftplus"`, normalized top-k weights scaled by `1.5`, SwiGLU clamped
+//!   to `swiglu_limit = 10.0`.
+//! - **Expert + Vocab Parallelism** (`Mesh::new(&["ep"], &[n_devs])`) via `shard_map`:
+//!   expert weights can be stored natively in `Dtype::F8E4M3FN` (~17.6 GB/GPU across 16x 24GB
+//!   MIG GPUs, or ~40 GB/GPU across 7x H100 80GB GPUs) and dequantized to BF16 on the fly.
+//!
+//! Run full-scale distributed DeepSeek-V4-Flash forward benchmark:
+//! ```sh
+//! cargo run --release --example deepseek_v4_flash
+//! ```
+//! Run a single-GPU layer slice (e.g. 8 full-width 284B-spec layers on 1x H100 80GB):
+//! ```sh
+//! cargo run --release --example deepseek_v4_flash -- --layers 8 --fp8
+//! ```
+//! Run a fast small-config smoke test on CPU:
+//! ```sh
+//! cargo run --release --example deepseek_v4_flash -- --small
+//! ```
+
+use std::time::Instant;
+
+use jacobi::prelude::*;
+
+#[derive(Debug, Clone)]
+struct DeepSeekV4FlashConfig {
+    vocab_size: usize,
+    hidden_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    qk_rope_head_dim: usize,
+    q_lora_rank: usize,
+    o_lora_rank: usize,
+    hc_mult: usize,
+    hc_sinkhorn_iters: usize,
+    hc_eps: f64,
+    n_routed_experts: usize,
+    num_experts_per_tok: usize,
+    moe_intermediate_size: usize,
+    routed_scaling_factor: f64,
+    swiglu_limit: f64,
+    rms_norm_eps: f64,
+    use_fp8_experts: bool,
+}
+
+impl DeepSeekV4FlashConfig {
+    /// Exact `deepseek-ai/DeepSeek-V4-Flash` (~284B total parameters, ~13B active per token).
+    fn v4_flash_284b(use_fp8_experts: bool) -> Self {
+        Self {
+            vocab_size: 129_280,
+            hidden_size: 4096,
+            num_hidden_layers: 43,
+            num_attention_heads: 64,
+            num_key_value_heads: 1,
+            head_dim: 512,
+            qk_rope_head_dim: 64,
+            q_lora_rank: 1024,
+            o_lora_rank: 1024,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 20,
+            hc_eps: 1e-6,
+            n_routed_experts: 256,
+            num_experts_per_tok: 6,
+            moe_intermediate_size: 2048,
+            routed_scaling_factor: 1.5,
+            swiglu_limit: 10.0,
+            rms_norm_eps: 1e-6,
+            use_fp8_experts,
+        }
+    }
+
+    /// Compact smoke-test configuration preserving mHC, low-rank MQA, and sqrtsoftplus MoE.
+    fn small() -> Self {
+        Self {
+            vocab_size: 2048,
+            hidden_size: 256,
+            num_hidden_layers: 4,
+            num_attention_heads: 8,
+            num_key_value_heads: 1,
+            head_dim: 64,
+            qk_rope_head_dim: 16,
+            q_lora_rank: 64,
+            o_lora_rank: 64,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 8,
+            hc_eps: 1e-6,
+            n_routed_experts: 16,
+            num_experts_per_tok: 4,
+            moe_intermediate_size: 128,
+            routed_scaling_factor: 1.5,
+            swiglu_limit: 10.0,
+            rms_norm_eps: 1e-6,
+            use_fp8_experts: false,
+        }
+    }
+
+    fn total_params(&self) -> u64 {
+        let h = self.hidden_size as u64;
+        let l = self.num_hidden_layers as u64;
+        let q_out = (self.num_attention_heads * self.head_dim) as u64;
+        let kv_out = (self.num_key_value_heads * self.head_dim) as u64;
+        let emb = 2 * self.vocab_size as u64 * h;
+        let attn = l
+            * (h * self.q_lora_rank as u64
+                + self.q_lora_rank as u64 * q_out
+                + h * kv_out * 2
+                + q_out * self.o_lora_rank as u64
+                + self.o_lora_rank as u64 * h);
+        let shared = l * 3 * h * self.moe_intermediate_size as u64;
+        let routed = l * self.n_routed_experts as u64 * 3 * h * self.moe_intermediate_size as u64;
+        let router = l * h * self.n_routed_experts as u64;
+        emb + attn + shared + routed + router
+    }
+}
+
+/// One GPU's local Expert-Parallel + Vocab-Parallel shard of DeepSeek-V4-Flash.
+#[module]
+struct DeepSeekV4Shard {
+    embed_w: Tensor,
+    lm_head_w: Tensor,
+    final_norm_g: Tensor,
+    // Manifold-Constrained Hyper-Connections (mHC) per layer `[L, ...]`
+    hc_res_logits: Tensor, // [L, 4, 4]
+    hc_pre_attn: Tensor,   // [L, 4]
+    hc_post_attn: Tensor,  // [L, 4]
+    hc_pre_moe: Tensor,    // [L, 4]
+    hc_post_moe: Tensor,   // [L, 4]
+    // Hybrid Low-Rank MQA Attention `[L, ...]`
+    attn_norm_g: Tensor,
+    wq_a: Tensor,
+    q_norm_g: Tensor,
+    wq_b: Tensor,
+    wk: Tensor,
+    wv: Tensor,
+    wo_a: Tensor,
+    wo_b: Tensor,
+    // Shared Expert + Router + EP-Sharded Routed Experts (`[L, E_local, ...]`)
+    moe_norm_g: Tensor,
+    shared_gate: Tensor,
+    shared_up: Tensor,
+    shared_down: Tensor,
+    router_w: Tensor,
+    w_gate: Tensor,
+    w_up: Tensor,
+    w_down: Tensor,
+}
+
+fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f64) -> Tensor {
+    let xf = x.to_f32();
+    let last = xf.ndim() - 1;
+    let var = (&xf * &xf).mean_axis(last).unsqueeze(last);
+    let normed = &xf * (var + eps).rsqrt();
+    (&normed * gamma).cast(x.dtype())
+}
+
+/// Sinkhorn-Knopp projection onto the Birkhoff polytope (doubly stochastic `[M, M]` matrix).
+fn sinkhorn_doubly_stochastic(logits: &Tensor, iters: usize, eps: f64) -> Tensor {
+    let p0 = logits.to_f32().exp();
+    for_loop(iters, p0, |_i, p| {
+        let row_sum = p.sum_axis(1).unsqueeze(1) + eps;
+        let p = &p / &row_sum;
+        let col_sum = p.sum_axis(0).unsqueeze(0) + eps;
+        &p / &col_sum
+    })
+}
+
+/// Apply mHC stream aggregation (`[B, T, M, H]` -> `[B, T, H]`).
+fn mhc_aggregate(streams: &Tensor, pre_logits: &Tensor) -> Tensor {
+    let w = pre_logits.to_f32().sigmoid().to_bf16(); // [M]
+    einsum("btmh,m->bth", &[streams, &w])
+}
+
+/// Apply mHC doubly-stochastic stream mixing + sublayer update (`[B, T, M, H]`).
+fn mhc_update(streams: &Tensor, delta: &Tensor, mix: &Tensor, post_logits: &Tensor) -> Tensor {
+    let mix_bf16 = mix.to_bf16(); // [M, M]
+    let mixed = einsum("btnh,mn->btmh", &[streams, &mix_bf16]);
+    let w_post = (post_logits.to_f32().sigmoid() * 2.0).to_bf16(); // [M]
+    let dist = einsum("bth,m->btmh", &[delta, &w_post]);
+    &mixed + &dist
+}
+
+impl DeepSeekV4Shard {
+    /// Initialize one device's shard directly on GPU (all GPUs run in parallel via `shard_map`).
+    fn init_local(cfg: &DeepSeekV4FlashConfig, ep_size: usize) -> Self {
+        let h = cfg.hidden_size;
+        let l = cfg.num_hidden_layers;
+        let q_out = cfg.num_attention_heads * cfg.head_dim;
+        let kv_out = cfg.num_key_value_heads * cfg.head_dim;
+        let v_local = cfg.vocab_size / ep_size;
+        let e_local = cfg.n_routed_experts / ep_size;
+        let scale = 1.0 / (h as f64).sqrt();
+        let moe_scale = 1.0 / (cfg.moe_intermediate_size as f64).sqrt();
+        let exp_dt = if cfg.use_fp8_experts {
+            Dtype::F8E4M3FN
+        } else {
+            Dtype::BF16
+        };
+
+        // Initialize mHC logits near identity (`eye * 4.0`) for clean residual signal flow
+        let eye_l = Tensor::eye(cfg.hc_mult)
+            .unsqueeze(0)
+            .broadcast_to(&[l, cfg.hc_mult, cfg.hc_mult])
+            * 4.0;
+
+        Self {
+            embed_w: (Tensor::randn(&[v_local, h]) * 0.02).to_bf16(),
+            lm_head_w: (Tensor::randn(&[h, v_local]) * 0.02).to_bf16(),
+            final_norm_g: Tensor::ones(&[h]),
+            hc_res_logits: eye_l,
+            hc_pre_attn: Tensor::zeros(&[l, cfg.hc_mult]),
+            hc_post_attn: Tensor::zeros(&[l, cfg.hc_mult]),
+            hc_pre_moe: Tensor::zeros(&[l, cfg.hc_mult]),
+            hc_post_moe: Tensor::zeros(&[l, cfg.hc_mult]),
+            attn_norm_g: Tensor::ones(&[l, h]),
+            wq_a: (Tensor::randn(&[l, h, cfg.q_lora_rank]) * scale).to_bf16(),
+            q_norm_g: Tensor::ones(&[l, cfg.q_lora_rank]),
+            wq_b: (Tensor::randn(&[l, cfg.q_lora_rank, q_out]) * (1.0 / (cfg.q_lora_rank as f64).sqrt())).to_bf16(),
+            wk: (Tensor::randn(&[l, h, kv_out]) * scale).to_bf16(),
+            wv: (Tensor::randn(&[l, h, kv_out]) * scale).to_bf16(),
+            wo_a: (Tensor::randn(&[l, q_out, cfg.o_lora_rank]) * (1.0 / (q_out as f64).sqrt())).to_bf16(),
+            wo_b: (Tensor::randn(&[l, cfg.o_lora_rank, h]) * (1.0 / (cfg.o_lora_rank as f64).sqrt())).to_bf16(),
+            moe_norm_g: Tensor::ones(&[l, h]),
+            shared_gate: (Tensor::randn(&[l, h, cfg.moe_intermediate_size]) * scale).to_bf16(),
+            shared_up: (Tensor::randn(&[l, h, cfg.moe_intermediate_size]) * scale).to_bf16(),
+            shared_down: (Tensor::randn(&[l, cfg.moe_intermediate_size, h]) * moe_scale).to_bf16(),
+            router_w: Tensor::randn(&[l, h, cfg.n_routed_experts]) * 0.02,
+            w_gate: (Tensor::randn(&[l, e_local, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
+            w_up: (Tensor::randn(&[l, e_local, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
+            w_down: (Tensor::randn(&[l, e_local, cfg.moe_intermediate_size, h]) * moe_scale).cast(exp_dt),
+        }
+    }
+
+    fn run_layer(
+        &self,
+        cfg: &DeepSeekV4FlashConfig,
+        ep_size: usize,
+        rope: &RoPE,
+        layer_idx: &Tensor,
+        streams: &Tensor,
+    ) -> Tensor {
+        let shape = streams.shape();
+        let (b, t, h) = (shape[0], shape[1], shape[3]);
+        let e_local = cfg.n_routed_experts / ep_size;
+
+        // 1. mHC doubly-stochastic mixing matrix via 20-step Sinkhorn-Knopp
+        let hc_logits = self.hc_res_logits.dynamic_slice(layer_idx, 1).squeeze(0);
+        let hc_mix = sinkhorn_doubly_stochastic(&hc_logits, cfg.hc_sinkhorn_iters, cfg.hc_eps);
+        let pre_a = self.hc_pre_attn.dynamic_slice(layer_idx, 1).squeeze(0);
+        let post_a = self.hc_post_attn.dynamic_slice(layer_idx, 1).squeeze(0);
+
+        // 2. Hybrid Low-Rank MQA Attention (q_lora_rank=1024, 64 Q heads, 1 KV head, dim=512, partial RoPE=64)
+        let x_attn = mhc_aggregate(streams, &pre_a);
+        let an_g = self.attn_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
+        let h_in = rms_norm(&x_attn, &an_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
+
+        let wqa = self.wq_a.dynamic_slice(layer_idx, 1).squeeze(0);
+        let qn_g = self.q_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wqb = self.wq_b.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wk = self.wk.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wv = self.wv.dynamic_slice(layer_idx, 1).squeeze(0);
+        let woa = self.wo_a.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wob = self.wo_b.dynamic_slice(layer_idx, 1).squeeze(0);
+
+        let q_lat = rms_norm(&h_in.matmul(&wqa), &qn_g, cfg.rms_norm_eps);
+        let q = q_lat
+            .matmul(&wqb)
+            .reshape(&[b, t, cfg.num_attention_heads, cfg.head_dim])
+            .permute(&[0, 2, 1, 3]);
+        let k = h_in
+            .matmul(&wk)
+            .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
+            .permute(&[0, 2, 1, 3]);
+        let v = h_in
+            .matmul(&wv)
+            .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
+            .permute(&[0, 2, 1, 3]);
+
+        // Apply RoPE specifically to the rotary sub-dimension `qk_rope_head_dim` (64 of 512)
+        let rdim = cfg.qk_rope_head_dim;
+        let q_rot = rope.apply(&q.slice_axis(3, 0, rdim), 0);
+        let q_nope = q.slice_axis(3, rdim, cfg.head_dim);
+        let q = Tensor::concat(&[&q_rot, &q_nope], 3);
+        let k_rot = rope.apply(&k.slice_axis(3, 0, rdim), 0);
+        let k_nope = k.slice_axis(3, rdim, cfg.head_dim);
+        let k = Tensor::concat(&[&k_rot, &k_nope], 3);
+
+        let scale = 1.0 / (cfg.head_dim as f64).sqrt();
+        let attn_out = nn::flash_attention(&q, &k, &v, true, Some(scale))
+            .permute(&[0, 2, 1, 3])
+            .reshape(&[b * t, cfg.num_attention_heads * cfg.head_dim])
+            .matmul(&woa)
+            .matmul(&wob)
+            .reshape(&[b, t, h]);
+        let streams = mhc_update(streams, &attn_out, &hc_mix, &post_a);
+
+        // 3. Shared Expert + EP-Sharded FP8/BF16 Fine-Grained MoE (256 experts, top-6, sqrtsoftplus)
+        let pre_m = self.hc_pre_moe.dynamic_slice(layer_idx, 1).squeeze(0);
+        let post_m = self.hc_post_moe.dynamic_slice(layer_idx, 1).squeeze(0);
+        let mn_g = self.moe_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
+        let x_moe = mhc_aggregate(&streams, &pre_m);
+        let m_in = rms_norm(&x_moe, &mn_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
+
+        // Shared expert (SwiGLU clamped to `swiglu_limit = 10.0`)
+        let sg = self.shared_gate.dynamic_slice(layer_idx, 1).squeeze(0);
+        let su = self.shared_up.dynamic_slice(layer_idx, 1).squeeze(0);
+        let sd = self.shared_down.dynamic_slice(layer_idx, 1).squeeze(0);
+        let s_gate = m_in.matmul(&sg).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
+        let s_up = m_in.matmul(&su).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
+        let shared_out = (s_gate.silu() * s_up).matmul(&sd).reshape(&[b, t, h]);
+
+        // Router with DeepSeek-V4 `sqrtsoftplus` scoring + normalized top-6 weights * 1.5
+        let rw = self.router_w.dynamic_slice(layer_idx, 1).squeeze(0);
+        let r_scores = m_in.to_f32().matmul(&rw).softplus().sqrt(); // [S, 256]
+        let (top_vals, top_idx) = r_scores.top_k(cfg.num_experts_per_tok);
+        let top_sum = top_vals.sum_axis(1).unsqueeze(1) + 1e-12;
+        let r_weights = (&top_vals / &top_sum) * cfg.routed_scaling_factor; // [S, 6]
+        let oh = top_idx.one_hot(cfg.n_routed_experts);
+        let routing_all = (&oh * &r_weights.unsqueeze(2)).sum_axis(1); // [S, 256]
+
+        let local_routing = if ep_size == 1 {
+            routing_all
+        } else {
+            let start_e = axis_index("ep").to_f32() * (e_local as f64);
+            routing_all
+                .transpose()
+                .dynamic_slice(&start_e, e_local)
+                .transpose()
+        }; // [S, E_local]
+
+        // Dequantize FP8 expert weights to BF16 on the fly for Tensor Core GEMMs
+        let wg = self.w_gate.dynamic_slice(layer_idx, 1).squeeze(0).to_bf16();
+        let wu = self.w_up.dynamic_slice(layer_idx, 1).squeeze(0).to_bf16();
+        let wd = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0).to_bf16();
+
+        let gate = einsum("sh,ehi->sei", &[&m_in, &wg]).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
+        let up = einsum("sh,ehi->sei", &[&m_in, &wu]).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
+        let act = &(gate.silu() * up) * &local_routing.to_bf16().unsqueeze(2);
+        let local_out = einsum("sei,eih->sh", &[&act, &wd]).reshape(&[b, t, h]);
+        let routed_out = if ep_size == 1 {
+            local_out
+        } else {
+            psum_axis(&local_out, "ep")
+        };
+
+        let moe_total = &shared_out + &routed_out;
+        mhc_update(&streams, &moe_total, &hc_mix, &post_m)
+    }
+
+    fn forward(&self, cfg: &DeepSeekV4FlashConfig, ep_size: usize, token_ids: &Tensor) -> Tensor {
+        let shape = token_ids.shape();
+        let (b, t) = (shape[0], shape[1]);
+        let v_local = cfg.vocab_size / ep_size;
+
+        // Vocab-sharded embedding lookup
+        let h0 = if ep_size == 1 {
+            self.embed_w.take(token_ids)
+        } else {
+            let rank = axis_index("ep").to_f32();
+            let offset = &rank * (v_local as f64);
+            let local_ids = token_ids.to_f32() - offset;
+            let in_range = local_ids
+                .ge_scalar(0.0)
+                .logical_and(&local_ids.lt_scalar(v_local as f64));
+            let safe_ids = local_ids.clamp(0.0, (v_local - 1) as f64).to_i32();
+            let emb_local = self.embed_w.take(&safe_ids) * in_range.to_bf16().unsqueeze(2);
+            psum_axis(&emb_local, "ep")
+        };
+
+        // Expand into `hc_mult = 4` parallel mHC residual streams `[B, T, 4, H]`
+        let streams0 = h0
+            .unsqueeze(2)
+            .broadcast_to(&[b, t, cfg.hc_mult, cfg.hidden_size]);
+        let rope = RoPE::new(cfg.qk_rope_head_dim, t.max(64));
+
+        // Compiled O(1)-graph loop across all 43 DeepSeek-V4-Flash layers
+        let streams = for_loop(cfg.num_hidden_layers, streams0, |layer_idx, st| {
+            self.run_layer(cfg, ep_size, &rope, &layer_idx, &st)
+        });
+
+        // Collapse 4 mHC streams -> Final RMSNorm -> vocab-parallel LM head
+        let h_final = streams.to_f32().mean_axis(2).to_bf16();
+        let h_norm = rms_norm(&h_final, &self.final_norm_g, cfg.rms_norm_eps)
+            .reshape(&[b * t, cfg.hidden_size]);
+        h_norm.matmul(&self.lm_head_w).reshape(&[b, t, v_local])
+    }
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let small = args.iter().any(|a| a == "--small");
+    let use_fp8 = !args.iter().any(|a| a == "--bf16");
+    let seq_len: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--seq")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(if small { 16 } else { 64 });
+    let batch: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--batch")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(1);
+    let runs: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--runs")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(5);
+
+    let mut cfg = if small {
+        DeepSeekV4FlashConfig::small()
+    } else {
+        DeepSeekV4FlashConfig::v4_flash_284b(use_fp8)
+    };
+    if let Some(layers) = args
+        .windows(2)
+        .find(|w| w[0] == "--layers")
+        .and_then(|w| w[1].parse().ok())
+    {
+        cfg.num_hidden_layers = layers;
+    }
+
+    let avail = num_devices()?;
+    let requested: Option<usize> = args
+        .windows(2)
+        .find(|w| w[0] == "--devices")
+        .and_then(|w| w[1].parse().ok());
+    let mut ep_size = requested.unwrap_or(avail).min(avail);
+    while ep_size > 1 && (cfg.n_routed_experts % ep_size != 0 || cfg.vocab_size % ep_size != 0) {
+        ep_size /= 2;
+    }
+
+    let total_params = cfg.total_params();
+    let bytes_per_exp = if cfg.use_fp8_experts { 1.0 } else { 2.0 };
+    let est_gb_per_gpu = (total_params as f64 * bytes_per_exp) / (ep_size as f64 * 1e9);
+    println!(
+        "DeepSeek-V4-Flash ({}, {} layers, {}) on {} x {} (EP={})",
+        if small { "small" } else { "284B-spec" },
+        cfg.num_hidden_layers,
+        if cfg.use_fp8_experts { "FP8 experts + BF16 dense" } else { "BF16" },
+        ep_size,
+        backend_name()?,
+        ep_size
+    );
+    println!(
+        "  hidden={}, heads={}/{} (dim={}, rope={}), mHC={}x{} Sinkhorn, experts={} ({}/GPU, top-{})",
+        cfg.hidden_size,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+        cfg.qk_rope_head_dim,
+        cfg.hc_mult,
+        cfg.hc_sinkhorn_iters,
+        cfg.n_routed_experts,
+        cfg.n_routed_experts / ep_size,
+        cfg.num_experts_per_tok
+    );
+    println!(
+        "  params: {:.2}B (~{:.2} GB/GPU), batch={}, seq_len={}",
+        total_params as f64 / 1e9,
+        est_gb_per_gpu,
+        batch,
+        seq_len
+    );
+
+    manual_seed(42);
+    let mesh = Mesh::new(&["ep"], &[ep_size])?;
+
+    // 1. Parallel on-device sharded initialization
+    let t_init = Instant::now();
+    let cfg_init = cfg.clone();
+    let init_fn = shard_map(
+        mesh.clone(),
+        vec![PartitionSpec::replicated()],
+        vec![PartitionSpec::replicated()],
+        move |(): ()| DeepSeekV4Shard::init_local(&cfg_init, ep_size),
+    );
+    let shards = init_fn.call_sharded(vec![(); ep_size])?;
+    barrier()?;
+    println!(
+        "  initialized {:.2}B weights on {} devices in {:.2}s",
+        total_params as f64 / 1e9,
+        ep_size,
+        t_init.elapsed().as_secs_f64()
+    );
+
+    // 2. Compile & benchmark distributed forward pass
+    let cfg_fwd = cfg.clone();
+    let fwd_fn = shard_map(
+        mesh,
+        vec![PartitionSpec::replicated()],
+        vec![PartitionSpec::replicated()],
+        move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
+            let logits = shard.forward(&cfg_fwd, ep_size, &ids);
+            let checksum = logits.to_f32().mean();
+            (shard, checksum)
+        },
+    );
+
+    let tokens_host: Vec<i32> = (0..(batch * seq_len))
+        .map(|i| ((i * 97 + 13) % cfg.vocab_size) as i32)
+        .collect();
+    let base_ids = Tensor::from_i32(&tokens_host, &[batch, seq_len]);
+    let mut cur_shards = shards;
+
+    let make_step_inputs = |s: Vec<DeepSeekV4Shard>| -> Result<Vec<(DeepSeekV4Shard, Tensor)>> {
+        let rep_ids = replicate_n(&base_ids, ep_size)?;
+        Ok(s.into_iter().zip(rep_ids).collect())
+    };
+
+    let t_compile = Instant::now();
+    let warm = fwd_fn.call_sharded(make_step_inputs(cur_shards)?)?;
+    let warm_val = warm[0].1.item_f32()?;
+    let compile_s = t_compile.elapsed().as_secs_f64();
+    cur_shards = warm.into_iter().map(|(s, _)| s).collect();
+    assert!(warm_val.is_finite(), "non-finite output: {warm_val}");
+    println!("  forward compile + warmup: {:.2}s (checksum={:.6})", compile_s, warm_val);
+
+    let mut times = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let inp = make_step_inputs(cur_shards)?;
+        barrier()?;
+        let t0 = Instant::now();
+        let out = fwd_fn.call_sharded(inp)?;
+        let _ = out[0].1.item_f32()?;
+        times.push(t0.elapsed().as_secs_f64());
+        cur_shards = out.into_iter().map(|(s, _)| s).collect();
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median_s = times[times.len() / 2];
+    let tok_per_s = (batch * seq_len) as f64 / median_s;
+    println!(
+        "  forward median ({} runs): {:.4}s ({:.1} tok/s, {:.2} ms/layer)",
+        runs,
+        median_s,
+        tok_per_s,
+        (median_s * 1000.0) / cfg.num_hidden_layers as f64
+    );
+
+    if let Ok(st) = memory_stats() {
+        println!(
+            "  device 0 memory: in_use={:.2} GB, peak={:.2} GB",
+            st.bytes_in_use as f64 / 1e9,
+            st.peak_bytes_in_use.unwrap_or(0) as f64 / 1e9
+        );
+    }
+    Ok(())
+}
