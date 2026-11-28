@@ -805,6 +805,19 @@ impl Graph {
                     let db = self.ewise("multiply", g.clone(), dout)?;
                     Ok(vec![(ins[0].id, da), (ins[1].id, db)])
                 }
+                "atan2" => {
+                    // atan2(y, x): dy = g * x / (x^2 + y^2), dx = -g * y / (x^2 + y^2)
+                    let y = &ins[0];
+                    let x = &ins[1];
+                    let y2 = self.ewise("multiply", y.clone(), y.clone())?;
+                    let x2 = self.ewise("multiply", x.clone(), x.clone())?;
+                    let r2 = self.ewise("add", x2, y2)?;
+                    let g_over_r2 = self.ewise("divide", g.clone(), r2)?;
+                    let dy = self.ewise("multiply", g_over_r2.clone(), x.clone())?;
+                    let gy = self.ewise("multiply", g_over_r2, y.clone())?;
+                    let dx = self.unary("negate", &gy);
+                    Ok(vec![(y.id, dy), (x.id, dx)])
+                }
                 _ => Err(Error::msg(format!("no gradient rule for {}", name))),
             },
             OpKind::Unary(name) => {
@@ -816,7 +829,26 @@ impl Graph {
                     }
                     "negate" => self.unary("negate", g),
                     "exponential" => self.ewise("multiply", g.clone(), out)?,
+                    "exponential_minus_one" => {
+                        let one = self.constant(1.0, node.dtype);
+                        let exp_x = self.ewise("add", out, one)?;
+                        self.ewise("multiply", g.clone(), exp_x)?
+                    }
                     "log" => self.ewise("divide", g.clone(), ins[0].clone())?,
+                    "log_plus_one" => {
+                        let one = self.constant(1.0, node.dtype);
+                        let denom = self.ewise("add", ins[0].clone(), one)?;
+                        self.ewise("divide", g.clone(), denom)?
+                    }
+                    "erf" => {
+                        // d/dx erf(x) = (2 / sqrt(pi)) * exp(-x^2)
+                        let c = self.constant(std::f64::consts::FRAC_2_SQRT_PI, node.dtype);
+                        let x2 = self.ewise("multiply", ins[0].clone(), ins[0].clone())?;
+                        let neg_x2 = self.unary("negate", &x2);
+                        let e = self.unary("exponential", &neg_x2);
+                        let slope = self.ewise("multiply", c, e)?;
+                        self.ewise("multiply", g.clone(), slope)?
+                    }
                     "sqrt" => {
                         let two = self.constant(2.0, node.dtype);
                         let denom = self.ewise("multiply", two, out)?;

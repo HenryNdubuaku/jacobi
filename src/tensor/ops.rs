@@ -99,8 +99,24 @@ impl Tensor {
     pub fn exp(&self) -> Self {
         self.unary_op("exponential")
     }
+    /// Numerically accurate `exp(x) - 1` for small `x`.
+    pub fn expm1(&self) -> Self {
+        self.unary_op("exponential_minus_one")
+    }
     pub fn log(&self) -> Self {
         self.unary_op("log")
+    }
+    /// Numerically accurate `log(1 + x)` for small `x`.
+    pub fn log1p(&self) -> Self {
+        self.unary_op("log_plus_one")
+    }
+    /// Gauss error function `erf(x)`.
+    pub fn erf(&self) -> Self {
+        self.unary_op("erf")
+    }
+    /// Elementwise two-argument arctangent `atan2(self, other)` (i.e. `atan2(y, x)`).
+    pub fn atan2(&self, other: &Tensor) -> Self {
+        self.binop("atan2", other)
     }
     pub fn sqrt(&self) -> Self {
         self.unary_op("sqrt")
@@ -143,6 +159,11 @@ impl Tensor {
         let x3 = self * self * self;
         let inner = (self + x3 * 0.044715) * k;
         self * (inner.tanh() + 1.0) * 0.5
+    }
+
+    /// Exact GELU using `erf`: `0.5 * x * (1 + erf(x / sqrt(2)))`.
+    pub fn gelu_exact(&self) -> Self {
+        self * ((self * std::f64::consts::FRAC_1_SQRT_2).erf() + 1.0) * 0.5
     }
 
     /// Numerically stable softplus: `log(1 + exp(x))` with NaN-free gradients everywhere.

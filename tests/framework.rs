@@ -1623,3 +1623,44 @@ fn rope_groupnorm_gqa_kvcache_and_dataloader() -> Result<()> {
     assert!(ep0_a.iter().all(|b| b.len() == 3));
     Ok(())
 }
+
+#[test]
+fn special_math_erf_expm1_log1p_atan2() -> Result<()> {
+    init_cpu();
+
+    let x = Tensor::from_f32(&[-1.0, 0.0, 1.0, 2.0], &[4]);
+    let erf_v = x.erf().to_vec_f32()?;
+    assert_close(&erf_v, &[-0.8427008, 0.0, 0.8427008, 0.9953223], 1e-5);
+    let derf = grad(|t: Tensor| t.erf().sum(), &x).to_vec_f32()?;
+    let expected_derf: Vec<f32> = [-1.0_f32, 0.0, 1.0, 2.0]
+        .iter()
+        .map(|&v| (std::f64::consts::FRAC_2_SQRT_PI * (-(v as f64) * (v as f64)).exp()) as f32)
+        .collect();
+    assert_close(&derf, &expected_derf, 1e-5);
+
+    // Exact GELU via erf agrees closely with approximate GELU
+    assert_close(&x.gelu_exact().to_vec_f32()?, &x.gelu().to_vec_f32()?, 1e-3);
+
+    // expm1 & log1p accuracy on small inputs + gradients
+    let small = Tensor::from_f32(&[-0.5, 1e-6, 0.5], &[3]);
+    let em1 = small.expm1().to_vec_f32()?;
+    assert!((em1[1] - 1e-6).abs() < 1e-11);
+    let dem1 = grad(|t: Tensor| t.expm1().sum(), &small).to_vec_f32()?;
+    assert_close(&dem1, &[(-0.5_f32).exp(), 1.0, (0.5_f32).exp()], 1e-5);
+
+    let l1p = small.log1p().to_vec_f32()?;
+    assert!((l1p[1] - 1e-6).abs() < 1e-11);
+    let dl1p = grad(|t: Tensor| t.log1p().sum(), &small).to_vec_f32()?;
+    assert_close(&dl1p, &[2.0, 1.0, 1.0 / 1.5], 1e-5);
+
+    // atan2 forward and VJP
+    let y = Tensor::from_f32(&[1.0, 1.0, -1.0], &[3]);
+    let xv = Tensor::from_f32(&[1.0, -1.0, 1.0], &[3]);
+    let ang = y.atan2(&xv).to_vec_f32()?;
+    let pi4 = std::f32::consts::FRAC_PI_4;
+    assert_close(&ang, &[pi4, 3.0 * pi4, -pi4], 1e-5);
+    let (dy, dx) = grad(|(yi, xi): (Tensor, Tensor)| yi.atan2(&xi).sum(), &(y, xv));
+    assert_close(&dy.to_vec_f32()?, &[0.5, -0.5, 0.5], 1e-5);
+    assert_close(&dx.to_vec_f32()?, &[-0.5, -0.5, 0.5], 1e-5);
+    Ok(())
+}

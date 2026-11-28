@@ -19,7 +19,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
 
 ## Tier 2 (Small StableHLO Op Additions)
 
-- [ ] **Special math (`tensor`)**
+- [x] **Special math (`tensor`)**
   Add `erf` (`stablehlo.erf` for exact GELU), `expm1`, `log1p`, and `atan2`.
 - [ ] **`top_k` with VJP (`tensor`, `ir`)**
   Needed for LLM top-k / top-p sampling and Mixture-of-Experts routing.

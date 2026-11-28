@@ -39,6 +39,10 @@ pub fn gelu(x: &Tensor) -> Tensor {
     x.gelu()
 }
 
+pub fn gelu_exact(x: &Tensor) -> Tensor {
+    x.gelu_exact()
+}
+
 pub fn silu(x: &Tensor) -> Tensor {
     x.silu()
 }

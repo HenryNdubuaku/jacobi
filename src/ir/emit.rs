@@ -144,7 +144,13 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
             out
         ),
         OpKind::Ewise(name) => format!("stablehlo.{} {}, {} : {}", name, arg(0), arg(1), out),
-        OpKind::Unary(name) => format!("stablehlo.{} {} : {}", name, arg(0), out),
+        OpKind::Unary(name) => {
+            if name == "erf" {
+                format!("\"chlo.erf\"({}) : ({}) -> {}", arg(0), t(0), out)
+            } else {
+                format!("stablehlo.{} {} : {}", name, arg(0), out)
+            }
+        }
         OpKind::Convert => format!("stablehlo.convert {} : ({}) -> {}", arg(0), t(0), out),
         OpKind::Broadcast(dims) => format!(
             "stablehlo.broadcast_in_dim {}, dims = [{}] : ({}) -> {}",
