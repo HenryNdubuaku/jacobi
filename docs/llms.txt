@@ -21,7 +21,7 @@ use jacobi::prelude::*;
 
 `jacobi::prelude` exports:
 `Error`, `Result`, `Dtype`, `with_autocast`, `Module`, `#[module]`, `Tensor`, `einsum`,
-`nn` (`Linear`, `Conv1d`, `Conv2d`, `Conv3d`, `BatchNorm2d`, `BatchNormStats`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `RoPE`, `MultiheadAttention`, `KvCache`),
+`nn` (`Linear`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`, `BatchNorm2d`, `BatchNormStats`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `RoPE`, `MultiheadAttention`, `KvCache`),
 `optim` (`Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`),
 `manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`, `bernoulli`, `truncated_normal`, `kaiming_normal`, `kaiming_uniform`, `sample_top_k`, `sample_top_p`,
 `Backend`, `HostTensor`, `Prefetcher`, `Dataset`, `DataLoader`, `use_backend`, `backend_name`,
@@ -88,10 +88,10 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `slice_axis(axis, start, end)`, `dynamic_slice(&start, size)`
 - `take(&indices)`, `index(idx: isize)`, `gather(axis, &indices)`, `scatter_add(axis, &indices, &updates)`
 - `sort()`, `argsort()`, `top_k(k) -> (values, indices)`, `top_k_axis(k, axis)`, `argmax()`, `argmin()`, `one_hot(depth)`, `bincount(bins)`, `cumsum()`, `cumsum_axis(axis)`, `cumprod()`, `cumprod_axis(axis)`
-- `conv1d(&k, stride, pad)`, `conv1d_grouped(&k, stride, pad, groups)`
-- `conv2d(&k, [sh, sw], [(ph0, ph1), (pw0, pw1)])`, `conv2d_grouped(&k, stride, pad, groups)`
+- `conv1d(&k, stride, pad)`, `conv1d_grouped(&k, stride, pad, groups)`, `conv_transpose1d(&k, stride, pad, output_pad)`
+- `conv2d(&k, [sh, sw], [(ph0, ph1), (pw0, pw1)])`, `conv2d_grouped(&k, stride, pad, groups)`, `conv_transpose2d(&k, stride, pad, output_pad)`
 - `conv3d(&k, [sd, sh, sw], pad)`, `conv3d_grouped(&k, stride, pad, groups)`
-- `max_pool2d([kh, kw], [sh, sw], pad)`, `avg_pool2d([kh, kw], [sh, sw], pad)`, `resize_bilinear(h, w)`, `crop(top, left, h, w)`
+- `max_pool1d(k, s, pad)`, `avg_pool1d(k, s, pad)`, `max_pool2d([kh, kw], [sh, sw], pad)`, `avg_pool2d([kh, kw], [sh, sw], pad)`, `adaptive_avg_pool2d(h, w)`, `upsample_nearest(h, w)`, `resize_bilinear(h, w)`, `crop(top, left, h, w)`
 
 ## 5. Transforms (`jacobi::transform`)
 
@@ -122,6 +122,8 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `Conv1d::new(in_ch, out_ch, k)`, `Conv1d::grouped(in_ch, out_ch, k, groups)`, `Conv1d::depthwise(ch, k)`, `.stride(s)`, `.padding(p)` -> `.forward(&x)`
 - `Conv2d::new(in_ch, out_ch, k)`, `Conv2d::new_2d(in_ch, out_ch, [kh, kw])`, `Conv2d::grouped(in_ch, out_ch, k, groups)`, `Conv2d::depthwise(ch, k)`, `.stride(s)`, `.stride_2d([sh, sw])`, `.padding(p)`, `.padding_2d(...)` -> `.forward(&x)`
 - `Conv3d::new(in_ch, out_ch, k)`, `Conv3d::grouped(in_ch, out_ch, k, groups)`, `Conv3d::depthwise(ch, k)`, `.stride(s)`, `.stride_3d([sd, sh, sw])`, `.padding(p)` -> `.forward(&x)`
+- `ConvTranspose1d::new(in_ch, out_ch, k)`, `.stride(s)`, `.padding(p)`, `.output_padding(op)` -> `.forward(&x)`
+- `ConvTranspose2d::new(in_ch, out_ch, k)`, `ConvTranspose2d::new_2d(...)`, `.stride(s)`, `.padding(p)`, `.output_padding(op)` -> `.forward(&x)`
 - `BatchNorm2d::new(num_features).momentum(0.1).eps(1e-5)` -> `.forward_train(&x) -> (Tensor, BatchNormStats)`, `.apply_stats(stats)`, `.forward_eval(&x)`, `.forward(&x, training)`, `.forward_mut(&mut self, &x, training)`
 - `GroupNorm::new(num_groups, num_channels).eps(1e-5)` -> `.forward(&x)` (channels-last `[B, ..., C]`)
 - `RoPE::new(head_dim, max_seq_len)` / `RoPE::with_base(head_dim, max_seq_len, base)` -> `.apply(&x, offset)`, `.apply_dynamic(&x, &pos)`

@@ -25,7 +25,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
   Needed for LLM top-k / top-p sampling and Mixture-of-Experts routing.
 - [x] **8-bit integer dtypes (`I8`, `U8`)**
   Needed for INT8 quantization and compact image or weight buffers.
-- [ ] **Transposed convs and extra pooling (`tensor`, `nn`)**
+- [x] **Transposed convs and extra pooling (`tensor`, `nn`)**
   Add `ConvTranspose1d` / `ConvTranspose2d`, `max_pool1d`, `avg_pool1d`, `adaptive_avg_pool2d`, and `upsample_nearest`.
 - [ ] **Linear algebra and FFT (`tensor`, `ir`)**
   Add `cholesky` (`stablehlo.cholesky`), `triangular_solve` (`stablehlo.triangular_solve`), `solve`, and `fft` / `rfft` / `irfft` (`stablehlo.fft`).

@@ -1766,3 +1766,150 @@ fn int8_and_uint8_dtypes_and_quantized_matmul() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn transposed_convs_and_extra_pooling() -> Result<()> {
+    init_cpu();
+    manual_seed(77);
+    let eps = 1e-3f32;
+
+    // 1. ConvTranspose1d forward + VJP finite-diff check (stride=2, pad=1, output_pad=1)
+    let x1 = Tensor::randn(&[2, 4, 3]);
+    let ct1 = ConvTranspose1d::new(3, 5, 3)
+        .stride(2)
+        .padding(1)
+        .output_padding(1);
+    let y1 = ct1.forward(&x1);
+    assert_eq!(y1.shape(), vec![2, 8, 5]);
+    let target1 = Tensor::randn(&[2, 8, 5]);
+    let (dx1, dk1) = grad(
+        |(xi, ki): (Tensor, Tensor)| nn::mse(&xi.conv_transpose1d(&ki, 2, (1, 1), 1), &target1),
+        &(x1.clone(), ct1.kernel.clone()),
+    );
+    let mut x1p = x1.to_vec_f32()?;
+    let mut x1m = x1p.clone();
+    x1p[4] += eps;
+    x1m[4] -= eps;
+    let num_dx1 = (nn::mse(
+        &Tensor::from_f32(&x1p, &x1.shape()).conv_transpose1d(&ct1.kernel, 2, (1, 1), 1),
+        &target1,
+    )
+    .item()?
+        - nn::mse(
+            &Tensor::from_f32(&x1m, &x1.shape()).conv_transpose1d(&ct1.kernel, 2, (1, 1), 1),
+            &target1,
+        )
+        .item()?)
+        / (2.0 * eps);
+    assert!((dx1.to_vec_f32()?[4] - num_dx1).abs() < 1e-3);
+
+    let mut k1p = ct1.kernel.to_vec_f32()?;
+    let mut k1m = k1p.clone();
+    k1p[2] += eps;
+    k1m[2] -= eps;
+    let num_dk1 = (nn::mse(
+        &x1.conv_transpose1d(&Tensor::from_f32(&k1p, &ct1.kernel.shape()), 2, (1, 1), 1),
+        &target1,
+    )
+    .item()?
+        - nn::mse(
+            &x1.conv_transpose1d(&Tensor::from_f32(&k1m, &ct1.kernel.shape()), 2, (1, 1), 1),
+            &target1,
+        )
+        .item()?)
+        / (2.0 * eps);
+    assert!((dk1.to_vec_f32()?[2] - num_dk1).abs() < 1e-3);
+
+    // 2. ConvTranspose2d forward + VJP finite-diff check (stride=2, pad=1, output_pad=1 -> exact 2x upsample)
+    let x2 = Tensor::randn(&[1, 3, 3, 2]);
+    let ct2 = ConvTranspose2d::new(2, 4, 3)
+        .stride(2)
+        .padding(1)
+        .output_padding(1);
+    let y2 = ct2.forward(&x2);
+    assert_eq!(y2.shape(), vec![1, 6, 6, 4]);
+    let target2 = Tensor::randn(&[1, 6, 6, 4]);
+    let (dx2, dk2) = grad(
+        |(xi, ki): (Tensor, Tensor)| {
+            nn::mse(
+                &xi.conv_transpose2d(&ki, [2, 2], [(1, 1), (1, 1)], [1, 1]),
+                &target2,
+            )
+        },
+        &(x2.clone(), ct2.kernel.clone()),
+    );
+    let mut k2p = ct2.kernel.to_vec_f32()?;
+    let mut k2m = k2p.clone();
+    k2p[0] += eps;
+    k2m[0] -= eps;
+    let num_dk2 = (nn::mse(
+        &x2.conv_transpose2d(
+            &Tensor::from_f32(&k2p, &ct2.kernel.shape()),
+            [2, 2],
+            [(1, 1), (1, 1)],
+            [1, 1],
+        ),
+        &target2,
+    )
+    .item()?
+        - nn::mse(
+            &x2.conv_transpose2d(
+                &Tensor::from_f32(&k2m, &ct2.kernel.shape()),
+                [2, 2],
+                [(1, 1), (1, 1)],
+                [1, 1],
+            ),
+            &target2,
+        )
+        .item()?)
+        / (2.0 * eps);
+    assert!((dk2.to_vec_f32()?[0] - num_dk2).abs() < 1e-3);
+    assert_eq!(dx2.shape(), x2.shape());
+
+    // 3. max_pool1d & avg_pool1d + gradients
+    let seq = Tensor::from_f32(&[1.0, 4.0, 2.0, 8.0, 3.0, 5.0], &[1, 6, 1]);
+    assert_close(
+        &seq.max_pool1d(2, 2, (0, 0)).to_vec_f32()?,
+        &[4.0, 8.0, 5.0],
+        1e-6,
+    );
+    assert_close(
+        &seq.avg_pool1d(2, 2, (0, 0)).to_vec_f32()?,
+        &[2.5, 5.0, 4.0],
+        1e-6,
+    );
+    let g_avg = grad(|t: Tensor| t.avg_pool1d(2, 2, (0, 0)).sum(), &seq).to_vec_f32()?;
+    assert_close(&g_avg, &[0.5; 6], 1e-6);
+
+    // 4. adaptive_avg_pool2d (global 1x1, divisible 2x2, and non-divisible 5x5 -> 3x3)
+    let img4 = Tensor::randn(&[2, 4, 4, 3]);
+    let gap = img4.adaptive_avg_pool2d(1, 1);
+    assert_eq!(gap.shape(), vec![2, 1, 1, 3]);
+    assert_close(
+        &gap.reshape(&[2, 3]).to_vec_f32()?,
+        &img4.mean_axes(&[1, 2]).to_vec_f32()?,
+        1e-5,
+    );
+    let img5 = Tensor::from_f32(
+        &(1..=25).map(|v| v as f32).collect::<Vec<_>>(),
+        &[1, 5, 5, 1],
+    );
+    let adap3 = img5.adaptive_avg_pool2d(3, 3);
+    assert_eq!(adap3.shape(), vec![1, 3, 3, 1]);
+    assert!((adap3.to_vec_f32()?[0] - 4.0).abs() < 1e-5); // mean([1,2,6,7]) = 4.0
+
+    // 5. upsample_nearest + gradient
+    let small = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 2, 2, 1]);
+    let up = small.upsample_nearest(4, 4);
+    assert_eq!(up.shape(), vec![1, 4, 4, 1]);
+    assert_close(
+        &up.to_vec_f32()?,
+        &[
+            1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 3.0, 3.0, 4.0, 4.0,
+        ],
+        1e-6,
+    );
+    let g_up = grad(|t: Tensor| t.upsample_nearest(4, 4).sum(), &small).to_vec_f32()?;
+    assert_close(&g_up, &[4.0, 4.0, 4.0, 4.0], 1e-6);
+    Ok(())
+}

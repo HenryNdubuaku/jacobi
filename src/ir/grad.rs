@@ -626,10 +626,131 @@ impl Graph {
                 rhs_dilation,
                 feature_group_count,
             } => {
-                if lhs_dilation.iter().any(|&d| d != 1) || rhs_dilation.iter().any(|&d| d != 1) {
+                if rhs_dilation.iter().any(|&d| d != 1) {
                     return Err(Error::msg(
-                        "differentiating through dilated convolution isn't supported yet",
+                        "differentiating through rhs-dilated convolution isn't supported yet",
                     ));
+                }
+                if lhs_dilation.iter().any(|&d| d != 1) {
+                    // Transposed convolution VJP: forward had stride=1, lhs_dilation=D, pad=(p_lo, p_hi).
+                    if stride.iter().any(|&s| s != 1) || *feature_group_count != 1 {
+                        return Err(Error::msg(
+                            "differentiating through strided or grouped lhs-dilated convolution isn't supported yet",
+                        ));
+                    }
+                    let d = stride.len();
+                    let (x, k) = (&ins[0], &ins[1]);
+                    let ci = k.shape[d];
+                    let co = k.shape[d + 1];
+                    let b = x.shape[0];
+                    let g_in = if g.dtype != k.dtype {
+                        self.convert(g, k.dtype)
+                    } else {
+                        g.clone()
+                    };
+                    let bwd_out_dtype = g.dtype;
+
+                    let mut bwd_pad = Vec::with_capacity(d);
+                    for (i, &(p_lo, p_hi)) in pad.iter().enumerate().take(d) {
+                        let k_sz = k.shape[i] as i64;
+                        bwd_pad.push((k_sz - 1 - p_lo, k_sz - 1 - p_hi));
+                    }
+
+                    // 1) dx: strided conv(g, rev_spatial(transpose_ch(k)), stride=lhs_dilation, pad=bwd_pad)
+                    let spatial_axes: Vec<usize> = (0..d).collect();
+                    let k_rev = self.emit(
+                        OpKind::Reverse(spatial_axes.clone()),
+                        vec![k.id],
+                        k.shape.clone(),
+                        k.dtype,
+                    );
+                    let mut perm: Vec<usize> = (0..d).collect();
+                    perm.push(d + 1);
+                    perm.push(d);
+                    let mut k_bwd_shape: Vec<usize> = k.shape[..d].to_vec();
+                    k_bwd_shape.push(co);
+                    k_bwd_shape.push(ci);
+                    let k_bwd = self.emit(
+                        OpKind::Transpose(perm),
+                        vec![k_rev.id],
+                        k_bwd_shape,
+                        k.dtype,
+                    );
+                    let dx_raw = self.emit(
+                        OpKind::Conv {
+                            stride: lhs_dilation.clone(),
+                            pad: bwd_pad.clone(),
+                            lhs_dilation: vec![1; d],
+                            rhs_dilation: vec![1; d],
+                            feature_group_count: 1,
+                        },
+                        vec![g_in.id, k_bwd.id],
+                        x.shape.clone(),
+                        bwd_out_dtype,
+                    );
+                    let dx = if dx_raw.dtype != x.dtype {
+                        self.convert(&dx_raw, x.dtype)
+                    } else {
+                        dx_raw
+                    };
+
+                    // 2) dk: conv(g_t [C_out, S_y..., B], x_t [S_x..., B, C_in], rhs_dilation=lhs_dilation, pad=bwd_pad)
+                    //    -> [C_out, K..., C_in] -> transpose [K..., C_in, C_out] -> reverse spatial axes
+                    let mut gt_perm = vec![d + 1];
+                    gt_perm.extend(1..=d);
+                    gt_perm.push(0);
+                    let mut gt_shape = vec![co];
+                    gt_shape.extend_from_slice(&g_in.shape[1..=d]);
+                    gt_shape.push(b);
+                    let gt = self.emit(
+                        OpKind::Transpose(gt_perm),
+                        vec![g_in.id],
+                        gt_shape,
+                        g_in.dtype,
+                    );
+                    let mut xt_perm: Vec<usize> = (1..=d).collect();
+                    xt_perm.push(0);
+                    xt_perm.push(d + 1);
+                    let mut xt_shape: Vec<usize> = x.shape[1..=d].to_vec();
+                    xt_shape.push(b);
+                    xt_shape.push(ci);
+                    let xt = self.emit(OpKind::Transpose(xt_perm), vec![x.id], xt_shape, x.dtype);
+                    let mut dk_rev_t_shape = vec![co];
+                    dk_rev_t_shape.extend_from_slice(&k.shape[..d]);
+                    dk_rev_t_shape.push(ci);
+                    let dk_rev_t = self.emit(
+                        OpKind::Conv {
+                            stride: vec![1; d],
+                            pad: bwd_pad,
+                            lhs_dilation: vec![1; d],
+                            rhs_dilation: lhs_dilation.clone(),
+                            feature_group_count: 1,
+                        },
+                        vec![gt.id, xt.id],
+                        dk_rev_t_shape,
+                        bwd_out_dtype,
+                    );
+                    let mut dk_perm: Vec<usize> = (1..=d).collect();
+                    dk_perm.push(d + 1);
+                    dk_perm.push(0);
+                    let dk_rev = self.emit(
+                        OpKind::Transpose(dk_perm),
+                        vec![dk_rev_t.id],
+                        k.shape.clone(),
+                        bwd_out_dtype,
+                    );
+                    let dk_raw = self.emit(
+                        OpKind::Reverse(spatial_axes),
+                        vec![dk_rev.id],
+                        k.shape.clone(),
+                        bwd_out_dtype,
+                    );
+                    let dk = if dk_raw.dtype != k.dtype {
+                        self.convert(&dk_raw, k.dtype)
+                    } else {
+                        dk_raw
+                    };
+                    return Ok(vec![(x.id, dx), (k.id, dk)]);
                 }
                 let d = stride.len();
                 let groups = *feature_group_count;

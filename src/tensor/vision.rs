@@ -57,6 +57,161 @@ impl Tensor {
         self.conv_nd(kernel, &stride, &pad, groups)
     }
 
+    /// 1D transposed convolution on `[L, C_in]` or `[B, L, C_in]` with kernel `[KL, C_in, C_out]`.
+    pub fn conv_transpose1d(
+        &self,
+        kernel: &Tensor,
+        stride: usize,
+        pad: (i64, i64),
+        output_pad: usize,
+    ) -> Self {
+        self.conv_transpose_nd(kernel, &[stride], &[pad], &[output_pad])
+    }
+
+    /// 2D transposed convolution on `[H, W, C_in]` or `[B, H, W, C_in]` with kernel `[KH, KW, C_in, C_out]`.
+    pub fn conv_transpose2d(
+        &self,
+        kernel: &Tensor,
+        stride: [usize; 2],
+        pad: [(i64, i64); 2],
+        output_pad: [usize; 2],
+    ) -> Self {
+        self.conv_transpose_nd(kernel, &stride, &pad, &output_pad)
+    }
+
+    fn conv_transpose_nd(
+        &self,
+        kernel: &Tensor,
+        stride: &[usize],
+        pad: &[(i64, i64)],
+        output_pad: &[usize],
+    ) -> Self {
+        let eng = match find_engine(&[self, kernel]) {
+            Ok(e) => e,
+            Err(e) => return Self::from_error(e),
+        };
+        trace_or_eager(eng.as_ref(), |tr| {
+            let d = stride.len();
+            let x = tr.lift(self)?;
+            let k = tr.lift(kernel)?;
+            if stride.contains(&0) {
+                return Err(Error::msg("conv_transpose stride must be positive"));
+            }
+            if k.bdims != 0 || k.val.shape.len() != d + 2 {
+                return Err(Error::msg(format!(
+                    "conv_transpose{}d kernel must have rank {}, got {:?}",
+                    d,
+                    d + 2,
+                    k.val.shape
+                )));
+            }
+            let per = per_shape(&x);
+            let (has_explicit_batch, b, spatial_in, ci) = if x.bdims == 0 && per.len() == d + 1 {
+                (false, 1, per[..d].to_vec(), per[d])
+            } else if x.bdims == 0 && per.len() == d + 2 {
+                (true, per[0], per[1..=d].to_vec(), per[d + 1])
+            } else if x.bdims == 1 && per.len() == d + 1 {
+                (true, x.val.shape[0], per[..d].to_vec(), per[d])
+            } else {
+                return Err(Error::msg(format!(
+                    "conv_transpose{}d expects rank {} or {}, got {:?} (bdims={})",
+                    d,
+                    d + 1,
+                    d + 2,
+                    per,
+                    x.bdims
+                )));
+            };
+            let kci = k.val.shape[d];
+            let co = k.val.shape[d + 1];
+            if ci != kci {
+                return Err(Error::msg(format!(
+                    "conv_transpose{}d channel mismatch: input has {}, kernel expects {}",
+                    d, ci, kci
+                )));
+            }
+
+            let mut spatial_out = Vec::with_capacity(d);
+            let mut conv_pad = Vec::with_capacity(d);
+            for i in 0..d {
+                let k_sz = k.val.shape[i] as i64;
+                let s = stride[i] as i64;
+                let op = output_pad[i] as i64;
+                let out_dim = (spatial_in[i] as i64 - 1) * s - pad[i].0 - pad[i].1 + k_sz + op;
+                if out_dim <= 0 {
+                    return Err(Error::msg(format!(
+                        "conv_transpose{}d produces non-positive output dim {} on axis {}",
+                        d, out_dim, i
+                    )));
+                }
+                spatial_out.push(out_dim as usize);
+                conv_pad.push((k_sz - 1 - pad[i].0, k_sz - 1 - pad[i].1 + op));
+            }
+
+            let x_batched = if has_explicit_batch {
+                x.val.clone()
+            } else {
+                let mut lifted_shape = vec![1];
+                lifted_shape.extend_from_slice(&spatial_in);
+                lifted_shape.push(ci);
+                tr.graph.reshape(&x.val, lifted_shape)
+            };
+
+            // Flip spatial axes of kernel so transposed conv matches PyTorch ConvTranspose semantics.
+            let spatial_axes: Vec<usize> = (0..d).collect();
+            let k_rev = tr.graph.emit(
+                OpKind::Reverse(spatial_axes),
+                vec![k.val.id],
+                k.val.shape.clone(),
+                k.val.dtype,
+            );
+
+            let (lhs_val, rhs_val, out_dtype) =
+                if x_batched.dtype == Dtype::F32 && k_rev.dtype == Dtype::F32 {
+                    if let Some(low) = crate::ir::trace::active_autocast() {
+                        if matches!(low, Dtype::BF16 | Dtype::F16) {
+                            (
+                                tr.graph.convert(&x_batched, low),
+                                tr.graph.convert(&k_rev, low),
+                                Dtype::F32,
+                            )
+                        } else {
+                            (x_batched, k_rev, Dtype::F32)
+                        }
+                    } else {
+                        (x_batched, k_rev, Dtype::F32)
+                    }
+                } else {
+                    (x_batched, k_rev, x.val.dtype)
+                };
+
+            let op = OpKind::Conv {
+                stride: vec![1; d],
+                pad: conv_pad,
+                lhs_dilation: stride.to_vec(),
+                rhs_dilation: vec![1; d],
+                feature_group_count: 1,
+            };
+            let mut batch_out_shape = vec![b];
+            batch_out_shape.extend_from_slice(&spatial_out);
+            batch_out_shape.push(co);
+            let val = tr
+                .graph
+                .emit(op, vec![lhs_val.id, rhs_val.id], batch_out_shape, out_dtype);
+            if has_explicit_batch {
+                Ok(BVal {
+                    val,
+                    bdims: x.bdims,
+                })
+            } else {
+                let mut unbatched = spatial_out;
+                unbatched.push(co);
+                let val = tr.graph.reshape(&val, unbatched);
+                Ok(BVal { val, bdims: 0 })
+            }
+        })
+    }
+
     fn conv_nd(
         &self,
         kernel: &Tensor,
@@ -181,12 +336,139 @@ impl Tensor {
         })
     }
 
+    /// 1D max pooling on `[L, C]` or `[B, L, C]`. Differentiable and `vmap`-safe.
+    pub fn max_pool1d(&self, window: usize, stride: usize, pad: (i64, i64)) -> Self {
+        self.pool1d_via_2d(true, window, stride, pad)
+    }
+
+    /// 1D average pooling on `[L, C]` or `[B, L, C]`. Differentiable and `vmap`-safe.
+    pub fn avg_pool1d(&self, window: usize, stride: usize, pad: (i64, i64)) -> Self {
+        self.pool1d_via_2d(false, window, stride, pad)
+    }
+
+    fn pool1d_via_2d(&self, is_max: bool, window: usize, stride: usize, pad: (i64, i64)) -> Self {
+        let shape = self.shape();
+        let (x4, w_axis) = match shape.as_slice() {
+            [l, c] => (self.reshape(&[*l, 1, *c]), 1usize),
+            [b, l, c] => (self.reshape(&[*b, *l, 1, *c]), 2usize),
+            _ => {
+                return Self::from_error(Error::msg(format!(
+                    "pool1d expects [L, C] or [B, L, C], got {:?}",
+                    shape
+                )));
+            }
+        };
+        let pooled = if is_max {
+            x4.max_pool2d([window, 1], [stride, 1], [pad, (0, 0)])
+        } else {
+            x4.avg_pool2d([window, 1], [stride, 1], [pad, (0, 0)])
+        };
+        pooled.squeeze(w_axis)
+    }
+
     pub fn max_pool2d(&self, window: [usize; 2], stride: [usize; 2], pad: [(i64, i64); 2]) -> Self {
         self.pool2d("maximum", f64::NEG_INFINITY, window, stride, pad, false)
     }
 
     pub fn avg_pool2d(&self, window: [usize; 2], stride: [usize; 2], pad: [(i64, i64); 2]) -> Self {
         self.pool2d("add", 0.0, window, stride, pad, true)
+    }
+
+    /// Adaptive 2D average pooling on `[H, W, C]` or `[B, H, W, C]` to target spatial size `(out_h, out_w)`.
+    pub fn adaptive_avg_pool2d(&self, out_h: usize, out_w: usize) -> Self {
+        if out_h == 0 || out_w == 0 {
+            return Self::from_error(Error::msg(
+                "adaptive_avg_pool2d output dims must be positive",
+            ));
+        }
+        let shape = self.shape();
+        let (has_batch, b, ih, iw, c) = match shape.as_slice() {
+            [h, w, c] => (false, 1, *h, *w, *c),
+            [b, h, w, c] => (true, *b, *h, *w, *c),
+            _ => {
+                return Self::from_error(Error::msg(format!(
+                    "adaptive_avg_pool2d expects [H, W, C] or [B, H, W, C], got {:?}",
+                    shape
+                )));
+            }
+        };
+        if out_h == 1 && out_w == 1 {
+            let x4 = if has_batch {
+                self.clone()
+            } else {
+                self.reshape(&[1, ih, iw, c])
+            };
+            let pooled = x4.mean_axes(&[1, 2]).reshape(&[b, 1, 1, c]);
+            return if has_batch {
+                pooled
+            } else {
+                pooled.reshape(&[1, 1, c])
+            };
+        }
+        if ih % out_h == 0 && iw % out_w == 0 {
+            let kh = ih / out_h;
+            let kw = iw / out_w;
+            return self.avg_pool2d([kh, kw], [kh, kw], [(0, 0), (0, 0)]);
+        }
+        // General adaptive average pooling via separable bin-averaging matrices.
+        let dtype = self.dtype();
+        let rw = adaptive_avg_matrix(out_h, ih, dtype);
+        let cw = adaptive_avg_matrix(out_w, iw, dtype);
+        let x4 = if has_batch {
+            self.clone()
+        } else {
+            self.reshape(&[1, ih, iw, c])
+        };
+        // [B, ih, iw*C] -> [B, out_h, iw, C]
+        let a = rw
+            .matmul(&x4.reshape(&[b, ih, iw * c]))
+            .reshape(&[b, out_h, iw, c]);
+        // [B, out_h, iw, C] -> permute [0, 2, 1, 3] -> [B, iw, out_h*C] -> matmul cw -> [B, out_w, out_h, C]
+        let b_out = cw
+            .matmul(&a.permute(&[0, 2, 1, 3]).reshape(&[b, iw, out_h * c]))
+            .reshape(&[b, out_w, out_h, c])
+            .permute(&[0, 2, 1, 3]);
+        if has_batch {
+            b_out
+        } else {
+            b_out.reshape(&[out_h, out_w, c])
+        }
+    }
+
+    /// Nearest-neighbor 2D upsampling / resize on `[H, W]`, `[H, W, C]`, or `[B, H, W, C]`.
+    /// Differentiable via gather/scatter.
+    pub fn upsample_nearest(&self, out_h: usize, out_w: usize) -> Self {
+        if out_h == 0 || out_w == 0 {
+            return Self::from_error(Error::msg("upsample_nearest output dims must be positive"));
+        }
+        let shape = self.shape();
+        let (rank, b, ih, iw, c) = match shape.as_slice() {
+            [h, w] => (2, 1, *h, *w, 1),
+            [h, w, c] => (3, 1, *h, *w, *c),
+            [b, h, w, c] => (4, *b, *h, *w, *c),
+            _ => {
+                return Self::from_error(Error::msg(format!(
+                    "upsample_nearest expects [H, W], [H, W, C], or [B, H, W, C], got {:?}",
+                    shape
+                )));
+            }
+        };
+        let h_idx: Vec<i64> = (0..out_h).map(|i| ((i * ih) / out_h) as i64).collect();
+        let w_idx: Vec<i64> = (0..out_w).map(|j| ((j * iw) / out_w) as i64).collect();
+        let h_t = Tensor::from_i64(&h_idx, &[out_h]);
+        let w_t = Tensor::from_i64(&w_idx, &[out_w]);
+        let x4 = self.reshape(&[b, ih, iw, c]);
+        let y = x4
+            .permute(&[1, 0, 2, 3])
+            .take(&h_t)
+            .permute(&[2, 1, 0, 3])
+            .take(&w_t)
+            .permute(&[1, 2, 0, 3]);
+        match rank {
+            2 => y.reshape(&[out_h, out_w]),
+            3 => y.reshape(&[out_h, out_w, c]),
+            _ => y,
+        }
     }
 
     fn pool2d(
@@ -337,4 +619,22 @@ fn interp_matrix(
         vals[i * in_n + i1] += f;
     }
     graph.emit(OpKind::DenseConst(vals), vec![], vec![out_n, in_n], dtype)
+}
+
+fn adaptive_avg_matrix(out_n: usize, in_n: usize, dtype: Dtype) -> Tensor {
+    let mut vals = vec![0.0f32; out_n * in_n];
+    for i in 0..out_n {
+        let start = (i * in_n) / out_n;
+        let end = ((i + 1) * in_n).div_ceil(out_n).min(in_n);
+        let len = (end - start).max(1) as f32;
+        for j in start..end {
+            vals[i * in_n + j] = 1.0 / len;
+        }
+    }
+    let t = Tensor::from_f32(&vals, &[out_n, in_n]);
+    if dtype != Dtype::F32 {
+        t.to_dtype(dtype)
+    } else {
+        t
+    }
 }
