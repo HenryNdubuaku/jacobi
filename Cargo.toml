@@ -1,0 +1,23 @@
+[workspace]
+members = [".", "crates/jacobi-macros"]
+resolver = "2"
+
+[package]
+name = "jacobi"
+version = "0.1.0"
+edition = "2024"
+description = "A minimalist JAX-style machine learning framework for Rust compiled to CPUs, GPUs, and TPUs via XLA/PJRT"
+license = "Apache-2.0"
+repository = "https://github.com/HenryNdubuaku/jacobi"
+homepage = "https://github.com/HenryNdubuaku/jacobi"
+readme = "README.md"
+keywords = ["machine-learning", "deep-learning", "xla", "pjrt", "autodiff"]
+categories = ["science", "algorithms"]
+exclude = ["assets/*", "benchmark.sh", "todo.md"]
+
+[lib]
+name = "jacobi"
+path = "src/lib.rs"
+
+[dependencies]
+jacobi-macros = { version = "0.1.0", path = "crates/jacobi-macros" }

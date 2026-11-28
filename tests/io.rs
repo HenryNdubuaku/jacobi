@@ -1,0 +1,130 @@
+use std::fs;
+
+use jacobi::io;
+use jacobi::prelude::*;
+
+fn init_cpu() {
+    use_backend(Backend::Cpu).expect("CPU PJRT plugin required");
+}
+
+#[test]
+fn safetensors_module_roundtrip() -> Result<()> {
+    init_cpu();
+    set_seed(7);
+
+    #[module]
+    struct Model {
+        l1: Linear,
+        l2: Linear,
+    }
+
+    let m = Model {
+        l1: Linear::new(3, 4),
+        l2: Linear::new(4, 2),
+    };
+
+    let path = std::env::temp_dir().join("jacobi_test_model.safetensors");
+    m.save(&path)?;
+
+    let map = io::safetensors::load_map(&path)?;
+    assert!(map.contains_key("l1.w"));
+    assert!(map.contains_key("l1.b"));
+    assert!(map.contains_key("l2.w"));
+    assert!(map.contains_key("l2.b"));
+
+    let reloaded = m.load(&path)?;
+    assert_eq!(m.l1.w.to_vec_f32()?, reloaded.l1.w.to_vec_f32()?);
+    assert_eq!(m.l2.b.to_vec_f32()?, reloaded.l2.b.to_vec_f32()?);
+    let _ = fs::remove_file(&path);
+    Ok(())
+}
+
+#[test]
+fn npy_and_csv_roundtrip() -> Result<()> {
+    init_cpu();
+    let t = Tensor::from_f32(&[1.5, 2.5, 3.5, 4.5], &[2, 2]);
+    let npy_path = std::env::temp_dir().join("jacobi_test.npy");
+    io::npy::save_npy(&t, &npy_path)?;
+    let loaded = io::npy::load_npy(&npy_path)?;
+    assert_eq!(loaded.shape(), vec![2, 2]);
+    assert_eq!(loaded.to_vec_f32()?, vec![1.5, 2.5, 3.5, 4.5]);
+    let _ = fs::remove_file(&npy_path);
+
+    let x = Tensor::from_f32(&[1.0, 2.0, 3.0], &[3]);
+    let y = Tensor::from_f32(&[4.0, 5.0, 6.0], &[3]);
+    let csv_path = std::env::temp_dir().join("jacobi_test.csv");
+    io::table::save_csv(&[("x", &x), ("y", &y)], &csv_path)?;
+    let cols = io::table::load_csv(&csv_path)?;
+    assert_eq!(cols["x"].to_vec_f32()?, vec![1.0, 2.0, 3.0]);
+    assert_eq!(cols["y"].to_vec_f32()?, vec![4.0, 5.0, 6.0]);
+    let _ = fs::remove_file(&csv_path);
+    Ok(())
+}
+
+#[test]
+fn png_and_wav_fixtures_and_roundtrip() -> Result<()> {
+    init_cpu();
+    for fixture in ["gradient.png", "gray.png", "filtered.png", "pal.png"] {
+        let img = io::image::load_png(format!("tests/fixtures/{}", fixture))?;
+        assert!(img.ndim() == 2 || img.ndim() == 3);
+    }
+
+    let img = io::image::load_png("tests/fixtures/gradient.png")?;
+    let out_png = std::env::temp_dir().join("jacobi_test_rt.png");
+    io::image::save_png(&img, &out_png)?;
+    let img2 = io::image::load_png(&out_png)?;
+    assert_eq!(img.shape(), img2.shape());
+    let _ = fs::remove_file(&out_png);
+
+    for fixture in ["mono16.wav", "mono24.wav", "stereo8.wav"] {
+        let clip = io::audio::load_wav(format!("tests/fixtures/{}", fixture))?;
+        assert!(clip.sample_rate > 0);
+        assert!(!clip.samples.shape().is_empty());
+    }
+    let clip = io::audio::load_wav("tests/fixtures/mono16.wav")?;
+    let out_wav = std::env::temp_dir().join("jacobi_test_rt.wav");
+    io::audio::save_wav(&clip.samples, clip.sample_rate, &out_wav)?;
+    let clip2 = io::audio::load_wav(&out_wav)?;
+    assert_eq!(clip.sample_rate, clip2.sample_rate);
+    assert_eq!(clip.samples.shape(), clip2.samples.shape());
+    let _ = fs::remove_file(&out_wav);
+    Ok(())
+}
+
+#[test]
+fn bpe_plot_and_mlir_export() -> Result<()> {
+    init_cpu();
+    let tok_path = std::env::temp_dir().join("jacobi_test_tok.json");
+    fs::write(
+        &tok_path,
+        r#"{"model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "Ġ": 2, "aa": 3, "aab": 4, "Ġaab": 5}, "merges": ["a a", "aa b", "Ġ aab"]}, "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false}}"#,
+    )?;
+    let tok = io::text::BpeTokenizer::from_file(&tok_path)?;
+    let ids = tok.encode("aab aab")?;
+    assert_eq!(ids, vec![4, 5]);
+    assert_eq!(tok.decode(&ids)?, "aab aab");
+    let _ = fs::remove_file(&tok_path);
+
+    let x = Tensor::linspace(0.0, 6.28, 16);
+    let y = x.sin();
+    let svg = io::plot::Figure::new()
+        .title("sin(x)")
+        .xlabel("x")
+        .ylabel("y")
+        .plot(&x, &y, Some("sin"))?
+        .render_svg()?;
+    assert!(svg.contains("<svg") && svg.contains("sin(x)"));
+
+    let layer = Linear::new(4, 2);
+    let sample_in = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 4]);
+    let expected = eval(|| layer.forward(&sample_in))?.to_vec_f32()?;
+    let mlir = io::export::trace_export_mlir(&layer, &sample_in, |l, x| l.forward(&x))?;
+    let eng = jacobi::default_engine()?;
+    let exec = eng.compile(&mlir)?;
+    let out = eng.run_host(&exec, &[sample_in.to_host()?])?;
+    let actual = out[0].to_vec_f32();
+    for (a, b) in expected.iter().zip(&actual) {
+        assert!((a - b).abs() < 1e-5, "{} vs {}", a, b);
+    }
+    Ok(())
+}

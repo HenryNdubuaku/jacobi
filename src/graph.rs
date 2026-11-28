@@ -1,0 +1,566 @@
+use std::collections::HashMap;
+
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dtype {
+    F32,
+    F64,
+    BF16,
+    F16,
+    I1,
+    I32,
+    I64,
+    U32,
+}
+
+impl Dtype {
+    pub fn mlir_name(self) -> &'static str {
+        match self {
+            Dtype::F32 => "f32",
+            Dtype::F64 => "f64",
+            Dtype::BF16 => "bf16",
+            Dtype::F16 => "f16",
+            Dtype::I1 => "i1",
+            Dtype::I32 => "i32",
+            Dtype::I64 => "i64",
+            Dtype::U32 => "ui32",
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Dtype::F32 | Dtype::F64 | Dtype::BF16 | Dtype::F16)
+    }
+
+    pub fn is_int(self) -> bool {
+        matches!(self, Dtype::I32 | Dtype::I64 | Dtype::U32)
+    }
+
+    pub fn byte_size(self) -> usize {
+        match self {
+            Dtype::I1 => 1,
+            Dtype::BF16 | Dtype::F16 => 2,
+            Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
+            Dtype::F64 | Dtype::I64 => 8,
+        }
+    }
+}
+
+impl std::fmt::Display for Dtype {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.mlir_name())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Val {
+    pub id: usize,
+    pub shape: Vec<usize>,
+    pub dtype: Dtype,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BVal {
+    pub val: Val,
+    pub bdims: usize,
+}
+
+pub fn per_shape(v: &BVal) -> Vec<usize> {
+    v.val.shape[v.bdims..].to_vec()
+}
+
+/// Standard NumPy/PyTorch broadcasting: aligns trailing dimensions and stretches size-1 dims.
+pub fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+    let n = a.len().max(b.len());
+    let mut out = vec![0; n];
+    for i in 0..n {
+        let da = if i < n - a.len() { 1 } else { a[i - (n - a.len())] };
+        let db = if i < n - b.len() { 1 } else { b[i - (n - b.len())] };
+        if da == db {
+            out[i] = da;
+        } else if da == 1 {
+            out[i] = db;
+        } else if db == 1 {
+            out[i] = da;
+        } else {
+            return Err(Error::msg(format!(
+                "shape mismatch: {:?} vs {:?} cannot broadcast",
+                a, b
+            )));
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub enum OpKind {
+    Input,
+    Iota,
+    Constant(f64),
+    DenseConst(Vec<f64>),
+    Ewise(String),
+    Unary(String),
+    Convert,
+    Broadcast(Vec<usize>),
+    Reshape,
+    Reduce(String, Vec<usize>),
+    Transpose(Vec<usize>),
+    Dot(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>),
+    Compare(String),
+    Select,
+    Sort {
+        axis: usize,
+        num: usize,
+    },
+    Gather(usize),
+    Scatter,
+    Concat(usize),
+    Conv {
+        stride: [usize; 2],
+        pad: [(i64, i64); 2],
+        lhs_dilation: [usize; 2],
+        rhs_dilation: [usize; 2],
+    },
+    Pad {
+        low: Vec<i64>,
+        high: Vec<i64>,
+        interior: Vec<i64>,
+    },
+    ReduceWindow {
+        reducer: String,
+        window: Vec<usize>,
+        stride: Vec<usize>,
+        pad: Vec<(i64, i64)>,
+    },
+    SelectAndScatter {
+        window: Vec<usize>,
+        stride: Vec<usize>,
+        pad: Vec<(i64, i64)>,
+    },
+    Reverse(Vec<usize>),
+    Slice(usize, usize, usize),
+    DynUpdateSlice,
+    IterArg,
+    Proj(usize),
+    Barrier,
+    StopGrad,
+    While {
+        iter_args: Vec<usize>,
+        results: Vec<usize>,
+        body: Vec<usize>,
+        limit: usize,
+        cond: Option<(Vec<usize>, usize)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub kind: OpKind,
+    pub inputs: Vec<usize>,
+    pub shape: Vec<usize>,
+    pub dtype: Dtype,
+}
+
+/// Low-level SSA graph builder with scoped CSE interning.
+#[derive(Debug, Clone)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub claimed: std::collections::HashSet<usize>,
+    pub interned: Vec<HashMap<String, usize>>,
+}
+
+impl Default for Graph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Graph {
+    pub fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            claimed: std::collections::HashSet::new(),
+            interned: vec![HashMap::new()],
+        }
+    }
+
+    pub fn push_scope(&mut self) {
+        self.interned.push(HashMap::new());
+    }
+
+    pub fn pop_scope(&mut self) {
+        self.interned.pop();
+    }
+
+    pub fn val(&self, id: usize) -> Val {
+        let node = &self.nodes[id];
+        Val {
+            id,
+            shape: node.shape.clone(),
+            dtype: node.dtype,
+        }
+    }
+
+    pub fn emit(&mut self, kind: OpKind, inputs: Vec<usize>, shape: Vec<usize>, dtype: Dtype) -> Val {
+        let internable = !matches!(
+            kind,
+            OpKind::Input
+                | OpKind::IterArg
+                | OpKind::Proj(_)
+                | OpKind::Barrier
+                | OpKind::StopGrad
+                | OpKind::While { .. }
+                | OpKind::Sort { .. }
+                | OpKind::DenseConst(_)
+        );
+        if internable {
+            let key = format!("{:?}|{:?}|{:?}|{:?}", kind, inputs, shape, dtype);
+            for frame in self.interned.iter().rev() {
+                if let Some(&id) = frame.get(&key) {
+                    return self.val(id);
+                }
+            }
+            let id = self.nodes.len();
+            self.nodes.push(Node {
+                kind,
+                inputs,
+                shape: shape.clone(),
+                dtype,
+            });
+            self.interned.last_mut().unwrap().insert(key, id);
+            return Val { id, shape, dtype };
+        }
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            kind,
+            inputs,
+            shape: shape.clone(),
+            dtype,
+        });
+        Val { id, shape, dtype }
+    }
+
+    pub fn constant(&mut self, n: f64, dtype: Dtype) -> Val {
+        self.emit(OpKind::Constant(n), vec![], vec![], dtype)
+    }
+
+    pub fn convert(&mut self, v: &Val, dtype: Dtype) -> Val {
+        if v.dtype == dtype {
+            return v.clone();
+        }
+        self.emit(OpKind::Convert, vec![v.id], v.shape.clone(), dtype)
+    }
+
+    pub fn broadcast(&mut self, v: &Val, shape: &[usize]) -> Val {
+        if v.shape == shape {
+            return v.clone();
+        }
+        let offset = shape.len() - v.shape.len();
+        let dims: Vec<usize> = (offset..shape.len()).collect();
+        self.broadcast_along(v, shape, dims)
+    }
+
+    pub fn broadcast_along(&mut self, v: &Val, shape: &[usize], dims: Vec<usize>) -> Val {
+        if v.shape == shape && dims == (0..shape.len()).collect::<Vec<_>>() {
+            return v.clone();
+        }
+        self.emit(OpKind::Broadcast(dims), vec![v.id], shape.to_vec(), v.dtype)
+    }
+
+    pub fn unary(&mut self, name: &str, v: &Val) -> Val {
+        self.emit(
+            OpKind::Unary(name.to_string()),
+            vec![v.id],
+            v.shape.clone(),
+            v.dtype,
+        )
+    }
+
+    pub fn reshape(&mut self, v: &Val, shape: Vec<usize>) -> Val {
+        if v.shape == shape {
+            return v.clone();
+        }
+        self.emit(OpKind::Reshape, vec![v.id], shape, v.dtype)
+    }
+
+    pub fn compare(&mut self, dir: &str, a: &Val, b: &Val) -> Val {
+        self.emit(
+            OpKind::Compare(dir.to_string()),
+            vec![a.id, b.id],
+            a.shape.clone(),
+            Dtype::I1,
+        )
+    }
+
+    pub fn select(&mut self, pred: &Val, on_true: &Val, on_false: &Val) -> Val {
+        self.emit(
+            OpKind::Select,
+            vec![pred.id, on_true.id, on_false.id],
+            on_true.shape.clone(),
+            on_true.dtype,
+        )
+    }
+
+    pub fn zeros(&mut self, shape: &[usize], dtype: Dtype) -> Val {
+        let zero = self.constant(0.0, dtype);
+        if shape.is_empty() {
+            zero
+        } else {
+            self.broadcast(&zero, shape)
+        }
+    }
+
+    pub fn zeros_like(&mut self, v: &Val) -> Val {
+        self.zeros(&v.shape.clone(), v.dtype)
+    }
+
+    pub fn dot(
+        &mut self,
+        a: &Val,
+        b: &Val,
+        lb: Vec<usize>,
+        rb: Vec<usize>,
+        lc: Vec<usize>,
+        rc: Vec<usize>,
+    ) -> Val {
+        let mut shape: Vec<usize> = lb.iter().map(|&i| a.shape[i]).collect();
+        shape.extend(
+            a.shape
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !lb.contains(i) && !lc.contains(i))
+                .map(|(_, &d)| d),
+        );
+        shape.extend(
+            b.shape
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !rb.contains(i) && !rc.contains(i))
+                .map(|(_, &d)| d),
+        );
+        self.emit(OpKind::Dot(lb, rb, lc, rc), vec![a.id, b.id], shape, a.dtype)
+    }
+
+    pub fn reduce(&mut self, reducer: &str, init: f64, v: &Val, axes: &[usize]) -> Val {
+        if axes.is_empty() {
+            return v.clone();
+        }
+        let init = self.constant(init, v.dtype);
+        let out_shape: Vec<usize> = v
+            .shape
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !axes.contains(i))
+            .map(|(_, &d)| d)
+            .collect();
+        self.emit(
+            OpKind::Reduce(reducer.to_string(), axes.to_vec()),
+            vec![v.id, init.id],
+            out_shape,
+            v.dtype,
+        )
+    }
+
+    pub fn reduce_sum(&mut self, v: &Val, axes: &[usize]) -> Val {
+        self.reduce("add", 0.0, v, axes)
+    }
+
+    pub fn iota_along(&mut self, shape: &[usize], dim: usize, dtype: Dtype) -> Val {
+        let idx = self.emit(OpKind::Iota, vec![], vec![shape[dim]], Dtype::I32);
+        let idx = self.convert(&idx, dtype);
+        if shape.len() == 1 {
+            return idx;
+        }
+        self.broadcast_along(&idx, shape, vec![dim])
+    }
+
+    pub fn ewise(&mut self, name: &str, a: Val, b: Val) -> Result<Val> {
+        let (a, b) = if a.dtype == b.dtype {
+            (a, b)
+        } else if a.shape.is_empty() {
+            (self.convert(&a, b.dtype), b)
+        } else if b.shape.is_empty() {
+            let b = self.convert(&b, a.dtype);
+            (a, b)
+        } else {
+            return Err(Error::msg(format!(
+                "dtype mismatch: {} vs {}",
+                a.dtype, b.dtype
+            )));
+        };
+        let target = broadcast_shape(&a.shape, &b.shape)?;
+        let a = self.broadcast(&a, &target);
+        let b = self.broadcast(&b, &target);
+        let dtype = a.dtype;
+        Ok(self.emit(
+            OpKind::Ewise(name.to_string()),
+            vec![a.id, b.id],
+            target,
+            dtype,
+        ))
+    }
+
+    pub fn align(&mut self, v: &BVal, prefix: &[usize], per: &[usize]) -> Val {
+        let mut target = prefix.to_vec();
+        target.extend(per);
+        if v.val.shape == target {
+            return v.val.clone();
+        }
+        let vper = per_shape(v);
+        let offset = per.len() - vper.len();
+        let mut dims: Vec<usize> = (0..v.bdims).collect();
+        dims.extend(prefix.len() + offset..prefix.len() + per.len());
+        self.broadcast_along(&v.val, &target, dims)
+    }
+
+    pub fn batch_prefix(a: &BVal, b: &BVal) -> Vec<usize> {
+        let deep = if a.bdims >= b.bdims { a } else { b };
+        deep.val.shape[..deep.bdims].to_vec()
+    }
+
+    pub fn balign(&mut self, a: BVal, b: BVal) -> Result<(Val, Val, Vec<usize>, Vec<usize>)> {
+        let (a, b) = if a.val.dtype == b.val.dtype {
+            (a, b)
+        } else if per_shape(&a).is_empty() {
+            let av = self.convert(&a.val, b.val.dtype);
+            (BVal { val: av, bdims: a.bdims }, b)
+        } else if per_shape(&b).is_empty() {
+            let bv = self.convert(&b.val, a.val.dtype);
+            (a, BVal { val: bv, bdims: b.bdims })
+        } else {
+            return Err(Error::msg(format!(
+                "dtype mismatch: {} vs {}",
+                a.val.dtype, b.val.dtype
+            )));
+        };
+        let per = broadcast_shape(&per_shape(&a), &per_shape(&b))?;
+        let prefix = Self::batch_prefix(&a, &b);
+        let av = self.align(&a, &prefix, &per);
+        let bv = self.align(&b, &prefix, &per);
+        Ok((av, bv, prefix, per))
+    }
+
+    pub fn bewise(&mut self, name: &str, a: BVal, b: BVal) -> Result<BVal> {
+        if a.val.dtype == Dtype::I1 || b.val.dtype == Dtype::I1 {
+            return Err(Error::msg(format!("arithmetic on booleans: {}", name)));
+        }
+        let (av, bv, prefix, per) = self.balign(a, b)?;
+        let mut shape = prefix.clone();
+        shape.extend(&per);
+        let dtype = av.dtype;
+        let val = self.emit(
+            OpKind::Ewise(name.to_string()),
+            vec![av.id, bv.id],
+            shape,
+            dtype,
+        );
+        Ok(BVal {
+            val,
+            bdims: prefix.len(),
+        })
+    }
+
+    pub fn bcompare(&mut self, dir: &str, a: BVal, b: BVal) -> Result<BVal> {
+        if a.val.dtype == Dtype::I1 || b.val.dtype == Dtype::I1 {
+            return Err(Error::msg("cannot compare booleans"));
+        }
+        let (av, bv, prefix, per) = self.balign(a, b)?;
+        let mut shape = prefix.clone();
+        shape.extend(&per);
+        let val = self.emit(
+            OpKind::Compare(dir.to_string()),
+            vec![av.id, bv.id],
+            shape,
+            Dtype::I1,
+        );
+        Ok(BVal {
+            val,
+            bdims: prefix.len(),
+        })
+    }
+
+    pub fn bunary(&mut self, name: &str, v: &BVal) -> BVal {
+        BVal {
+            val: self.unary(name, &v.val),
+            bdims: v.bdims,
+        }
+    }
+
+    pub fn bmatmul(&mut self, a: BVal, b: BVal) -> Result<BVal> {
+        if a.val.dtype != b.val.dtype {
+            return Err(Error::msg(format!(
+                "matmul dtype mismatch: {} vs {}",
+                a.val.dtype, b.val.dtype
+            )));
+        }
+        let pa = per_shape(&a);
+        let pb = per_shape(&b);
+        if pa.is_empty() || pb.is_empty() {
+            return Err(Error::msg(format!(
+                "matmul needs rank >= 1, got {:?} vs {:?}",
+                pa, pb
+            )));
+        }
+        if pa.len() > 2 || pb.len() > 2 {
+            return self.batched_matmul(a, b, pa, pb);
+        }
+        if pa[pa.len() - 1] != pb[0] {
+            return Err(Error::msg(format!(
+                "matmul contraction mismatch: {:?} vs {:?}",
+                pa, pb
+            )));
+        }
+        if a.bdims == 0 && b.bdims == 0 {
+            let val = self.dot(&a.val, &b.val, vec![], vec![], vec![pa.len() - 1], vec![0]);
+            return Ok(BVal { val, bdims: 0 });
+        }
+        let prefix = Self::batch_prefix(&a, &b);
+        let k = prefix.len();
+        let av = self.align(&a, &prefix, &pa);
+        let bv = self.align(&b, &prefix, &pb);
+        let batch: Vec<usize> = (0..k).collect();
+        let val = self.dot(&av, &bv, batch.clone(), batch, vec![k + pa.len() - 1], vec![k]);
+        Ok(BVal { val, bdims: k })
+    }
+
+    fn batched_matmul(&mut self, a: BVal, b: BVal, pa: Vec<usize>, pb: Vec<usize>) -> Result<BVal> {
+        if pa.len() == 1 || pb.len() == 1 {
+            return Err(Error::msg(format!(
+                "matmul with batch dimensions expects matrices, got {:?} vs {:?}",
+                pa, pb
+            )));
+        }
+        let ba = &pa[..pa.len() - 2];
+        let bb = &pb[..pb.len() - 2];
+        let per_batch = broadcast_shape(ba, bb)?;
+        let core_a = &pa[pa.len() - 2..];
+        let core_b = &pb[pb.len() - 2..];
+        if core_a[1] != core_b[0] {
+            return Err(Error::msg(format!(
+                "matmul contraction mismatch: {:?} vs {:?}",
+                pa, pb
+            )));
+        }
+        let prefix = Self::batch_prefix(&a, &b);
+        let k = prefix.len();
+        let nb = k + per_batch.len();
+        let lift = |g: &mut Graph, v: &BVal, batch_part: &[usize], core: &[usize]| -> Val {
+            let mut target = prefix.clone();
+            target.extend(&per_batch);
+            target.extend(core);
+            let mut dims: Vec<usize> = (0..v.bdims).collect();
+            let batch_offset = per_batch.len() - batch_part.len();
+            dims.extend(k + batch_offset..nb);
+            dims.extend(nb..nb + core.len());
+            g.broadcast_along(&v.val, &target, dims)
+        };
+        let av = lift(self, &a, ba, core_a);
+        let bv = lift(self, &b, bb, core_b);
+        let batch: Vec<usize> = (0..nb).collect();
+        let val = self.dot(&av, &bv, batch.clone(), batch, vec![nb + 1], vec![nb]);
+        Ok(BVal {
+            val,
+            bdims: a.bdims.max(b.bdims),
+        })
+    }
+}

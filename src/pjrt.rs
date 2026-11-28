@@ -1,0 +1,1276 @@
+//! Minimal, zero-dependency FFI bindings to the XLA PJRT C API (ABI v0.113).
+//!
+//! Dynamically loads PJRT plugins (`libpjrt_cpu`, `libpjrt_metal`, `libpjrt_cuda`,
+//! `libpjrt_tpu`, etc.) via `dlopen`/`dlsym` (Unix) or `LoadLibraryA`/`GetProcAddress`
+//! (Windows) without requiring `bindgen`, `libclang`, `protoc`, or external crates.
+
+#![allow(non_camel_case_types, non_snake_case, dead_code)]
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::ptr;
+use std::rc::Rc;
+use std::slice;
+use std::sync::{Mutex, OnceLock};
+
+use crate::error::{Error, Result};
+
+// ---------------------------------------------------------------------------
+// Dynamic library loading (zero external dependencies)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod dl {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    const RTLD_FLAGS: c_int = 0x2 | 0x4; // RTLD_NOW | RTLD_LOCAL
+    #[cfg(not(target_os = "macos"))]
+    const RTLD_FLAGS: c_int = 0x2; // RTLD_NOW | RTLD_LOCAL (0)
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlerror() -> *const c_char;
+    }
+
+    pub unsafe fn open(path: &str) -> Result<*mut c_void> {
+        let cpath = CString::new(path).map_err(|_| Error::msg("plugin path contains null byte"))?;
+        let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_FLAGS) };
+        if handle.is_null() {
+            let err = unsafe { dlerror() };
+            let msg = if err.is_null() {
+                "dlopen failed".to_string()
+            } else {
+                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+            };
+            return Err(Error::msg(msg));
+        }
+        Ok(handle)
+    }
+
+    pub unsafe fn symbol(handle: *mut c_void, name: &[u8]) -> Result<*mut c_void> {
+        let sym = unsafe { dlsym(handle, name.as_ptr() as *const c_char) };
+        if sym.is_null() {
+            let err = unsafe { dlerror() };
+            let msg = if err.is_null() {
+                "symbol not found".to_string()
+            } else {
+                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+            };
+            return Err(Error::msg(msg));
+        }
+        Ok(sym)
+    }
+}
+
+#[cfg(windows)]
+mod dl {
+    use super::*;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(lpLibFileName: *const c_char) -> *mut c_void;
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *mut c_void;
+    }
+
+    pub unsafe fn open(path: &str) -> Result<*mut c_void> {
+        let cpath = CString::new(path).map_err(|_| Error::msg("plugin path contains null byte"))?;
+        let handle = unsafe { LoadLibraryA(cpath.as_ptr()) };
+        if handle.is_null() {
+            return Err(Error::msg(format!("LoadLibraryA failed for {}", path)));
+        }
+        Ok(handle)
+    }
+
+    pub unsafe fn symbol(handle: *mut c_void, name: &[u8]) -> Result<*mut c_void> {
+        let sym = unsafe { GetProcAddress(handle, name.as_ptr() as *const c_char) };
+        if sym.is_null() {
+            return Err(Error::msg("GetProcAddress failed"));
+        }
+        Ok(sym)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PJRT C API v0.113 raw types and struct sizes
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct PJRT_Extension_Base {
+    struct_size: usize,
+    type_: c_uint,
+    next: *mut PJRT_Extension_Base,
+}
+
+#[repr(C)]
+struct PJRT_Error {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_Event {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_Client {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_Device {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_Memory {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_Executable {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_LoadedExecutable {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_SerializedExecutable {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_Buffer {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_Buffer_MemoryLayout {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_NamedValue {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_ExecuteContext {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_SendCallbackInfo {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct PJRT_RecvCallbackInfo {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PJRT_Api_Version {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    major_version: c_int,
+    minor_version: c_int,
+}
+
+#[repr(C)]
+struct PJRT_Plugin_Initialize_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+}
+
+#[repr(C)]
+struct PJRT_Error_Destroy_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    error: *mut PJRT_Error,
+}
+
+#[repr(C)]
+struct PJRT_Error_Message_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    error: *const PJRT_Error,
+    message: *const c_char,
+    message_size: usize,
+}
+
+#[repr(C)]
+struct PJRT_Event_Destroy_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    event: *mut PJRT_Event,
+}
+
+#[repr(C)]
+struct PJRT_Event_Error_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    event: *mut PJRT_Event,
+}
+
+#[repr(C)]
+struct PJRT_Event_Await_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    event: *mut PJRT_Event,
+}
+
+#[repr(C)]
+struct PJRT_Client_Create_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    create_options: *const PJRT_NamedValue,
+    num_options: usize,
+    kv_get_callback: *const c_void,
+    kv_get_user_arg: *mut c_void,
+    kv_put_callback: *const c_void,
+    kv_put_user_arg: *mut c_void,
+    client: *mut PJRT_Client,
+    kv_try_get_callback: *const c_void,
+    kv_try_get_user_arg: *mut c_void,
+}
+
+#[repr(C)]
+struct PJRT_Client_Destroy_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    client: *mut PJRT_Client,
+}
+
+#[repr(C)]
+struct PJRT_Client_AddressableDevices_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    client: *mut PJRT_Client,
+    addressable_devices: *const *mut PJRT_Device,
+    num_addressable_devices: usize,
+}
+
+#[repr(C)]
+struct PJRT_Program {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    code: *mut c_char,
+    code_size: usize,
+    format: *const c_char,
+    format_size: usize,
+}
+
+#[repr(C)]
+struct PJRT_Client_Compile_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    client: *mut PJRT_Client,
+    program: *const PJRT_Program,
+    compile_options: *const c_char,
+    compile_options_size: usize,
+    executable: *mut PJRT_LoadedExecutable,
+}
+
+#[repr(C)]
+struct PJRT_Client_BufferFromHostBuffer_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    client: *mut PJRT_Client,
+    data: *const c_void,
+    type_: c_uint,
+    dims: *const i64,
+    num_dims: usize,
+    byte_strides: *const i64,
+    num_byte_strides: usize,
+    host_buffer_semantics: c_uint,
+    device: *mut PJRT_Device,
+    memory: *mut PJRT_Memory,
+    device_layout: *mut PJRT_Buffer_MemoryLayout,
+    done_with_host_buffer: *mut PJRT_Event,
+    buffer: *mut PJRT_Buffer,
+}
+
+#[repr(C)]
+struct PJRT_Executable_Destroy_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    executable: *mut PJRT_Executable,
+}
+
+#[repr(C)]
+struct PJRT_Executable_NumOutputs_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    executable: *mut PJRT_Executable,
+    num_outputs: usize,
+}
+
+#[repr(C)]
+struct PJRT_Executable_Serialize_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    executable: *const PJRT_Executable,
+    serialized_bytes: *const c_char,
+    serialized_bytes_size: usize,
+    serialized_executable: *mut PJRT_SerializedExecutable,
+    serialized_executable_deleter: Option<unsafe extern "C" fn(*mut PJRT_SerializedExecutable)>,
+}
+
+#[repr(C)]
+struct PJRT_Executable_DeserializeAndLoad_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    client: *mut PJRT_Client,
+    serialized_executable: *const c_char,
+    serialized_executable_size: usize,
+    loaded_executable: *mut PJRT_LoadedExecutable,
+    overridden_serialized_compile_options: *const c_char,
+    overridden_serialized_compile_options_size: usize,
+}
+
+#[repr(C)]
+struct PJRT_LoadedExecutable_Destroy_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    executable: *mut PJRT_LoadedExecutable,
+}
+
+#[repr(C)]
+struct PJRT_LoadedExecutable_GetExecutable_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    loaded_executable: *mut PJRT_LoadedExecutable,
+    executable: *mut PJRT_Executable,
+}
+
+#[repr(C)]
+struct PJRT_ExecuteOptions {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    send_callbacks: *mut *mut PJRT_SendCallbackInfo,
+    recv_callbacks: *mut *mut PJRT_RecvCallbackInfo,
+    num_send_ops: usize,
+    num_recv_ops: usize,
+    launch_id: c_int,
+    non_donatable_input_indices: *const i64,
+    num_non_donatable_input_indices: usize,
+    context: *mut PJRT_ExecuteContext,
+    call_location: *const c_char,
+    num_tasks: usize,
+    task_ids: *mut c_int,
+    incarnation_ids: *mut i64,
+}
+
+#[repr(C)]
+struct PJRT_LoadedExecutable_Execute_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    executable: *mut PJRT_LoadedExecutable,
+    options: *mut PJRT_ExecuteOptions,
+    argument_lists: *const *const *mut PJRT_Buffer,
+    num_devices: usize,
+    num_args: usize,
+    output_lists: *const *mut *mut PJRT_Buffer,
+    device_complete_events: *mut *mut PJRT_Event,
+    execute_device: *mut PJRT_Device,
+}
+
+#[repr(C)]
+struct PJRT_Buffer_Destroy_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    buffer: *mut PJRT_Buffer,
+}
+
+#[repr(C)]
+struct PJRT_Buffer_ElementType_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    buffer: *mut PJRT_Buffer,
+    type_: c_uint,
+}
+
+#[repr(C)]
+struct PJRT_Buffer_Dimensions_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    buffer: *mut PJRT_Buffer,
+    dims: *const i64,
+    num_dims: usize,
+}
+
+#[repr(C)]
+struct PJRT_Buffer_Device_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    buffer: *mut PJRT_Buffer,
+    device: *mut PJRT_Device,
+}
+
+#[repr(C)]
+struct PJRT_Buffer_CopyToDevice_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    buffer: *mut PJRT_Buffer,
+    dst_device: *mut PJRT_Device,
+    dst_buffer: *mut PJRT_Buffer,
+}
+
+#[repr(C)]
+struct PJRT_Buffer_ToHostBuffer_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    src: *mut PJRT_Buffer,
+    host_layout: *mut PJRT_Buffer_MemoryLayout,
+    dst: *mut c_void,
+    dst_size: usize,
+    event: *mut PJRT_Event,
+}
+
+#[repr(C)]
+struct PJRT_Buffer_ReadyEvent_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    buffer: *mut PJRT_Buffer,
+    event: *mut PJRT_Event,
+}
+
+/// Prefix of `PJRT_Api` up through `PJRT_Buffer_ReadyEvent` (stable across all PJRT 0.x versions).
+/// Never copied by value — accessed only via `*const PJRT_Api` returned by `GetPjrtApi()`.
+#[repr(C)]
+struct PJRT_Api {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    pjrt_api_version: PJRT_Api_Version,
+    PJRT_Error_Destroy: Option<unsafe extern "C" fn(*mut PJRT_Error_Destroy_Args)>,
+    PJRT_Error_Message: Option<unsafe extern "C" fn(*mut PJRT_Error_Message_Args)>,
+    _error_get_code: *const c_void,
+    PJRT_Plugin_Initialize:
+        Option<unsafe extern "C" fn(*mut PJRT_Plugin_Initialize_Args) -> *mut PJRT_Error>,
+    _plugin_attributes: *const c_void,
+    PJRT_Event_Destroy:
+        Option<unsafe extern "C" fn(*mut PJRT_Event_Destroy_Args) -> *mut PJRT_Error>,
+    _event_is_ready: *const c_void,
+    PJRT_Event_Error: Option<unsafe extern "C" fn(*mut PJRT_Event_Error_Args) -> *mut PJRT_Error>,
+    PJRT_Event_Await: Option<unsafe extern "C" fn(*mut PJRT_Event_Await_Args) -> *mut PJRT_Error>,
+    _event_on_ready: *const c_void,
+    PJRT_Client_Create:
+        Option<unsafe extern "C" fn(*mut PJRT_Client_Create_Args) -> *mut PJRT_Error>,
+    PJRT_Client_Destroy:
+        Option<unsafe extern "C" fn(*mut PJRT_Client_Destroy_Args) -> *mut PJRT_Error>,
+    _client_platform_name: *const c_void,
+    _client_process_index: *const c_void,
+    _client_platform_version: *const c_void,
+    _client_devices: *const c_void,
+    PJRT_Client_AddressableDevices:
+        Option<unsafe extern "C" fn(*mut PJRT_Client_AddressableDevices_Args) -> *mut PJRT_Error>,
+    _client_lookup_device: *const c_void,
+    _client_lookup_addressable_device: *const c_void,
+    _client_addressable_memories: *const c_void,
+    PJRT_Client_Compile:
+        Option<unsafe extern "C" fn(*mut PJRT_Client_Compile_Args) -> *mut PJRT_Error>,
+    _client_default_device_assignment: *const c_void,
+    PJRT_Client_BufferFromHostBuffer:
+        Option<unsafe extern "C" fn(*mut PJRT_Client_BufferFromHostBuffer_Args) -> *mut PJRT_Error>,
+    _device_description_id: *const c_void,
+    _device_description_process_index: *const c_void,
+    _device_description_attributes: *const c_void,
+    _device_description_kind: *const c_void,
+    _device_description_debug_string: *const c_void,
+    _device_description_to_string: *const c_void,
+    _device_get_description: *const c_void,
+    _device_is_addressable: *const c_void,
+    _device_local_hardware_id: *const c_void,
+    _device_addressable_memories: *const c_void,
+    _device_default_memory: *const c_void,
+    _device_memory_stats: *const c_void,
+    _memory_id: *const c_void,
+    _memory_kind: *const c_void,
+    _memory_debug_string: *const c_void,
+    _memory_to_string: *const c_void,
+    _memory_addressable_by_devices: *const c_void,
+    PJRT_Executable_Destroy:
+        Option<unsafe extern "C" fn(*mut PJRT_Executable_Destroy_Args) -> *mut PJRT_Error>,
+    _executable_name: *const c_void,
+    _executable_num_replicas: *const c_void,
+    _executable_num_partitions: *const c_void,
+    PJRT_Executable_NumOutputs:
+        Option<unsafe extern "C" fn(*mut PJRT_Executable_NumOutputs_Args) -> *mut PJRT_Error>,
+    _executable_size_of_generated_code: *const c_void,
+    _executable_get_cost_analysis: *const c_void,
+    _executable_output_memory_kinds: *const c_void,
+    _executable_optimized_program: *const c_void,
+    PJRT_Executable_Serialize:
+        Option<unsafe extern "C" fn(*mut PJRT_Executable_Serialize_Args) -> *mut PJRT_Error>,
+    PJRT_LoadedExecutable_Destroy:
+        Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Destroy_Args) -> *mut PJRT_Error>,
+    PJRT_LoadedExecutable_GetExecutable: Option<
+        unsafe extern "C" fn(*mut PJRT_LoadedExecutable_GetExecutable_Args) -> *mut PJRT_Error,
+    >,
+    _loaded_executable_addressable_devices: *const c_void,
+    _loaded_executable_delete: *const c_void,
+    _loaded_executable_is_deleted: *const c_void,
+    PJRT_LoadedExecutable_Execute:
+        Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Execute_Args) -> *mut PJRT_Error>,
+    PJRT_Executable_DeserializeAndLoad: Option<
+        unsafe extern "C" fn(*mut PJRT_Executable_DeserializeAndLoad_Args) -> *mut PJRT_Error,
+    >,
+    _loaded_executable_fingerprint: *const c_void,
+    PJRT_Buffer_Destroy:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_Destroy_Args) -> *mut PJRT_Error>,
+    PJRT_Buffer_ElementType:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_ElementType_Args) -> *mut PJRT_Error>,
+    PJRT_Buffer_Dimensions:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_Dimensions_Args) -> *mut PJRT_Error>,
+    _buffer_unpadded_dimensions: *const c_void,
+    _buffer_dynamic_dimension_indices: *const c_void,
+    _buffer_get_memory_layout: *const c_void,
+    _buffer_on_device_size: *const c_void,
+    PJRT_Buffer_Device:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_Device_Args) -> *mut PJRT_Error>,
+    _buffer_memory: *const c_void,
+    _buffer_delete: *const c_void,
+    _buffer_is_deleted: *const c_void,
+    PJRT_Buffer_CopyToDevice:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_CopyToDevice_Args) -> *mut PJRT_Error>,
+    PJRT_Buffer_ToHostBuffer:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_ToHostBuffer_Args) -> *mut PJRT_Error>,
+    _buffer_is_on_cpu: *const c_void,
+    PJRT_Buffer_ReadyEvent:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_ReadyEvent_Args) -> *mut PJRT_Error>,
+}
+
+/// Exact PJRT `STRUCT_SIZE` without trailing padding (`offset_of!(T, last) + size_of(last)`).
+const PJRT_BUFFER_ELEMENT_TYPE_ARGS_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_Buffer_ElementType_Args, type_) + std::mem::size_of::<c_uint>();
+
+/// `PJRT_HostBufferSemantics::kImmutableUntilTransferCompletes`
+const HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES: c_uint = 1;
+
+/// Pre-encoded `xla.CompileOptionsProto` with `executable_build_options`:
+/// `device_ordinal = -1`, `num_replicas = 1`, `num_partitions = 1`.
+const DEFAULT_COMPILE_OPTIONS: &[u8] = &[
+    0x1a, 0x0f, // field 3 (executable_build_options), length 15
+    0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, // device_ordinal = -1
+    0x20, 0x01, // num_replicas = 1
+    0x28, 0x01, // num_partitions = 1
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferType {
+    Pred = 1,
+    S32 = 4,
+    S64 = 5,
+    U32 = 8,
+    F16 = 10,
+    F32 = 11,
+    F64 = 12,
+    BF16 = 13,
+}
+
+impl BufferType {
+    fn from_raw(v: c_uint) -> Result<Self> {
+        match v {
+            1 => Ok(Self::Pred),
+            4 => Ok(Self::S32),
+            5 => Ok(Self::S64),
+            8 => Ok(Self::U32),
+            10 => Ok(Self::F16),
+            11 => Ok(Self::F32),
+            12 => Ok(Self::F64),
+            13 => Ok(Self::BF16),
+            other => Err(Error::msg(format!(
+                "unsupported PJRT buffer type code {}",
+                other
+            ))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe RAII wrappers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct Api {
+    ptr: *const PJRT_Api,
+    major: i32,
+    minor: i32,
+}
+
+// SAFETY: PJRT_Api points to a static vtable inside a process-lifetime loaded plugin.
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+static PLUGIN_CACHE: OnceLock<Mutex<HashMap<String, Api>>> = OnceLock::new();
+
+impl Api {
+    /// Load (or retrieve from cache) a PJRT plugin shared library and initialize it.
+    pub fn load(path: &str) -> Result<Self> {
+        let cache = PLUGIN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache
+            .lock()
+            .map_err(|_| Error::msg("PJRT plugin cache lock poisoned"))?;
+        if let Some(&api) = guard.get(path) {
+            return Ok(api);
+        }
+
+        let api = unsafe {
+            let handle = dl::open(path)?;
+            let sym = dl::symbol(handle, b"GetPjrtApi\0")?;
+            let get_api: unsafe extern "C" fn() -> *const PJRT_Api = std::mem::transmute(sym);
+            let ptr = get_api();
+            if ptr.is_null() {
+                return Err(Error::msg("GetPjrtApi returned null"));
+            }
+            let ver = (*ptr).pjrt_api_version;
+            let api = Api {
+                ptr,
+                major: ver.major_version,
+                minor: ver.minor_version,
+            };
+            if let Some(init_fn) = (*ptr).PJRT_Plugin_Initialize {
+                let mut args = PJRT_Plugin_Initialize_Args {
+                    struct_size: std::mem::size_of::<PJRT_Plugin_Initialize_Args>(),
+                    extension_start: ptr::null_mut(),
+                };
+                api.check_err(init_fn(&mut args))?;
+            }
+            api
+        };
+
+        guard.insert(path.to_string(), api);
+        Ok(api)
+    }
+
+    pub fn version(&self) -> (i32, i32) {
+        (self.major, self.minor)
+    }
+
+    #[inline]
+    unsafe fn raw(&self) -> &PJRT_Api {
+        unsafe { &*self.ptr }
+    }
+
+    unsafe fn check_err(&self, err: *mut PJRT_Error) -> Result<()> {
+        if err.is_null() {
+            return Ok(());
+        }
+        let msg = if let Some(msg_fn) = unsafe { self.raw().PJRT_Error_Message } {
+            let mut args = PJRT_Error_Message_Args {
+                struct_size: std::mem::size_of::<PJRT_Error_Message_Args>(),
+                extension_start: ptr::null_mut(),
+                error: err,
+                message: ptr::null(),
+                message_size: 0,
+            };
+            unsafe { msg_fn(&mut args) };
+            if !args.message.is_null() && args.message_size > 0 {
+                let bytes = unsafe { slice::from_raw_parts(args.message as *const u8, args.message_size) };
+                String::from_utf8_lossy(bytes).into_owned()
+            } else {
+                "PJRT error".to_string()
+            }
+        } else {
+            "PJRT error".to_string()
+        };
+
+        if let Some(destroy_fn) = unsafe { self.raw().PJRT_Error_Destroy } {
+            let mut args = PJRT_Error_Destroy_Args {
+                struct_size: std::mem::size_of::<PJRT_Error_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                error: err,
+            };
+            unsafe { destroy_fn(&mut args) };
+        }
+        Err(Error::msg(msg))
+    }
+
+    unsafe fn await_event(&self, event: *mut PJRT_Event) -> Result<()> {
+        if event.is_null() {
+            return Ok(());
+        }
+        struct EventGuard {
+            api: Api,
+            event: *mut PJRT_Event,
+        }
+        impl Drop for EventGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(destroy_fn) = self.api.raw().PJRT_Event_Destroy {
+                        let mut args = PJRT_Event_Destroy_Args {
+                            struct_size: std::mem::size_of::<PJRT_Event_Destroy_Args>(),
+                            extension_start: ptr::null_mut(),
+                            event: self.event,
+                        };
+                        let err = destroy_fn(&mut args);
+                        let _ = self.api.check_err(err);
+                    }
+                }
+            }
+        }
+        let _guard = EventGuard { api: *self, event };
+
+        let await_fn = unsafe { self.raw().PJRT_Event_Await }
+            .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Event_Await"))?;
+        let mut await_args = PJRT_Event_Await_Args {
+            struct_size: std::mem::size_of::<PJRT_Event_Await_Args>(),
+            extension_start: ptr::null_mut(),
+            event,
+        };
+        unsafe { self.check_err(await_fn(&mut await_args))? };
+
+        if let Some(err_fn) = unsafe { self.raw().PJRT_Event_Error } {
+            let mut err_args = PJRT_Event_Error_Args {
+                struct_size: std::mem::size_of::<PJRT_Event_Error_Args>(),
+                extension_start: ptr::null_mut(),
+                event,
+            };
+            unsafe { self.check_err(err_fn(&mut err_args))? };
+        }
+        Ok(())
+    }
+
+    pub fn create_client(&self) -> Result<Client> {
+        unsafe {
+            let create_fn = self
+                .raw()
+                .PJRT_Client_Create
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Client_Create"))?;
+            let mut args: PJRT_Client_Create_Args = std::mem::zeroed();
+            args.struct_size = std::mem::size_of::<PJRT_Client_Create_Args>();
+            self.check_err(create_fn(&mut args))?;
+            if args.client.is_null() {
+                return Err(Error::msg("PJRT_Client_Create returned null client"));
+            }
+            let client = Client {
+                raw: Rc::new(ClientRaw {
+                    api: *self,
+                    ptr: args.client,
+                }),
+            };
+            Ok(client)
+        }
+    }
+}
+
+struct ClientRaw {
+    api: Api,
+    ptr: *mut PJRT_Client,
+}
+
+impl Drop for ClientRaw {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(destroy_fn) = self.api.raw().PJRT_Client_Destroy {
+                let mut args = PJRT_Client_Destroy_Args {
+                    struct_size: std::mem::size_of::<PJRT_Client_Destroy_Args>(),
+                    extension_start: ptr::null_mut(),
+                    client: self.ptr,
+                };
+                let err = destroy_fn(&mut args);
+                let _ = self.api.check_err(err);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Client {
+    raw: Rc<ClientRaw>,
+}
+
+impl Client {
+    pub fn api(&self) -> Api {
+        self.raw.api
+    }
+
+    fn default_device(&self) -> Result<*mut PJRT_Device> {
+        unsafe {
+            let devs_fn = self
+                .raw
+                .api
+                .raw()
+                .PJRT_Client_AddressableDevices
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Client_AddressableDevices"))?;
+            let mut args = PJRT_Client_AddressableDevices_Args {
+                struct_size: std::mem::size_of::<PJRT_Client_AddressableDevices_Args>(),
+                extension_start: ptr::null_mut(),
+                client: self.raw.ptr,
+                addressable_devices: ptr::null(),
+                num_addressable_devices: 0,
+            };
+            self.raw.api.check_err(devs_fn(&mut args))?;
+            if args.num_addressable_devices == 0 || args.addressable_devices.is_null() {
+                return Err(Error::msg("PJRT client has no addressable devices"));
+            }
+            Ok(*args.addressable_devices)
+        }
+    }
+
+    pub fn compile_mlir(&self, mlir: &[u8]) -> Result<LoadedExecutable> {
+        unsafe {
+            let compile_fn = self
+                .raw
+                .api
+                .raw()
+                .PJRT_Client_Compile
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Client_Compile"))?;
+            let format = b"mlir";
+            let program = PJRT_Program {
+                struct_size: std::mem::size_of::<PJRT_Program>(),
+                extension_start: ptr::null_mut(),
+                code: mlir.as_ptr() as *mut c_char,
+                code_size: mlir.len(),
+                format: format.as_ptr() as *const c_char,
+                format_size: format.len(),
+            };
+            let mut args = PJRT_Client_Compile_Args {
+                struct_size: std::mem::size_of::<PJRT_Client_Compile_Args>(),
+                extension_start: ptr::null_mut(),
+                client: self.raw.ptr,
+                program: &program,
+                compile_options: DEFAULT_COMPILE_OPTIONS.as_ptr() as *const c_char,
+                compile_options_size: DEFAULT_COMPILE_OPTIONS.len(),
+                executable: ptr::null_mut(),
+            };
+            self.raw.api.check_err(compile_fn(&mut args))?;
+            if args.executable.is_null() {
+                return Err(Error::msg("PJRT_Client_Compile returned null executable"));
+            }
+            Ok(LoadedExecutable {
+                client: self.clone(),
+                ptr: args.executable,
+            })
+        }
+    }
+
+    pub fn deserialize_and_load(&self, bytes: &[u8]) -> Result<LoadedExecutable> {
+        unsafe {
+            let load_fn = self
+                .raw
+                .api
+                .raw()
+                .PJRT_Executable_DeserializeAndLoad
+                .ok_or_else(|| {
+                    Error::msg("PJRT plugin missing PJRT_Executable_DeserializeAndLoad")
+                })?;
+            let mut args = PJRT_Executable_DeserializeAndLoad_Args {
+                struct_size: std::mem::size_of::<PJRT_Executable_DeserializeAndLoad_Args>(),
+                extension_start: ptr::null_mut(),
+                client: self.raw.ptr,
+                serialized_executable: bytes.as_ptr() as *const c_char,
+                serialized_executable_size: bytes.len(),
+                loaded_executable: ptr::null_mut(),
+                overridden_serialized_compile_options: ptr::null(),
+                overridden_serialized_compile_options_size: 0,
+            };
+            self.raw.api.check_err(load_fn(&mut args))?;
+            if args.loaded_executable.is_null() {
+                return Err(Error::msg("PJRT_Executable_DeserializeAndLoad returned null"));
+            }
+            Ok(LoadedExecutable {
+                client: self.clone(),
+                ptr: args.loaded_executable,
+            })
+        }
+    }
+
+    pub fn buffer_from_host(&self, data: &[u8], ty: BufferType, dims: &[i64]) -> Result<Buffer> {
+        let device = self.default_device()?;
+        unsafe {
+            let transfer_fn = self
+                .raw
+                .api
+                .raw()
+                .PJRT_Client_BufferFromHostBuffer
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Client_BufferFromHostBuffer"))?;
+            let mut args = PJRT_Client_BufferFromHostBuffer_Args {
+                struct_size: std::mem::size_of::<PJRT_Client_BufferFromHostBuffer_Args>(),
+                extension_start: ptr::null_mut(),
+                client: self.raw.ptr,
+                data: data.as_ptr() as *const c_void,
+                type_: ty as c_uint,
+                dims: dims.as_ptr(),
+                num_dims: dims.len(),
+                byte_strides: ptr::null(),
+                num_byte_strides: 0,
+                host_buffer_semantics: HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES,
+                device,
+                memory: ptr::null_mut(),
+                device_layout: ptr::null_mut(),
+                done_with_host_buffer: ptr::null_mut(),
+                buffer: ptr::null_mut(),
+            };
+            self.raw.api.check_err(transfer_fn(&mut args))?;
+            let done_res = self.raw.api.await_event(args.done_with_host_buffer);
+            if args.buffer.is_null() {
+                done_res?;
+                return Err(Error::msg("PJRT_Client_BufferFromHostBuffer returned null buffer"));
+            }
+            let buf = Buffer {
+                client: self.clone(),
+                ptr: args.buffer,
+            };
+            done_res?;
+            Ok(buf)
+        }
+    }
+}
+
+struct Executable {
+    api: Api,
+    ptr: *mut PJRT_Executable,
+}
+
+impl Drop for Executable {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(destroy_fn) = self.api.raw().PJRT_Executable_Destroy {
+                let mut args = PJRT_Executable_Destroy_Args {
+                    struct_size: std::mem::size_of::<PJRT_Executable_Destroy_Args>(),
+                    extension_start: ptr::null_mut(),
+                    executable: self.ptr,
+                };
+                let err = destroy_fn(&mut args);
+                let _ = self.api.check_err(err);
+            }
+        }
+    }
+}
+
+impl Executable {
+    fn num_outputs(&self) -> Result<usize> {
+        unsafe {
+            let f = self
+                .api
+                .raw()
+                .PJRT_Executable_NumOutputs
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Executable_NumOutputs"))?;
+            let mut args = PJRT_Executable_NumOutputs_Args {
+                struct_size: std::mem::size_of::<PJRT_Executable_NumOutputs_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: self.ptr,
+                num_outputs: 0,
+            };
+            self.api.check_err(f(&mut args))?;
+            Ok(args.num_outputs)
+        }
+    }
+
+    fn serialize(&self) -> Result<Vec<u8>> {
+        unsafe {
+            let f = self
+                .api
+                .raw()
+                .PJRT_Executable_Serialize
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Executable_Serialize"))?;
+            let mut args = PJRT_Executable_Serialize_Args {
+                struct_size: std::mem::size_of::<PJRT_Executable_Serialize_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: self.ptr,
+                serialized_bytes: ptr::null(),
+                serialized_bytes_size: 0,
+                serialized_executable: ptr::null_mut(),
+                serialized_executable_deleter: None,
+            };
+            self.api.check_err(f(&mut args))?;
+            let bytes = if !args.serialized_bytes.is_null() && args.serialized_bytes_size > 0 {
+                slice::from_raw_parts(args.serialized_bytes as *const u8, args.serialized_bytes_size)
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
+            if let Some(deleter) = args.serialized_executable_deleter {
+                deleter(args.serialized_executable);
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+pub struct LoadedExecutable {
+    client: Client,
+    ptr: *mut PJRT_LoadedExecutable,
+}
+
+impl Drop for LoadedExecutable {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(destroy_fn) = self.client.api().raw().PJRT_LoadedExecutable_Destroy {
+                let mut args = PJRT_LoadedExecutable_Destroy_Args {
+                    struct_size: std::mem::size_of::<PJRT_LoadedExecutable_Destroy_Args>(),
+                    extension_start: ptr::null_mut(),
+                    executable: self.ptr,
+                };
+                let err = destroy_fn(&mut args);
+                let _ = self.client.api().check_err(err);
+            }
+        }
+    }
+}
+
+impl LoadedExecutable {
+    fn executable(&self) -> Result<Executable> {
+        unsafe {
+            let f = self
+                .client
+                .api()
+                .raw()
+                .PJRT_LoadedExecutable_GetExecutable
+                .ok_or_else(|| {
+                    Error::msg("PJRT plugin missing PJRT_LoadedExecutable_GetExecutable")
+                })?;
+            let mut args = PJRT_LoadedExecutable_GetExecutable_Args {
+                struct_size: std::mem::size_of::<PJRT_LoadedExecutable_GetExecutable_Args>(),
+                extension_start: ptr::null_mut(),
+                loaded_executable: self.ptr,
+                executable: ptr::null_mut(),
+            };
+            self.client.api().check_err(f(&mut args))?;
+            if args.executable.is_null() {
+                return Err(Error::msg("PJRT_LoadedExecutable_GetExecutable returned null"));
+            }
+            Ok(Executable {
+                api: self.client.api(),
+                ptr: args.executable,
+            })
+        }
+    }
+
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        self.executable()?.serialize()
+    }
+
+    pub fn execute(&self, inputs: &[Buffer]) -> Result<Vec<Buffer>> {
+        let num_outputs = self.executable()?.num_outputs()?;
+        let arg_ptrs: Vec<*mut PJRT_Buffer> = inputs.iter().map(|b| b.ptr).collect();
+        let arg_lists: [*const *mut PJRT_Buffer; 1] = [arg_ptrs.as_ptr()];
+        let mut out_ptrs: Vec<*mut PJRT_Buffer> = vec![ptr::null_mut(); num_outputs];
+        let out_lists: [*mut *mut PJRT_Buffer; 1] = [out_ptrs.as_mut_ptr()];
+        let mut complete_events: [*mut PJRT_Event; 1] = [ptr::null_mut()];
+
+        unsafe {
+            let exec_fn = self
+                .client
+                .api()
+                .raw()
+                .PJRT_LoadedExecutable_Execute
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_LoadedExecutable_Execute"))?;
+            let mut options: PJRT_ExecuteOptions = std::mem::zeroed();
+            options.struct_size = std::mem::size_of::<PJRT_ExecuteOptions>();
+
+            let mut args = PJRT_LoadedExecutable_Execute_Args {
+                struct_size: std::mem::size_of::<PJRT_LoadedExecutable_Execute_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: self.ptr,
+                options: &mut options,
+                argument_lists: arg_lists.as_ptr(),
+                num_devices: 1,
+                num_args: arg_ptrs.len(),
+                output_lists: out_lists.as_ptr(),
+                device_complete_events: complete_events.as_mut_ptr(),
+                execute_device: ptr::null_mut(),
+            };
+            self.client.api().check_err(exec_fn(&mut args))?;
+
+            let event_res = self.client.api().await_event(complete_events[0]);
+            let mut buffers = Vec::with_capacity(num_outputs);
+            for p in out_ptrs {
+                if !p.is_null() {
+                    buffers.push(Buffer {
+                        client: self.client.clone(),
+                        ptr: p,
+                    });
+                }
+            }
+            event_res?;
+            if buffers.len() != num_outputs {
+                return Err(Error::msg("PJRT execution returned null output buffer"));
+            }
+            Ok(buffers)
+        }
+    }
+}
+
+pub struct Buffer {
+    client: Client,
+    ptr: *mut PJRT_Buffer,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(destroy_fn) = self.client.api().raw().PJRT_Buffer_Destroy {
+                let mut args = PJRT_Buffer_Destroy_Args {
+                    struct_size: std::mem::size_of::<PJRT_Buffer_Destroy_Args>(),
+                    extension_start: ptr::null_mut(),
+                    buffer: self.ptr,
+                };
+                let err = destroy_fn(&mut args);
+                let _ = self.client.api().check_err(err);
+            }
+        }
+    }
+}
+
+impl Buffer {
+    pub fn element_type(&self) -> Result<BufferType> {
+        unsafe {
+            let f = self
+                .client
+                .api()
+                .raw()
+                .PJRT_Buffer_ElementType
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Buffer_ElementType"))?;
+            let mut args = PJRT_Buffer_ElementType_Args {
+                struct_size: PJRT_BUFFER_ELEMENT_TYPE_ARGS_STRUCT_SIZE,
+                extension_start: ptr::null_mut(),
+                buffer: self.ptr,
+                type_: 0,
+            };
+            self.client.api().check_err(f(&mut args))?;
+            BufferType::from_raw(args.type_)
+        }
+    }
+
+    pub fn dims(&self) -> Result<Vec<usize>> {
+        unsafe {
+            let f = self
+                .client
+                .api()
+                .raw()
+                .PJRT_Buffer_Dimensions
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Buffer_Dimensions"))?;
+            let mut args = PJRT_Buffer_Dimensions_Args {
+                struct_size: std::mem::size_of::<PJRT_Buffer_Dimensions_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: self.ptr,
+                dims: ptr::null(),
+                num_dims: 0,
+            };
+            self.client.api().check_err(f(&mut args))?;
+            if args.num_dims == 0 {
+                return Ok(Vec::new());
+            }
+            let raw_dims = slice::from_raw_parts(args.dims, args.num_dims);
+            Ok(raw_dims.iter().map(|&d| d as usize).collect())
+        }
+    }
+
+    fn device(&self) -> Result<*mut PJRT_Device> {
+        unsafe {
+            let f = self
+                .client
+                .api()
+                .raw()
+                .PJRT_Buffer_Device
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Buffer_Device"))?;
+            let mut args = PJRT_Buffer_Device_Args {
+                struct_size: std::mem::size_of::<PJRT_Buffer_Device_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: self.ptr,
+                device: ptr::null_mut(),
+            };
+            self.client.api().check_err(f(&mut args))?;
+            if args.device.is_null() {
+                return Err(Error::msg("PJRT_Buffer_Device returned null device"));
+            }
+            Ok(args.device)
+        }
+    }
+
+    fn await_ready(&self) -> Result<()> {
+        unsafe {
+            let f = self
+                .client
+                .api()
+                .raw()
+                .PJRT_Buffer_ReadyEvent
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Buffer_ReadyEvent"))?;
+            let mut args = PJRT_Buffer_ReadyEvent_Args {
+                struct_size: std::mem::size_of::<PJRT_Buffer_ReadyEvent_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: self.ptr,
+                event: ptr::null_mut(),
+            };
+            self.client.api().check_err(f(&mut args))?;
+            self.client.api().await_event(args.event)
+        }
+    }
+
+    pub fn duplicate(&self) -> Result<Buffer> {
+        let dev = self.device()?;
+        let copy_res = unsafe {
+            let f = self
+                .client
+                .api()
+                .raw()
+                .PJRT_Buffer_CopyToDevice
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Buffer_CopyToDevice"))?;
+            let mut args = PJRT_Buffer_CopyToDevice_Args {
+                struct_size: std::mem::size_of::<PJRT_Buffer_CopyToDevice_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: self.ptr,
+                dst_device: dev,
+                dst_buffer: ptr::null_mut(),
+            };
+            self.client.api().check_err(f(&mut args)).and_then(|()| {
+                if args.dst_buffer.is_null() {
+                    return Err(Error::msg("PJRT_Buffer_CopyToDevice returned null buffer"));
+                }
+                let buf = Buffer {
+                    client: self.client.clone(),
+                    ptr: args.dst_buffer,
+                };
+                buf.await_ready()?;
+                Ok(buf)
+            })
+        };
+        match copy_res {
+            Ok(buf) => Ok(buf),
+            Err(_) => {
+                // Some backends disallow same-device CopyToDevice; bounce through host.
+                let (ty, dims, bytes) = self.to_host_bytes()?;
+                let i64_dims: Vec<i64> = dims.iter().map(|&d| d as i64).collect();
+                self.client.buffer_from_host(&bytes, ty, &i64_dims)
+            }
+        }
+    }
+
+    pub fn to_host_bytes(&self) -> Result<(BufferType, Vec<usize>, Vec<u8>)> {
+        let ty = self.element_type()?;
+        let dims = self.dims()?;
+        unsafe {
+            let f = self
+                .client
+                .api()
+                .raw()
+                .PJRT_Buffer_ToHostBuffer
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Buffer_ToHostBuffer"))?;
+            // First call with dst = null queries the required byte size.
+            let mut args = PJRT_Buffer_ToHostBuffer_Args {
+                struct_size: std::mem::size_of::<PJRT_Buffer_ToHostBuffer_Args>(),
+                extension_start: ptr::null_mut(),
+                src: self.ptr,
+                host_layout: ptr::null_mut(),
+                dst: ptr::null_mut(),
+                dst_size: 0,
+                event: ptr::null_mut(),
+            };
+            self.client.api().check_err(f(&mut args))?;
+            let mut buf = vec![0u8; args.dst_size];
+            args.dst = buf.as_mut_ptr() as *mut c_void;
+            args.event = ptr::null_mut();
+            self.client.api().check_err(f(&mut args))?;
+            self.client.api().await_event(args.event)?;
+            Ok((ty, dims, buf))
+        }
+    }
+}

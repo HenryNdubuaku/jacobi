@@ -1,0 +1,768 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use crate::error::{Error, Result};
+use crate::graph::Dtype;
+use crate::pjrt::{Api, Buffer, BufferType, Client, LoadedExecutable};
+use crate::setup::{
+    backend_path, detect_backends, install_backend, installed_accelerator, jacobi_home,
+    missing_libs,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Backend {
+    Auto,
+    Cpu,
+    Cuda,
+    Metal,
+    Tpu,
+    Rocm,
+    OneApi,
+    PluginPath(PathBuf),
+}
+
+impl Backend {
+    pub fn name(&self) -> &str {
+        match self {
+            Backend::Auto => "auto",
+            Backend::Cpu => "cpu",
+            Backend::Cuda => "cuda",
+            Backend::Metal => "metal",
+            Backend::Tpu => "tpu",
+            Backend::Rocm => "rocm",
+            Backend::OneApi => "oneapi",
+            Backend::PluginPath(_) => "custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub backend: Backend,
+    pub cache_dir: Option<PathBuf>,
+    pub enable_disk_cache: bool,
+    pub auto_download: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Auto,
+            cache_dir: None,
+            enable_disk_cache: true,
+            auto_download: std::env::var_os("JACOBI_OFFLINE").is_none()
+                && std::env::var_os("VECTOR_OFFLINE").is_none(),
+        }
+    }
+}
+
+impl EngineConfig {
+    pub fn backend(mut self, backend: Backend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    pub fn cache_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(path.into());
+        self
+    }
+
+    pub fn disk_cache(mut self, enabled: bool) -> Self {
+        self.enable_disk_cache = enabled;
+        self
+    }
+
+    pub fn auto_download(mut self, enabled: bool) -> Self {
+        self.auto_download = enabled;
+        self
+    }
+}
+
+thread_local! {
+    static DEFAULT_ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+}
+
+/// Return the active thread-local default engine, lazily initializing (and auto-downloading
+/// the appropriate PJRT plugin on first use if needed).
+pub fn default_engine() -> Result<Engine> {
+    if let Some(eng) = DEFAULT_ENGINE.with(|cell| cell.borrow().clone()) {
+        return Ok(eng);
+    }
+    let eng = Engine::new()?;
+    DEFAULT_ENGINE.with(|cell| {
+        *cell.borrow_mut() = Some(eng.clone());
+    });
+    Ok(eng)
+}
+
+/// Select a specific backend (`Backend::Cpu`, `Backend::Cuda`, `Backend::Metal`, `Backend::Tpu`,
+/// etc.) as the active default for the current thread.
+pub fn use_backend(backend: Backend) -> Result<Engine> {
+    let eng = Engine::for_backend(backend)?;
+    set_engine(eng.clone());
+    Ok(eng)
+}
+
+/// Set an explicitly configured `Engine` as the active default for the current thread.
+pub fn set_engine(engine: Engine) {
+    DEFAULT_ENGINE.with(|cell| {
+        *cell.borrow_mut() = Some(engine);
+    });
+}
+
+/// Return the name of the active default backend (initializing it if needed).
+pub fn backend_name() -> Result<String> {
+    Ok(default_engine()?.backend_name().to_string())
+}
+
+struct EngineInner {
+    plugin_path: String,
+    backend_name: String,
+    cache_dir: Option<PathBuf>,
+    api: Api,
+    client: Client,
+    exec_cache: RefCell<HashMap<u64, Rc<LoadedExecutable>>>,
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        self.exec_cache.borrow_mut().clear();
+    }
+}
+
+/// Handle to an initialized XLA/PJRT device runtime.
+///
+/// Cloning an `Engine` is cheap (`Rc` increment) and shares the same PJRT client
+/// and compiled executable cache.
+#[derive(Clone)]
+pub struct Engine {
+    inner: Rc<EngineInner>,
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine")
+            .field("backend", &self.inner.backend_name)
+            .field("plugin_path", &self.inner.plugin_path)
+            .finish()
+    }
+}
+
+impl PartialEq for Engine {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+fn ensure_backend_plugin(name: &str, auto_download: bool) -> Result<String> {
+    let path = backend_path(name)?;
+    if fs::metadata(&path).is_ok() {
+        return Ok(path);
+    }
+    if !auto_download {
+        return Err(Error::msg(format!(
+            "no {} PJRT plugin at {} (auto-download disabled via JACOBI_OFFLINE or EngineConfig)",
+            name, path
+        )));
+    }
+    eprintln!("jacobi: downloading {} PJRT plugin into {}...", name, path);
+    install_backend(name)
+}
+
+fn load_client(plugin_path: &str) -> Result<(Api, Client)> {
+    let api = Api::load(plugin_path).map_err(|e| {
+        Error::msg(format!(
+            "cannot load PJRT plugin at {}: {}{}",
+            plugin_path,
+            e,
+            missing_libs(plugin_path)
+        ))
+    })?;
+    let client = api
+        .create_client()
+        .map_err(|e| Error::msg(format!("cannot create PJRT client: {}", e)))?;
+    Ok((api, client))
+}
+
+fn resolve_and_load(config: &EngineConfig) -> Result<(String, String, Api, Client)> {
+    let auto_dl = config.auto_download;
+    match &config.backend {
+        Backend::PluginPath(p) => {
+            let s = p.to_string_lossy().into_owned();
+            let name = if s.contains("metal") {
+                "metal"
+            } else if s.contains("cuda") {
+                "cuda"
+            } else if s.contains("tpu") {
+                "tpu"
+            } else if s.contains("rocm") {
+                "rocm"
+            } else if s.contains("oneapi") {
+                "oneapi"
+            } else {
+                "cpu"
+            };
+            let (api, client) = load_client(&s)?;
+            Ok((s, name.to_string(), api, client))
+        }
+        Backend::Auto => {
+            if let Ok(p) = std::env::var("PJRT_PLUGIN_PATH") {
+                let mut custom = config.clone();
+                custom.backend = Backend::PluginPath(PathBuf::from(p));
+                return resolve_and_load(&custom);
+            }
+            if let Ok(b) = std::env::var("JACOBI_BACKEND").or_else(|_| std::env::var("VECTOR_BACKEND")) {
+                let path = ensure_backend_plugin(&b, auto_dl)?;
+                let (api, client) = load_client(&path)?;
+                return Ok((path, b, api, client));
+            }
+            // Prefer an already-installed accelerator, or auto-detect hardware (falling back to CPU).
+            let candidate_accel = installed_accelerator().or_else(|| {
+                detect_backends()
+                    .into_iter()
+                    .find(|&b| b != "cpu")
+            });
+            if let Some(accel) = candidate_accel {
+                match ensure_backend_plugin(accel, auto_dl).and_then(|p| {
+                    let (api, client) = load_client(&p)?;
+                    Ok((p, api, client))
+                }) {
+                    Ok((path, api, client)) => return Ok((path, accel.to_string(), api, client)),
+                    Err(e) => {
+                        eprintln!(
+                            "jacobi: {} backend unavailable ({}), falling back to cpu",
+                            accel, e
+                        );
+                    }
+                }
+            }
+            let cpu_path = ensure_backend_plugin("cpu", auto_dl)?;
+            let (api, client) = load_client(&cpu_path)?;
+            Ok((cpu_path, "cpu".to_string(), api, client))
+        }
+        other => {
+            let name = other.name();
+            let path = ensure_backend_plugin(name, auto_dl)?;
+            let (api, client) = load_client(&path)?;
+            Ok((path, name.to_string(), api, client))
+        }
+    }
+}
+
+impl Engine {
+    /// Create an engine using the best available backend (env overrides, then accelerator, then CPU).
+    pub fn new() -> Result<Self> {
+        Self::with_config(EngineConfig::default())
+    }
+
+    /// Create an engine pinned to the CPU PJRT plugin.
+    pub fn cpu() -> Result<Self> {
+        Self::with_config(EngineConfig::default().backend(Backend::Cpu))
+    }
+
+    /// Create an engine for a specific backend.
+    pub fn for_backend(backend: Backend) -> Result<Self> {
+        Self::with_config(EngineConfig::default().backend(backend))
+    }
+
+    /// Create an engine from an explicit PJRT plugin dynamic library path.
+    pub fn with_plugin_path(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_config(EngineConfig::default().backend(Backend::PluginPath(path.into())))
+    }
+
+    /// Create an engine with custom configuration.
+    pub fn with_config(config: EngineConfig) -> Result<Self> {
+        if std::env::var_os("JACOBI_LOGS").is_none()
+            && std::env::var_os("VECTOR_LOGS").is_none()
+            && std::env::var_os("TF_CPP_MIN_LOG_LEVEL").is_none()
+        {
+            unsafe { std::env::set_var("TF_CPP_MIN_LOG_LEVEL", "2") };
+        }
+        let (plugin_path, backend_name, api, client) = resolve_and_load(&config)?;
+
+        let cache_dir = if config.enable_disk_cache && !plugin_path.contains("metal") {
+            match config.cache_dir {
+                Some(d) => Some(d),
+                None => jacobi_home().ok().map(|h| PathBuf::from(h).join("cache")),
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            inner: Rc::new(EngineInner {
+                plugin_path,
+                backend_name,
+                cache_dir,
+                api,
+                client,
+                exec_cache: RefCell::new(HashMap::new()),
+            }),
+        })
+    }
+
+    pub fn backend_name(&self) -> &str {
+        &self.inner.backend_name
+    }
+
+    pub fn plugin_path(&self) -> &str {
+        &self.inner.plugin_path
+    }
+
+    pub fn is_metal(&self) -> bool {
+        self.inner.plugin_path.contains("metal")
+    }
+
+    pub fn compile(&self, mlir: &str) -> Result<Rc<LoadedExecutable>> {
+        let flags = std::env::var("XLA_FLAGS").unwrap_or_default();
+        let keyed = format!(
+            "{}\n{:?}\n{}\n{}",
+            self.inner.plugin_path,
+            self.inner.api.version(),
+            flags,
+            mlir
+        );
+        let hash = fnv64(keyed.as_bytes());
+        if let Some(exec) = self.inner.exec_cache.borrow().get(&hash) {
+            return Ok(exec.clone());
+        }
+
+        if let Some(dir) = &self.inner.cache_dir {
+            if let Some(exec) = load_cached(&self.inner.client, dir, hash, &keyed) {
+                let rc = Rc::new(exec);
+                self.inner.exec_cache.borrow_mut().insert(hash, rc.clone());
+                return Ok(rc);
+            }
+        }
+
+        // Metal PJRT plugin misparses large MLIR modules unless read into a fresh allocation.
+        let owned;
+        let mlir_text = if self.is_metal() {
+            let path = std::env::temp_dir().join(format!("vector_metal_{}.mlir", std::process::id()));
+            fs::write(&path, mlir)?;
+            owned = fs::read_to_string(&path)?;
+            let _ = fs::remove_file(&path);
+            owned.as_str()
+        } else {
+            mlir
+        };
+
+        let mut built = self.inner.client.compile_mlir(mlir_text.as_bytes());
+        if self.is_metal() {
+            for _ in 0..4 {
+                if built.is_ok() {
+                    break;
+                }
+                built = self.inner.client.compile_mlir(mlir_text.as_bytes());
+            }
+        }
+        let executable = built.map_err(|e| Error::msg(format!("XLA compilation failed: {}", e)))?;
+
+        if let Some(dir) = &self.inner.cache_dir {
+            store_cache(&executable, dir, hash, &keyed);
+        }
+
+        let rc = Rc::new(executable);
+        self.inner.exec_cache.borrow_mut().insert(hash, rc.clone());
+        Ok(rc)
+    }
+
+    pub fn upload(&self, host: &HostTensor) -> Result<Buffer> {
+        let dims: Vec<i64> = host.shape().iter().map(|&d| d as i64).collect();
+        let (ty, bytes) = match host.data() {
+            HostData::F32(v) => (BufferType::F32, slice_as_bytes(v)),
+            HostData::F64(v) => (BufferType::F64, slice_as_bytes(v)),
+            HostData::I32(v) => (BufferType::S32, slice_as_bytes(v)),
+            HostData::I64(v) => (BufferType::S64, slice_as_bytes(v)),
+            HostData::U32(v) => (BufferType::U32, slice_as_bytes(v)),
+            HostData::Bool(v) => {
+                let raw: Vec<u8> = v.iter().map(|&b| b as u8).collect();
+                return self
+                    .inner
+                    .client
+                    .buffer_from_host(&raw, BufferType::Pred, &dims)
+                    .map_err(|e| Error::msg(format!("host-to-device transfer failed: {}", e)));
+            }
+        };
+        self.inner
+            .client
+            .buffer_from_host(bytes, ty, &dims)
+            .map_err(|e| Error::msg(format!("host-to-device transfer failed: {}", e)))
+    }
+
+    pub fn duplicate(&self, buffer: &Buffer) -> Result<Buffer> {
+        buffer
+            .duplicate()
+            .map_err(|e| Error::msg(format!("cannot duplicate device buffer: {}", e)))
+    }
+
+    pub fn download(&self, buffer: &Buffer) -> Result<HostTensor> {
+        let (ty, shape, raw) = buffer
+            .to_host_bytes()
+            .map_err(|e| Error::msg(format!("device-to-host transfer failed: {}", e)))?;
+        match ty {
+            BufferType::F32 => {
+                let vals: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                HostTensor::from_f32(vals, shape)
+            }
+            BufferType::F64 => {
+                let vals: Vec<f64> = raw
+                    .chunks_exact(8)
+                    .map(|c| f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect();
+                HostTensor::from_f64(vals, shape)
+            }
+            BufferType::S32 => {
+                let vals: Vec<i32> = raw
+                    .chunks_exact(4)
+                    .map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                HostTensor::from_i32(vals, shape)
+            }
+            BufferType::S64 => {
+                let vals: Vec<i64> = raw
+                    .chunks_exact(8)
+                    .map(|c| i64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect();
+                HostTensor::from_i64(vals, shape)
+            }
+            BufferType::U32 => {
+                let vals: Vec<u32> = raw
+                    .chunks_exact(4)
+                    .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                HostTensor::from_u32(vals, shape)
+            }
+            BufferType::Pred => {
+                let bools: Vec<bool> = raw.into_iter().map(|b| b != 0).collect();
+                HostTensor::from_bool(bools, shape)
+            }
+            BufferType::BF16 => {
+                let vals: Vec<f32> = raw
+                    .chunks_exact(2)
+                    .map(|c| {
+                        let bits = u16::from_ne_bytes([c[0], c[1]]);
+                        f32::from_bits((bits as u32) << 16)
+                    })
+                    .collect();
+                HostTensor::from_f32(vals, shape)
+            }
+            BufferType::F16 => {
+                let vals: Vec<f32> = raw
+                    .chunks_exact(2)
+                    .map(|c| f16_to_f32(u16::from_ne_bytes([c[0], c[1]])))
+                    .collect();
+                HostTensor::from_f32(vals, shape)
+            }
+        }
+    }
+
+    pub fn run_buffers(
+        &self,
+        executable: &LoadedExecutable,
+        inputs: Vec<Buffer>,
+    ) -> Result<Vec<Buffer>> {
+        executable
+            .execute(&inputs)
+            .map_err(|e| Error::msg(format!("XLA execution failed: {}", e)))
+    }
+
+    pub fn run_host(
+        &self,
+        executable: &LoadedExecutable,
+        feeds: &[HostTensor],
+    ) -> Result<Vec<HostTensor>> {
+        let mut buffers = Vec::with_capacity(feeds.len());
+        for feed in feeds {
+            buffers.push(self.upload(feed)?);
+        }
+        let outputs = self.run_buffers(executable, buffers)?;
+        outputs.iter().map(|b| self.download(b)).collect()
+    }
+}
+
+fn slice_as_bytes<T>(s: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            f32::from_bits(sign | (e << 23) | ((m & 0x03ff) << 13))
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | (0xff << 23) | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
+    }
+}
+
+pub fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn load_cached(client: &Client, dir: &PathBuf, hash: u64, keyed: &str) -> Option<LoadedExecutable> {
+    let mlir_path = dir.join(format!("{:016x}.mlir", hash));
+    let exec_path = dir.join(format!("{:016x}.exec", hash));
+    if fs::read_to_string(&mlir_path).ok()? != keyed {
+        return None;
+    }
+    let bytes = fs::read(&exec_path).ok()?;
+    client.deserialize_and_load(&bytes).ok()
+}
+
+fn store_cache(executable: &LoadedExecutable, dir: &PathBuf, hash: u64, keyed: &str) {
+    let Ok(serialized) = executable.serialize() else {
+        return;
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mlir_path = dir.join(format!("{:016x}.mlir", hash));
+    let exec_path = dir.join(format!("{:016x}.exec", hash));
+    if fs::write(&exec_path, serialized).is_ok() {
+        let _ = fs::write(&mlir_path, keyed);
+    }
+}
+
+/// Owned host-side tensor data (`Send + Sync`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostData {
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+    I32(Vec<i32>),
+    I64(Vec<i64>),
+    U32(Vec<u32>),
+    Bool(Vec<bool>),
+}
+
+/// Materialized tensor in host memory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostTensor {
+    data: HostData,
+    shape: Vec<usize>,
+}
+
+impl HostTensor {
+    pub fn from_f32(data: Vec<f32>, shape: Vec<usize>) -> Result<Self> {
+        check_len(data.len(), &shape)?;
+        Ok(Self { data: HostData::F32(data), shape })
+    }
+
+    pub fn from_f64(data: Vec<f64>, shape: Vec<usize>) -> Result<Self> {
+        check_len(data.len(), &shape)?;
+        Ok(Self { data: HostData::F64(data), shape })
+    }
+
+    pub fn from_i32(data: Vec<i32>, shape: Vec<usize>) -> Result<Self> {
+        check_len(data.len(), &shape)?;
+        Ok(Self { data: HostData::I32(data), shape })
+    }
+
+    pub fn from_i64(data: Vec<i64>, shape: Vec<usize>) -> Result<Self> {
+        check_len(data.len(), &shape)?;
+        Ok(Self { data: HostData::I64(data), shape })
+    }
+
+    pub fn from_u32(data: Vec<u32>, shape: Vec<usize>) -> Result<Self> {
+        check_len(data.len(), &shape)?;
+        Ok(Self { data: HostData::U32(data), shape })
+    }
+
+    pub fn from_bool(data: Vec<bool>, shape: Vec<usize>) -> Result<Self> {
+        check_len(data.len(), &shape)?;
+        Ok(Self { data: HostData::Bool(data), shape })
+    }
+
+    pub fn scalar_f32(v: f32) -> Self {
+        Self { data: HostData::F32(vec![v]), shape: vec![] }
+    }
+
+    pub fn scalar_f64(v: f64) -> Self {
+        Self { data: HostData::F64(vec![v]), shape: vec![] }
+    }
+
+    pub fn scalar_i32(v: i32) -> Self {
+        Self { data: HostData::I32(vec![v]), shape: vec![] }
+    }
+
+    pub fn scalar_i64(v: i64) -> Self {
+        Self { data: HostData::I64(vec![v]), shape: vec![] }
+    }
+
+    pub fn scalar_u32(v: u32) -> Self {
+        Self { data: HostData::U32(vec![v]), shape: vec![] }
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn len(&self) -> usize {
+        self.shape.iter().product::<usize>().max(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shape.contains(&0)
+    }
+
+    pub fn dtype(&self) -> Dtype {
+        match &self.data {
+            HostData::F32(_) => Dtype::F32,
+            HostData::F64(_) => Dtype::F64,
+            HostData::I32(_) => Dtype::I32,
+            HostData::I64(_) => Dtype::I64,
+            HostData::U32(_) => Dtype::U32,
+            HostData::Bool(_) => Dtype::I1,
+        }
+    }
+
+    pub fn data(&self) -> &HostData {
+        &self.data
+    }
+
+    pub fn as_f32(&self) -> Result<&[f32]> {
+        match &self.data {
+            HostData::F32(v) => Ok(v),
+            _ => Err(Error::msg(format!("expected f32 tensor, got {}", self.dtype()))),
+        }
+    }
+
+    pub fn as_f64(&self) -> Result<&[f64]> {
+        match &self.data {
+            HostData::F64(v) => Ok(v),
+            _ => Err(Error::msg(format!("expected f64 tensor, got {}", self.dtype()))),
+        }
+    }
+
+    pub fn as_i32(&self) -> Result<&[i32]> {
+        match &self.data {
+            HostData::I32(v) => Ok(v),
+            _ => Err(Error::msg(format!("expected i32 tensor, got {}", self.dtype()))),
+        }
+    }
+
+    pub fn as_i64(&self) -> Result<&[i64]> {
+        match &self.data {
+            HostData::I64(v) => Ok(v),
+            _ => Err(Error::msg(format!("expected i64 tensor, got {}", self.dtype()))),
+        }
+    }
+
+    pub fn to_vec_f32(&self) -> Vec<f32> {
+        match &self.data {
+            HostData::F32(v) => v.clone(),
+            HostData::F64(v) => v.iter().map(|&x| x as f32).collect(),
+            HostData::I32(v) => v.iter().map(|&x| x as f32).collect(),
+            HostData::I64(v) => v.iter().map(|&x| x as f32).collect(),
+            HostData::U32(v) => v.iter().map(|&x| x as f32).collect(),
+            HostData::Bool(v) => v.iter().map(|&x| if x { 1.0 } else { 0.0 }).collect(),
+        }
+    }
+
+    pub fn to_vec_f64(&self) -> Vec<f64> {
+        match &self.data {
+            HostData::F32(v) => v.iter().map(|&x| x as f64).collect(),
+            HostData::F64(v) => v.clone(),
+            HostData::I32(v) => v.iter().map(|&x| x as f64).collect(),
+            HostData::I64(v) => v.iter().map(|&x| x as f64).collect(),
+            HostData::U32(v) => v.iter().map(|&x| x as f64).collect(),
+            HostData::Bool(v) => v.iter().map(|&x| if x { 1.0 } else { 0.0 }).collect(),
+        }
+    }
+
+    pub fn item_f32(&self) -> Result<f32> {
+        let vals = self.to_vec_f32();
+        if vals.len() != 1 {
+            return Err(Error::msg(format!(
+                "item_f32 requires a 1-element tensor, got shape {:?}",
+                self.shape
+            )));
+        }
+        Ok(vals[0])
+    }
+
+    pub fn item_f64(&self) -> Result<f64> {
+        let vals = self.to_vec_f64();
+        if vals.len() != 1 {
+            return Err(Error::msg(format!(
+                "item_f64 requires a 1-element tensor, got shape {:?}",
+                self.shape
+            )));
+        }
+        Ok(vals[0])
+    }
+
+    pub fn le_bytes(&self) -> Vec<u8> {
+        match &self.data {
+            HostData::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            HostData::F64(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            HostData::I32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            HostData::I64(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            HostData::U32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            HostData::Bool(v) => v.iter().map(|&x| x as u8).collect(),
+        }
+    }
+}
+
+fn check_len(len: usize, shape: &[usize]) -> Result<()> {
+    let expected: usize = shape.iter().product();
+    if len != expected {
+        return Err(Error::msg(format!(
+            "data length {} does not match shape {:?} ({} elements)",
+            len, shape, expected
+        )));
+    }
+    Ok(())
+}
+
+fn format_typed<T: fmt::Display>(data: &[T], shape: &[usize]) -> String {
+    fn rec<T: fmt::Display>(data: &[T], shape: &[usize]) -> String {
+        if shape.is_empty() {
+            return format!("{}", &data[0]);
+        }
+        let inner: usize = shape[1..].iter().product::<usize>().max(1);
+        let parts: Vec<String> = (0..shape[0])
+            .map(|i| rec(&data[i * inner..(i + 1) * inner], &shape[1..]))
+            .collect();
+        format!("[{}]", parts.join(", "))
+    }
+    rec(data, shape)
+}
+
+impl fmt::Display for HostTensor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let values = match &self.data {
+            HostData::F32(v) => format_typed(v, &self.shape),
+            HostData::F64(v) => format_typed(v, &self.shape),
+            HostData::I32(v) => format_typed(v, &self.shape),
+            HostData::I64(v) => format_typed(v, &self.shape),
+            HostData::U32(v) => format_typed(v, &self.shape),
+            HostData::Bool(v) => format_typed(v, &self.shape),
+        };
+        write!(f, "{} : {}", values, self.dtype())
+    }
+}

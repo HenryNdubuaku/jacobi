@@ -1,0 +1,62 @@
+//! # Jacobi
+//!
+//! A minimalist, zero-dependency machine learning framework for Rust with
+//! PyTorch-style ergonomics compiled to CPUs, GPUs (NVIDIA CUDA, Apple Metal,
+//! AMD ROCm), and TPUs via XLA/PJRT.
+//!
+//! - **Zero external dependencies & zero setup:** Direct PJRT C ABI bindings;
+//!   plugins auto-download on first use (`cargo add jacobi` and run).
+//! - **PyTorch-style ergonomics, XLA performance:** Implicit default backend,
+//!   implicit RNG (`manual_seed`, `Tensor::rand`, `Tensor::randn`, `Tensor::randint`,
+//!   `Tensor::randperm`, `nn::dropout`, `Tensor::sample`) automatically threaded
+//!   through `jit`, `for_loop`, `while_loop`, and `vmap`, plus stateful optimizers
+//!   (`Sgd`, `Adam`, `AdamW` with `opt.step(&mut model, &grads)`).
+//! - **`#[module]` macro:** Marks any Rust struct as differentiable, serializable,
+//!   and compatible with [`jit`], [`grad`], [`vmap`], [`for_loop`], and optimizers.
+
+extern crate self as jacobi;
+
+pub mod emit;
+pub mod error;
+pub mod grad;
+pub mod graph;
+pub mod io;
+pub mod module;
+pub mod nn;
+pub mod optim;
+pub mod pjrt;
+pub mod rng;
+pub mod runtime;
+pub mod setup;
+pub mod tensor;
+pub mod trace;
+pub mod transform;
+
+pub use error::{Error, Result};
+pub use graph::Dtype;
+pub use jacobi_macros::{module, Module};
+pub use module::{leaves, module_map, module_zip_map, named_leaves, unflatten, Module};
+pub use rng::{manual_seed, rand, rand_uniform, randint, randn, randperm, set_seed};
+pub use runtime::{
+    backend_name, default_engine, set_engine, use_backend, Backend, Engine, EngineConfig, HostData,
+    HostTensor,
+};
+pub use tensor::Tensor;
+pub use transform::{
+    eval, for_loop, grad, jacobian, jit, jit_on, value_and_grad, vmap, while_loop, JitFn,
+};
+
+pub mod prelude {
+    pub use crate::error::{Error, Result};
+    pub use crate::graph::Dtype;
+    pub use crate::module::Module;
+    pub use crate::nn::{self, Conv2d, Dropout, Embedding, LayerNorm, Linear, RmsNorm};
+    pub use crate::optim::{self, Adam, AdamW, Sgd};
+    pub use crate::rng::{manual_seed, rand, rand_uniform, randint, randn, randperm, set_seed};
+    pub use crate::runtime::{backend_name, use_backend, Backend, HostTensor};
+    pub use crate::tensor::Tensor;
+    pub use crate::transform::{
+        eval, for_loop, grad, jacobian, jit, value_and_grad, vmap, while_loop, JitFn,
+    };
+    pub use jacobi_macros::module;
+}

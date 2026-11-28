@@ -1,35 +1,28 @@
-# Ignore compiled object files, libraries, and executables
-*.o
-*.a
-*.exe
+# Compiled output
+/target/
 
-# Ignore system-specific files
+# Cargo.lock — keep it for binaries/applications, ignore it for libraries
+# Uncomment the next line only if this is a library crate
+# Cargo.lock
+
+# Backup files from rustfmt
+**/*.rs.bk
+
+# MSVC Windows debug files (harmless to keep on macOS)
+
+*.pdb# macOS
 .DS_Store
-Thumbs.db
 
-# Ignore logs and temporary files
-*.log
-*.tmp
-
-# Ignore build directories
-/build/
-/dist/
-/node_modules/
-/.venv/
-/.vscode/
-/nanodl.egg-info/
-__pycache__/
-
-# Ignore configuration files with sensitive information
-config.ini
-secrets.yaml
-params.pkl
-base_params.pkl
-reward_params.pkl
-
-# Ignore user-specific files
-/userdata/
-/user-settings.json
-
-# ignore specific files
-/archive/
+# Editor/IDE
+.idea/
+.vscode/
+*.swp
+*.lock
+*.safetensors
+*.mlir
+*.npy
+*.svg
+*.csv
+*.wav
+!tests/fixtures/*
+tests/cases/data/
