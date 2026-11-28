@@ -1485,3 +1485,68 @@ fn initializers_and_sampling() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn eval_shape_and_ravel_module() -> Result<()> {
+    init_cpu();
+    manual_seed(11);
+
+    #[module]
+    struct TinyNet {
+        fc1: Linear,
+        fc2: Linear,
+    }
+    let net = TinyNet {
+        fc1: Linear::new(4, 8),
+        fc2: Linear::new(8, 3),
+    };
+    let x = Tensor::zeros(&[5, 4]);
+
+    // eval_shape traces without compiling or allocating outputs
+    let specs = eval_shape(&x, |inp| {
+        let h = net.fc1.forward(&inp).gelu();
+        (net.fc2.forward(&h), h)
+    })?;
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].shape, vec![5, 3]);
+    assert_eq!(specs[0].dtype, Dtype::F32);
+    assert_eq!(specs[1].shape, vec![5, 8]);
+
+    // ravel_module roundtrip & differentiability
+    let (flat, unravel) = ravel_module(&net);
+    assert_eq!(flat.shape(), vec![net.num_params()]);
+    assert_eq!(unravel.len(), net.num_params());
+
+    let restored = unravel.unravel(&flat)?;
+    let out_orig = net.fc2.forward(&net.fc1.forward(&x).relu()).to_vec_f32()?;
+    let out_rest = restored
+        .fc2
+        .forward(&restored.fc1.forward(&x).relu())
+        .to_vec_f32()?;
+    assert_close(&out_orig, &out_rest, 1e-6);
+
+    // Gradient wrt flat parameter vector matches structured module gradients
+    let x_rand = Tensor::randn(&[3, 4]);
+    let g_flat = grad(
+        |theta: Tensor| {
+            let m = unravel.unravel(&theta).unwrap();
+            m.fc2
+                .forward(&m.fc1.forward(&x_rand).relu())
+                .powf(2.0)
+                .sum()
+        },
+        &flat,
+    );
+    let g_struct = grad(
+        |m: TinyNet| {
+            m.fc2
+                .forward(&m.fc1.forward(&x_rand).relu())
+                .powf(2.0)
+                .sum()
+        },
+        &net,
+    );
+    let (g_struct_flat, _) = ravel_module(&g_struct);
+    assert_close(&g_flat.to_vec_f32()?, &g_struct_flat.to_vec_f32()?, 1e-4);
+    Ok(())
+}

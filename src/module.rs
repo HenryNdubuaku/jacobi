@@ -354,3 +354,109 @@ pub fn module_zip_map<M: Module>(
     let mapped: Vec<Tensor> = la.iter().zip(&lb).map(|(x, y)| f(x, y)).collect();
     unflatten(a, &mapped)
 }
+
+/// Reconstructor returned by [`ravel_module`] that unpacks a flat 1D vector back into `M`.
+pub struct Unravel<M> {
+    template: M,
+    shapes: Vec<Vec<usize>>,
+    dtypes: Vec<crate::ir::graph::Dtype>,
+    offsets: Vec<(usize, usize)>,
+    total_len: usize,
+}
+
+impl<M: Module> Unravel<M> {
+    /// Total number of scalar elements in the flattened 1D parameter vector.
+    pub fn len(&self) -> usize {
+        self.total_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_len == 0
+    }
+
+    /// Unpack a flat 1D tensor of length [`Self::len`] back into `M`. Differentiable.
+    pub fn unravel(&self, flat: &Tensor) -> Result<M> {
+        let fshape = flat.shape();
+        if fshape.len() != 1 || fshape[0] != self.total_len {
+            return Err(Error::msg(format!(
+                "unravel expects 1D tensor of length {}, got shape {:?}",
+                self.total_len, fshape
+            )));
+        }
+        let mut restored = Vec::with_capacity(self.shapes.len());
+        for ((&(start, end), shape), &dtype) in
+            self.offsets.iter().zip(&self.shapes).zip(&self.dtypes)
+        {
+            let slice = flat.slice_axis(0, start, end).reshape(shape);
+            let leaf = if slice.dtype() != dtype {
+                slice.to_dtype(dtype)
+            } else {
+                slice
+            };
+            restored.push(leaf);
+        }
+        unflatten(&self.template, &restored)
+    }
+}
+
+/// Pack all tensor leaves of any [`Module`] into a single flat 1D [`Tensor`], returning
+/// `(flat_vector, unravel)` (JAX-style `ravel_pytree`). Fully differentiable and `jit`-safe.
+pub fn ravel_module<M: Module>(m: &M) -> (Tensor, Unravel<M>) {
+    let ls = leaves(m);
+    let template = module_map(m, |t| t.clone());
+    if ls.is_empty() {
+        return (
+            Tensor::zeros(&[0]),
+            Unravel {
+                template,
+                shapes: vec![],
+                dtypes: vec![],
+                offsets: vec![],
+                total_len: 0,
+            },
+        );
+    }
+    let first_dtype = ls[0].dtype();
+    let uniform_dtype = ls.iter().all(|t| t.dtype() == first_dtype);
+    let pack_dtype = if uniform_dtype {
+        first_dtype
+    } else {
+        crate::ir::graph::Dtype::F32
+    };
+    let mut shapes = Vec::with_capacity(ls.len());
+    let mut dtypes = Vec::with_capacity(ls.len());
+    let mut offsets = Vec::with_capacity(ls.len());
+    let mut flat_parts = Vec::with_capacity(ls.len());
+    let mut cursor = 0usize;
+    for t in &ls {
+        let shape = t.shape();
+        let n: usize = shape.iter().product::<usize>().max(1);
+        let dtype = t.dtype();
+        let flat = if dtype != pack_dtype {
+            t.to_dtype(pack_dtype).reshape(&[n])
+        } else {
+            t.reshape(&[n])
+        };
+        shapes.push(shape);
+        dtypes.push(dtype);
+        offsets.push((cursor, cursor + n));
+        flat_parts.push(flat);
+        cursor += n;
+    }
+    let refs: Vec<&Tensor> = flat_parts.iter().collect();
+    let packed = if refs.len() == 1 {
+        flat_parts.pop().unwrap()
+    } else {
+        Tensor::concat(&refs, 0)
+    };
+    (
+        packed,
+        Unravel {
+            template,
+            shapes,
+            dtypes,
+            offsets,
+            total_len: cursor,
+        },
+    )
+}

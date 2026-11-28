@@ -364,3 +364,64 @@ pub fn eval<O: Module>(f: impl FnOnce() -> O) -> Result<O> {
         .collect();
     unflatten(&out_template, &out_tensors)
 }
+
+/// Shape and dtype metadata for a single output tensor returned by [`eval_shape`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorSpec {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub dtype: Dtype,
+}
+
+impl TensorSpec {
+    /// Total number of scalar elements in this tensor shape.
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product::<usize>().max(1)
+    }
+}
+
+/// Trace `f` symbolically to infer output shapes and dtypes without compiling MLIR
+/// or allocating PJRT device buffers (JAX-style `eval_shape`).
+pub fn eval_shape<I: Module, O: Module>(
+    input: &I,
+    f: impl FnOnce(I) -> O,
+) -> Result<Vec<TensorSpec>> {
+    let in_leaves = leaves(input);
+    for t in &in_leaves {
+        t.check()?;
+    }
+    let (out_tree, trace) = with_new_trace(|| {
+        let param_tensors: Vec<Tensor> = with_active_trace(|tr| {
+            in_leaves
+                .iter()
+                .map(|t| {
+                    let bval = tr.add_param(t.shape(), t.dtype());
+                    tr.wrap(bval)
+                })
+                .collect()
+        })
+        .unwrap();
+        let traced_in = match unflatten(input, &param_tensors) {
+            Ok(v) => v,
+            Err(e) => {
+                with_active_trace(|tr| tr.record_error(e));
+                return None;
+            }
+        };
+        Some(f(traced_in))
+    });
+    if let Some(err) = trace.error {
+        return Err(err);
+    }
+    let out_tree = out_tree.ok_or_else(|| Error::msg("eval_shape tracing failed"))?;
+    let mut specs = Vec::new();
+    for (name, t) in crate::module::named_leaves(&out_tree) {
+        t.check()?;
+        specs.push(TensorSpec {
+            name,
+            shape: t.shape(),
+            dtype: t.dtype(),
+        });
+    }
+    Ok(specs)
+}

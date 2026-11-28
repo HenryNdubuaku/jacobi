@@ -35,7 +35,9 @@ pub use io::text::Tokenizer;
 pub use ir::graph::Dtype;
 pub use ir::trace::with_autocast;
 pub use jacobi_macros::{Module, module};
-pub use module::{Module, leaves, module_map, module_zip_map, named_leaves, unflatten};
+pub use module::{
+    Module, Unravel, leaves, module_map, module_zip_map, named_leaves, ravel_module, unflatten,
+};
 pub use rng::{
     bernoulli, kaiming_normal, kaiming_uniform, manual_seed, rand, rand_uniform, randint, randn,
     randperm, sample_top_k, sample_top_p, set_seed, truncated_normal,
@@ -46,8 +48,8 @@ pub use runtime::{
 };
 pub use tensor::{Tensor, einsum};
 pub use transform::{
-    JitFn, PendingCall, eval, for_loop, grad, jacobian, jit, jit_autocast, jit_on, scan,
-    value_and_grad, vmap, while_loop,
+    JitFn, PendingCall, TensorSpec, eval, eval_shape, for_loop, grad, jacobian, jit, jit_autocast,
+    jit_on, scan, value_and_grad, vmap, while_loop,
 };
 
 pub mod prelude {
@@ -58,7 +60,7 @@ pub mod prelude {
     pub use crate::io::text::Tokenizer;
     pub use crate::ir::graph::Dtype;
     pub use crate::ir::trace::with_autocast;
-    pub use crate::module::Module;
+    pub use crate::module::{Module, Unravel, ravel_module};
     pub use crate::nn::{
         self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, Dropout, Embedding, LayerNorm,
         Linear, RmsNorm,
@@ -71,8 +73,8 @@ pub mod prelude {
     pub use crate::runtime::{Backend, HostTensor, Prefetcher, backend_name, use_backend};
     pub use crate::tensor::{Tensor, einsum};
     pub use crate::transform::{
-        JitFn, PendingCall, eval, for_loop, grad, jacobian, jit, jit_autocast, scan,
-        value_and_grad, vmap, while_loop,
+        JitFn, PendingCall, TensorSpec, eval, eval_shape, for_loop, grad, jacobian, jit,
+        jit_autocast, scan, value_and_grad, vmap, while_loop,
     };
     pub use jacobi_macros::module;
 }

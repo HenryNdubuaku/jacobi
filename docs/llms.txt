@@ -25,7 +25,7 @@ use jacobi::prelude::*;
 `optim` (`Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`),
 `manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`, `bernoulli`, `truncated_normal`, `kaiming_normal`, `kaiming_uniform`, `sample_top_k`, `sample_top_p`,
 `Backend`, `HostTensor`, `Prefetcher`, `use_backend`, `backend_name`,
-`jit`, `jit_autocast`, `eval`, `grad`, `value_and_grad`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `JitFn`, `PendingCall`,
+`jit`, `jit_autocast`, `eval`, `eval_shape`, `TensorSpec`, `ravel_module`, `Unravel`, `grad`, `value_and_grad`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `JitFn`, `PendingCall`,
 and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ## 2. Hard Rules (Avoid PyTorch / Burn / Candle Hallucinations)
@@ -97,7 +97,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `jit(func) -> JitFn<I, O, F>` (`.donate(false)`, `.autocast(Dtype::BF16)`, `.call(input)?`, `.call_async(input)?`, `.mlir(&example)?`)
 - `jit_autocast(dtype: Dtype, func) -> JitFn<I, O, F>`, `jit_on(&engine, func)`
 - `PendingCall<O>` (`.is_ready() -> Result<bool>`, `.wait(self) -> Result<O>`)
-- `eval(f) -> Result<O>`, `with_autocast(dtype: Dtype, f) -> R`
+- `eval(f) -> Result<O>`, `eval_shape(&input, f) -> Result<Vec<TensorSpec>>`, `with_autocast(dtype: Dtype, f) -> R`
 - `grad(f, &params) -> P`, `value_and_grad(f, &params) -> (Tensor, P)`, `jacobian(f, &x) -> Tensor`, `vmap(f, &inputs) -> O`
 - `for_loop(steps, init, |step, state| ...) -> S`
 - `scan(&xs, init, |carry, x_t| (next_carry, y_t)) -> (S, Y)`
@@ -111,7 +111,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `model.export(&sample_in, |m, x| m.forward(&x), path) -> Result<()>` (StableHLO `.mlir`)
 - `model.export_onnx(&sample_in, |m, x| m.forward(&x), path) -> Result<()>` (ONNX IR v9, Opset 18)
 - `model.to_bf16()`, `model.to_f16()`, `model.to_f32()`, `model.to_dtype(dtype)`
-- Tree utilities: `leaves(&m)`, `named_leaves(&m)`, `unflatten(&template, &leaves)`, `module_map(&m, f)`, `module_zip_map(&a, &b, f)`
+- Tree utilities: `leaves(&m)`, `named_leaves(&m)`, `unflatten(&template, &leaves)`, `module_map(&m, f)`, `module_zip_map(&a, &b, f)`, `ravel_module(&m) -> (Tensor, Unravel<M>)`
 
 ### Built-in Layers (`jacobi::nn`)
 - `Linear::new(in_features, out_features)` -> `.forward(&x)` (fields `w`, `b`)

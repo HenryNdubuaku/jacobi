@@ -3,7 +3,7 @@ mod jit;
 mod loops;
 
 pub use autodiff::{grad, jacobian, value_and_grad, vmap};
-pub use jit::{JitFn, PendingCall, eval, jit, jit_autocast, jit_on};
+pub use jit::{JitFn, PendingCall, TensorSpec, eval, eval_shape, jit, jit_autocast, jit_on};
 pub use loops::{for_loop, scan, while_loop};
 
 use crate::error::Error;
