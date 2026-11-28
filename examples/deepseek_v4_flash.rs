@@ -221,18 +221,18 @@ impl DeepSeekV4Shard {
             hc_pre_moe: Tensor::spec(&[l, cfg.hc_mult], Dtype::F32),
             hc_post_moe: Tensor::spec(&[l, cfg.hc_mult], Dtype::F32),
             attn_norm_g: Tensor::spec(&[l, h], Dtype::F32),
-            wq_a: Tensor::spec(&[l, h, cfg.q_lora_rank], Dtype::BF16),
+            wq_a: Tensor::spec(&[l, h, cfg.q_lora_rank], exp_dt),
             q_norm_g: Tensor::spec(&[l, cfg.q_lora_rank], Dtype::F32),
             wq_b: Tensor::spec(&[l, cfg.q_lora_rank, q_out_local], Dtype::BF16),
-            wk: Tensor::spec(&[l, h, kv_out], Dtype::BF16),
-            wv: Tensor::spec(&[l, h, kv_out], Dtype::BF16),
+            wk: Tensor::spec(&[l, h, kv_out], exp_dt),
+            wv: Tensor::spec(&[l, h, kv_out], exp_dt),
             wo_a: Tensor::spec(&[l, q_out_local, cfg.o_lora_rank], Dtype::BF16),
-            wo_b: Tensor::spec(&[l, cfg.o_lora_rank, h], Dtype::BF16),
+            wo_b: Tensor::spec(&[l, cfg.o_lora_rank, h], exp_dt),
             moe_norm_g: Tensor::spec(&[l, h], Dtype::F32),
             shared_gate: Tensor::spec(&[l, h, shared_inter_local], Dtype::BF16),
             shared_up: Tensor::spec(&[l, h, shared_inter_local], Dtype::BF16),
             shared_down: Tensor::spec(&[l, shared_inter_local, h], Dtype::BF16),
-            router_w: Tensor::spec(&[l, h, cfg.n_routed_experts], Dtype::F32),
+            router_w: Tensor::spec(&[l, h, cfg.n_routed_experts], Dtype::BF16),
             w_gate: Tensor::spec(&[l, e_local, h, cfg.moe_intermediate_size], exp_dt),
             w_up: Tensor::spec(&[l, e_local, h, cfg.moe_intermediate_size], exp_dt),
             w_down: Tensor::spec(&[l, e_local, cfg.moe_intermediate_size, h], exp_dt),
@@ -273,18 +273,18 @@ impl DeepSeekV4Shard {
             hc_pre_moe: Tensor::zeros(&[l, cfg.hc_mult]),
             hc_post_moe: Tensor::zeros(&[l, cfg.hc_mult]),
             attn_norm_g: Tensor::ones(&[l, h]),
-            wq_a: (Tensor::randn(&[l, h, cfg.q_lora_rank]) * scale).to_bf16(),
+            wq_a: (Tensor::randn(&[l, h, cfg.q_lora_rank]) * scale).cast(exp_dt),
             q_norm_g: Tensor::ones(&[l, cfg.q_lora_rank]),
             wq_b: (Tensor::randn(&[l, cfg.q_lora_rank, q_out_local]) * (1.0 / (cfg.q_lora_rank as f64).sqrt())).to_bf16(),
-            wk: (Tensor::randn(&[l, h, kv_out]) * scale).to_bf16(),
-            wv: (Tensor::randn(&[l, h, kv_out]) * scale).to_bf16(),
+            wk: (Tensor::randn(&[l, h, kv_out]) * scale).cast(exp_dt),
+            wv: (Tensor::randn(&[l, h, kv_out]) * scale).cast(exp_dt),
             wo_a: (Tensor::randn(&[l, q_out_local, cfg.o_lora_rank]) * (1.0 / ((cfg.num_attention_heads * cfg.head_dim) as f64).sqrt())).to_bf16(),
-            wo_b: (Tensor::randn(&[l, cfg.o_lora_rank, h]) * (1.0 / (cfg.o_lora_rank as f64).sqrt())).to_bf16(),
+            wo_b: (Tensor::randn(&[l, cfg.o_lora_rank, h]) * (1.0 / (cfg.o_lora_rank as f64).sqrt())).cast(exp_dt),
             moe_norm_g: Tensor::ones(&[l, h]),
             shared_gate: (Tensor::randn(&[l, h, shared_inter_local]) * scale).to_bf16(),
             shared_up: (Tensor::randn(&[l, h, shared_inter_local]) * scale).to_bf16(),
             shared_down: (Tensor::randn(&[l, shared_inter_local, h]) * moe_scale).to_bf16(),
-            router_w: Tensor::randn(&[l, h, cfg.n_routed_experts]) * 0.02,
+            router_w: (Tensor::randn(&[l, h, cfg.n_routed_experts]) * 0.02).to_bf16(),
             w_gate: (Tensor::randn(&[l, e_local, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
             w_up: (Tensor::randn(&[l, e_local, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
             w_down: (Tensor::randn(&[l, e_local, cfg.moe_intermediate_size, h]) * moe_scale).cast(exp_dt),
@@ -314,13 +314,13 @@ impl DeepSeekV4Shard {
         let an_g = self.attn_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let h_in = rms_norm(&x_attn, &an_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
 
-        let wqa = self.wq_a.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wqa = self.wq_a.dynamic_slice(layer_idx, 1).squeeze(0).to_bf16();
         let qn_g = self.q_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let wqb = self.wq_b.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wk = self.wk.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wv = self.wv.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wk = self.wk.dynamic_slice(layer_idx, 1).squeeze(0).to_bf16();
+        let wv = self.wv.dynamic_slice(layer_idx, 1).squeeze(0).to_bf16();
         let woa = self.wo_a.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wob = self.wo_b.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wob = self.wo_b.dynamic_slice(layer_idx, 1).squeeze(0).to_bf16();
 
         let q_heads_local = cfg.num_attention_heads / ep_size;
         let q_lat = rms_norm(&h_in.matmul(&wqa), &qn_g, cfg.rms_norm_eps);
@@ -376,7 +376,7 @@ impl DeepSeekV4Shard {
         let shared_out = (s_gate.silu() * s_up).matmul(&sd).reshape(&[b, t, h]);
 
         // Router with DeepSeek-V4 `sqrtsoftplus` scoring + normalized top-6 weights * 1.5
-        let rw = self.router_w.dynamic_slice(layer_idx, 1).squeeze(0);
+        let rw = self.router_w.dynamic_slice(layer_idx, 1).squeeze(0).to_f32();
         let r_scores = m_in.to_f32().matmul(&rw).softplus().sqrt(); // [S, 256]
         let (top_vals, top_idx) = r_scores.top_k(cfg.num_experts_per_tok);
         let top_sum = top_vals.sum_axis(1).unsqueeze(1) + 1e-12;

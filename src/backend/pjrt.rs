@@ -181,8 +181,36 @@ struct PJRT_Buffer_MemoryLayout {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+enum PJRT_NamedValue_Type {
+    String = 0,
+    Int64 = 1,
+    Int64List = 2,
+    Float = 3,
+    Bool = 4,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union PJRT_NamedValue_Union {
+    string_value: *const c_char,
+    int64_value: i64,
+    int64_array_value: *const i64,
+    float_value: f32,
+    bool_value: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct PJRT_NamedValue {
-    _opaque: [u8; 0],
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    name: *const c_char,
+    name_size: usize,
+    ty: PJRT_NamedValue_Type,
+    val: PJRT_NamedValue_Union,
+    value_size: usize,
 }
 
 #[repr(C)]
@@ -1058,9 +1086,89 @@ impl Api {
                 .raw()
                 .PJRT_Client_Create
                 .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Client_Create"))?;
+            let mut opt_names: Vec<Vec<u8>> = Vec::new();
+            let mut opt_str_vals: Vec<Vec<u8>> = Vec::new();
+            let mut options: Vec<PJRT_NamedValue> = Vec::new();
+
+            let mem_frac = std::env::var("JACOBI_GPU_MEMORY_FRACTION")
+                .or_else(|_| std::env::var("XLA_PYTHON_CLIENT_MEM_FRACTION"))
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|&v| v > 0.0 && v < 1.0);
+            let prealloc = std::env::var("JACOBI_GPU_PREALLOCATE")
+                .or_else(|_| std::env::var("XLA_PYTHON_CLIENT_PREALLOCATE"))
+                .ok()
+                .map(|s| !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"));
+            let allocator = std::env::var("JACOBI_GPU_ALLOCATOR")
+                .or_else(|_| std::env::var("XLA_PYTHON_CLIENT_ALLOCATOR"))
+                .ok()
+                .filter(|s| !s.is_empty());
+
+            // Pre-reserve so Vec reallocations never invalidate raw pointers in PJRT_NamedValue.
+            opt_names.reserve(3);
+            opt_str_vals.reserve(1);
+            if let Some(frac) = mem_frac {
+                opt_names.push(b"memory_fraction".to_vec());
+                let name = opt_names.last().unwrap();
+                options.push(PJRT_NamedValue {
+                    struct_size: std::mem::size_of::<PJRT_NamedValue>(),
+                    extension_start: ptr::null_mut(),
+                    name: name.as_ptr() as *const c_char,
+                    name_size: name.len(),
+                    ty: PJRT_NamedValue_Type::Float,
+                    val: PJRT_NamedValue_Union { float_value: frac },
+                    value_size: 1,
+                });
+            }
+            if let Some(flag) = prealloc {
+                opt_names.push(b"preallocate".to_vec());
+                let name = opt_names.last().unwrap();
+                options.push(PJRT_NamedValue {
+                    struct_size: std::mem::size_of::<PJRT_NamedValue>(),
+                    extension_start: ptr::null_mut(),
+                    name: name.as_ptr() as *const c_char,
+                    name_size: name.len(),
+                    ty: PJRT_NamedValue_Type::Bool,
+                    val: PJRT_NamedValue_Union { bool_value: flag },
+                    value_size: 1,
+                });
+            }
+            if let Some(alloc) = allocator {
+                opt_names.push(b"allocator".to_vec());
+                opt_str_vals.push(alloc.into_bytes());
+                let name = opt_names.last().unwrap();
+                let val = opt_str_vals.last().unwrap();
+                options.push(PJRT_NamedValue {
+                    struct_size: std::mem::size_of::<PJRT_NamedValue>(),
+                    extension_start: ptr::null_mut(),
+                    name: name.as_ptr() as *const c_char,
+                    name_size: name.len(),
+                    ty: PJRT_NamedValue_Type::String,
+                    val: PJRT_NamedValue_Union {
+                        string_value: val.as_ptr() as *const c_char,
+                    },
+                    value_size: val.len(),
+                });
+            }
+
             let mut args: PJRT_Client_Create_Args = std::mem::zeroed();
             args.struct_size = std::mem::size_of::<PJRT_Client_Create_Args>();
-            self.check_err(create_fn(&mut args))?;
+            if !options.is_empty() {
+                args.create_options = options.as_ptr();
+                args.num_options = options.len();
+            }
+            let create_res = self.check_err(create_fn(&mut args));
+            if create_res.is_err() && !options.is_empty() {
+                args.create_options = ptr::null();
+                args.num_options = 0;
+                args.client = ptr::null_mut();
+                self.check_err(create_fn(&mut args))?;
+            } else {
+                create_res?;
+            }
+            drop(options);
+            drop(opt_str_vals);
+            drop(opt_names);
             if args.client.is_null() {
                 return Err(Error::msg("PJRT_Client_Create returned null client"));
             }
