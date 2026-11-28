@@ -60,7 +60,7 @@ pub mod prelude {
         self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, Dropout, Embedding, LayerNorm,
         Linear, RmsNorm,
     };
-    pub use crate::optim::{self, Adam, AdamW, Sgd};
+    pub use crate::optim::{self, Adam, AdamW, Ema, Muon, RMSprop, Sgd};
     pub use crate::rng::{manual_seed, rand, rand_uniform, randint, randn, randperm, set_seed};
     pub use crate::runtime::{Backend, HostTensor, Prefetcher, backend_name, use_backend};
     pub use crate::tensor::{Tensor, einsum};

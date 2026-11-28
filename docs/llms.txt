@@ -22,7 +22,7 @@ use jacobi::prelude::*;
 `jacobi::prelude` exports:
 `Error`, `Result`, `Dtype`, `with_autocast`, `Module`, `#[module]`, `Tensor`, `einsum`,
 `nn` (`Linear`, `Conv1d`, `Conv2d`, `Conv3d`, `BatchNorm2d`, `BatchNormStats`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`),
-`optim` (`Sgd`, `Adam`, `AdamW`),
+`optim` (`Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`),
 `manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`,
 `Backend`, `HostTensor`, `Prefetcher`, `use_backend`, `backend_name`,
 `jit`, `jit_autocast`, `eval`, `grad`, `value_and_grad`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `JitFn`, `PendingCall`,
@@ -138,8 +138,11 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `Sgd::new(&model, lr)`, `Sgd::with_momentum(&model, lr, momentum)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
 - `Adam::new(&model, lr)`, `.betas(b1, b2)`, `.eps(eps)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
 - `AdamW::new(&model, lr)`, `.weight_decay(wd)`, `.betas(b1, b2)`, `.eps(eps)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
+- `RMSprop::new(&model, lr)`, `RMSprop::with_momentum(&model, lr, momentum)`, `.alpha(a)`, `.eps(eps)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
+- `Muon::new(&model, lr)`, `.momentum(m)`, `.nesterov(bool)`, `.ns_steps(n)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
+- `Ema::new(&model, decay)`, `.step(&model)`, `.params() -> &M`, `.copy_to(&mut model)`
 - `optim::global_norm(&grads)`, `optim::clip_grad_norm(&mut grads, max_norm)`, `optim::clip_grad_value(&mut grads, lo, hi)`
-- `optim::cosine_decay(lr, step, total_steps)`, `optim::warmup_cosine(lr, step, warmup_steps, total_steps)`
+- `optim::linear_warmup(lr, step, warmup_steps)`, `optim::step_decay(lr, step, step_size, gamma)`, `optim::one_cycle(max_lr, step, total_steps, pct_start)`, `optim::cosine_decay(lr, step, total_steps)`, `optim::warmup_cosine(lr, step, warmup_steps, total_steps)`
 
 ## 7. Runtime, Hugging Face, and I/O
 

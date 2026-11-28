@@ -1346,3 +1346,78 @@ fn everyday_tensor_helpers() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn schedules_ema_rmsprop_and_muon() -> Result<()> {
+    init_cpu();
+    manual_seed(7);
+
+    // Schedules
+    assert!((optim::linear_warmup(1.0, 0, 4) - 0.25).abs() < 1e-9);
+    assert!((optim::linear_warmup(1.0, 3, 4) - 1.0).abs() < 1e-9);
+    assert!((optim::linear_warmup(1.0, 10, 4) - 1.0).abs() < 1e-9);
+    assert!((optim::step_decay(1.0, 0, 5, 0.5) - 1.0).abs() < 1e-9);
+    assert!((optim::step_decay(1.0, 5, 5, 0.5) - 0.5).abs() < 1e-9);
+    assert!((optim::step_decay(1.0, 10, 5, 0.5) - 0.25).abs() < 1e-9);
+    let oc_start = optim::one_cycle(0.1, 0, 100, 0.3);
+    let oc_peak = optim::one_cycle(0.1, 30, 100, 0.3);
+    let oc_end = optim::one_cycle(0.1, 100, 100, 0.3);
+    assert!(oc_start < 0.01 && (oc_peak - 0.1).abs() < 1e-6 && oc_end < oc_start);
+
+    // EMA
+    let mut w = Tensor::from_f32(&[0.0, 0.0], &[2]);
+    let mut ema = Ema::new(&w, 0.9);
+    w = Tensor::from_f32(&[10.0, 20.0], &[2]);
+    ema.step(&w);
+    assert_close(&ema.params().to_vec_f32()?, &[1.0, 2.0], 1e-5);
+    ema.copy_to(&mut w);
+    assert_close(&w.to_vec_f32()?, &[1.0, 2.0], 1e-5);
+
+    // RMSprop converges on a solvable linear target inside jit
+    let x = Tensor::randn(&[16, 4]);
+    let true_w = Tensor::from_f32(&[1.0, -0.5, 0.25, 0.75, -1.0, 0.5, 0.5, -0.25], &[4, 2]);
+    let y = x.matmul(&true_w);
+    let mut lin = Linear::new(4, 2);
+    let mut rms = RMSprop::new(&lin, 0.05);
+    let loss0 = nn::mse(&lin.forward(&x), &y).item()?;
+    let step_rms = jit(
+        |(mut m, mut opt, xi, yi): (Linear, RMSprop<Linear>, Tensor, Tensor)| {
+            let g = grad(|model: Linear| nn::mse(&model.forward(&xi), &yi), &m);
+            opt.step(&mut m, &g);
+            (m, opt)
+        },
+    );
+    for _ in 0..40 {
+        (lin, rms) = step_rms.call((lin, rms, x.clone(), y.clone()))?;
+    }
+    let loss1 = nn::mse(&lin.forward(&x), &y).item()?;
+    assert!(
+        loss1 < loss0 * 0.1,
+        "RMSprop did not converge: {} -> {}",
+        loss0,
+        loss1
+    );
+
+    // Muon converges on Linear (2D w + 1D b) inside jit
+    let mut lin2 = Linear::new(4, 2);
+    let mut muon = Muon::new(&lin2, 0.05).weight_decay(0.01);
+    let mloss0 = nn::mse(&lin2.forward(&x), &y).item()?;
+    let step_muon = jit(
+        |(mut m, mut opt, xi, yi): (Linear, Muon<Linear>, Tensor, Tensor)| {
+            let g = grad(|model: Linear| nn::mse(&model.forward(&xi), &yi), &m);
+            opt.step(&mut m, &g);
+            (m, opt)
+        },
+    );
+    for _ in 0..40 {
+        (lin2, muon) = step_muon.call((lin2, muon, x.clone(), y.clone()))?;
+    }
+    let mloss1 = nn::mse(&lin2.forward(&x), &y).item()?;
+    assert!(
+        mloss1 < mloss0 * 0.1,
+        "Muon did not converge: {} -> {}",
+        mloss0,
+        mloss1
+    );
+    Ok(())
+}
