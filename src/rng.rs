@@ -41,6 +41,7 @@ thread_local! {
 /// as well as all random tensor operations (`Tensor::rand`, `Tensor::randn`, `Tensor::randint`,
 /// `Tensor::randperm`, `nn::dropout`, `Tensor::sample`) both eagerly and inside `jit`/`for_loop`/`vmap`.
 pub fn manual_seed(seed: u64) {
+    crate::ir::trace::flush_lazy_graph();
     DEFAULT_RNG.with(|cell| {
         *cell.borrow_mut() = DefaultRngState::Seed([seed as u32, (seed >> 32) as u32]);
     });

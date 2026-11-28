@@ -12,7 +12,7 @@ use std::rc::Rc;
 use crate::backend::pjrt::Buffer;
 use crate::error::{Error, Result};
 use crate::ir::graph::Dtype;
-use crate::tensor::{Tensor, TensorInner};
+use crate::tensor::Tensor;
 
 // Standard DLPack device type codes (dlpack.h).
 pub const K_DL_CPU: i32 = 1;
@@ -248,15 +248,9 @@ impl Drop for DlPackCapsule {
 /// whenever supported by the backend (`kDLCPU`, `kDLCUDA`, `kDLROCM`, `kDLOneAPI`), and falls back
 /// seamlessly to an owned native-endian host `kDLCPU` buffer otherwise.
 pub fn to_dlpack(tensor: &Tensor) -> Result<DlPackCapsule> {
-    let concrete = match &tensor.inner {
-        TensorInner::Concrete(c) => c,
-        TensorInner::Traced(_) | TensorInner::Abstract { .. } => {
-            return Err(Error::msg(
-                "to_dlpack() requires a concrete tensor outside jit/grad/vmap",
-            ));
-        }
-        TensorInner::Error(e) => return Err(e.clone()),
-    };
+    let concrete = tensor
+        .materialize()
+        .map_err(|_| Error::msg("to_dlpack() requires a concrete tensor outside jit/grad/vmap"))?;
 
     let dl_dtype = DLDataType::from_dtype(concrete.dtype)?;
     let mut shape_box: Box<[i64]> = concrete

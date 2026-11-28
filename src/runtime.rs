@@ -118,6 +118,7 @@ pub fn use_backend(backend: Backend) -> Result<Engine> {
 
 /// Set an explicitly configured `Engine` as the active default for the current thread.
 pub fn set_engine(engine: Engine) {
+    crate::ir::trace::flush_lazy_graph();
     DEFAULT_ENGINE.with(|cell| {
         *cell.borrow_mut() = Some(engine);
     });

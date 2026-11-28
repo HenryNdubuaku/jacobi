@@ -1,13 +1,13 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::ir::emit::build_module;
 use crate::ir::graph::{BVal, Dtype, Graph, OpKind, Precision, Val};
 use crate::runtime::Engine;
-use crate::tensor::{ConcreteTensor, Tensor, TensorInner, TracedTensor};
+use crate::tensor::{ConcreteTensor, LazyHandle, LazySlot, Tensor, TensorInner, TracedTensor};
 
 static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -198,6 +198,42 @@ impl ActiveTrace {
                 self.captured.push((val.id, c.clone()));
                 Ok(BVal { val, bdims: 0 })
             }
+            TensorInner::Lazy(h) => {
+                // Fast path: if this lazy tensor belongs to the SAME pending lazy graph we are
+                // currently extending, reuse its SSA node directly with zero flush!
+                let pending_same = match &*h.slot.borrow() {
+                    LazySlot::Pending { graph_id, val } if *graph_id == self.trace_id => {
+                        Some(val.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(val) = pending_same {
+                    return Ok(BVal { val, bdims: 0 });
+                }
+                if matches!(&*h.slot.borrow(), LazySlot::Pending { .. }) {
+                    flush_lazy_graph();
+                }
+                let c = match &*h.slot.borrow() {
+                    LazySlot::Realized(c) => c.clone(),
+                    LazySlot::Failed(e) => return Err(e.clone()),
+                    LazySlot::Pending { .. } => {
+                        return Err(Error::msg("lazy tensor was not realized after graph flush"));
+                    }
+                };
+                let key = Rc::as_ptr(&c.buffer) as usize;
+                if let Some(&node_id) = self.captured_by_ptr.get(&key) {
+                    return Ok(BVal {
+                        val: self.graph.val(node_id),
+                        bdims: 0,
+                    });
+                }
+                let val = self
+                    .graph
+                    .emit(OpKind::Input, vec![], c.shape.clone(), c.dtype);
+                self.captured_by_ptr.insert(key, val.id);
+                self.captured.push((val.id, c));
+                Ok(BVal { val, bdims: 0 })
+            }
             TensorInner::Abstract { .. } => Err(Error::msg(
                 "abstract Tensor::spec cannot be captured directly inside a trace; pass it as a function argument",
             )),
@@ -224,12 +260,159 @@ impl ActiveTrace {
     }
 }
 
+const LAZY_MAX_NODES: usize = 128;
+
+struct LazyGraph {
+    engine: Engine,
+    trace: ActiveTrace,
+    handles: Vec<Weak<RefCell<LazySlot>>>,
+}
+
 thread_local! {
     static ACTIVE_TRACE: RefCell<Option<ActiveTrace>> = const { RefCell::new(None) };
+    static LAZY_STATE: RefCell<Option<LazyGraph>> = const { RefCell::new(None) };
+    static LAZY_FLUSH_COUNT: Cell<u64> = const { Cell::new(0) };
     static AUTOCAST_DTYPE: RefCell<Option<Dtype>> = const { RefCell::new(None) };
     static ACTIVE_PRECISION: RefCell<Precision> = const { RefCell::new(Precision::Default) };
     static DEBUG_NANS: RefCell<bool> = const { RefCell::new(false) };
     static DEBUG_PRINT_CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Return how many fused lazy-eager XLA flushes have occurred on the current thread.
+pub fn lazy_flush_count() -> u64 {
+    LAZY_FLUSH_COUNT.with(|c| c.get())
+}
+
+/// Flush any pending lazy-eager operations on the current thread into one fused XLA execution.
+///
+/// Called automatically whenever tensor values are read (`.item()`, `.to_host()`, `.save()`,
+/// `debug_print`), passed into `jit`/`pmap`/`shard_map`, or when the pending graph reaches
+/// `128` ops. Calling `sync()` manually is optional and useful for benchmarking boundaries.
+pub fn flush_lazy_graph() {
+    let Some(lazy) = LAZY_STATE.with(|cell| cell.borrow_mut().take()) else {
+        return;
+    };
+
+    let engine = lazy.engine;
+    let trace = lazy.trace;
+    let mut live_slots: Vec<(Rc<RefCell<LazySlot>>, Val)> = Vec::new();
+    for weak in lazy.handles {
+        if let Some(rc) = weak.upgrade() {
+            let pending_val = match &*rc.borrow() {
+                LazySlot::Pending { graph_id, val } if *graph_id == trace.trace_id => {
+                    Some(val.clone())
+                }
+                _ => None,
+            };
+            if let Some(val) = pending_val {
+                live_slots.push((rc, val));
+            }
+        }
+    }
+
+    let uses_rng = trace.rng_param_id.is_some();
+    if live_slots.is_empty() && !uses_rng && trace.debug_prints.is_empty() {
+        return;
+    }
+
+    let fail_all = |err: Error| {
+        for (slot, _) in &live_slots {
+            *slot.borrow_mut() = LazySlot::Failed(err.clone());
+        }
+    };
+
+    for (_, c) in &trace.captured {
+        if c.engine != engine {
+            fail_all(Error::msg(
+                "cannot mix tensors from different PJRT Engine instances",
+            ));
+            return;
+        }
+    }
+
+    let mut out_vals: Vec<Val> = live_slots.iter().map(|(_, v)| v.clone()).collect();
+    if uses_rng {
+        if let Some(rng_out) = trace.rng_current.clone() {
+            out_vals.push(rng_out);
+        }
+    }
+    let mut debug_meta: Vec<(String, Dtype)> = Vec::with_capacity(trace.debug_prints.len());
+    for (label, val) in &trace.debug_prints {
+        debug_meta.push((label.clone(), val.dtype));
+        out_vals.push(val.clone());
+    }
+
+    let param_ids = trace.all_param_ids();
+    let mlir = build_module(&trace.graph.nodes, &param_ids, &out_vals);
+    let exec = match engine.compile(&mlir) {
+        Ok(e) => e,
+        Err(e) => {
+            fail_all(e);
+            return;
+        }
+    };
+
+    let mut owned_rng: Option<crate::backend::pjrt::Buffer> = None;
+    if uses_rng {
+        match crate::rng::take_rng_device_buffer(&engine) {
+            Ok(buf) => owned_rng = Some(buf),
+            Err(e) => {
+                fail_all(e);
+                return;
+            }
+        }
+    }
+    let mut buf_refs: Vec<&crate::backend::pjrt::Buffer> =
+        Vec::with_capacity(trace.captured.len() + usize::from(uses_rng));
+    for (_, c) in &trace.captured {
+        buf_refs.push(&c.buffer);
+    }
+    if let Some(ref rng_buf) = owned_rng {
+        buf_refs.push(rng_buf);
+    }
+
+    let mut outputs = match engine.run_buffer_refs(&exec, &buf_refs) {
+        Ok(o) => o,
+        Err(e) => {
+            fail_all(e);
+            return;
+        }
+    };
+    LAZY_FLUSH_COUNT.with(|c| c.set(c.get() + 1));
+
+    if !debug_meta.is_empty() {
+        let split_at = outputs.len().saturating_sub(debug_meta.len());
+        let debug_bufs = outputs.split_off(split_at);
+        for (buf, (label, dt)) in debug_bufs.iter().zip(&debug_meta) {
+            if let Ok(host) = engine.download(buf) {
+                emit_debug_host(label, &host, *dt);
+            }
+        }
+    }
+    if uses_rng {
+        if let Some(next_rng_buf) = outputs.pop() {
+            crate::rng::store_rng_device_buffer(engine.clone(), next_rng_buf);
+        }
+    }
+
+    for ((slot, val), buf) in live_slots.into_iter().zip(outputs) {
+        let concrete = ConcreteTensor {
+            engine: engine.clone(),
+            buffer: Rc::new(buf),
+            shape: val.shape,
+            dtype: val.dtype,
+        };
+        if debug_nans_enabled() && concrete.dtype.is_float() {
+            let tmp = Tensor {
+                inner: TensorInner::Concrete(concrete.clone()),
+            };
+            if let Err(e) = check_tensor_nans("eager output", &tmp) {
+                *slot.borrow_mut() = LazySlot::Failed(e);
+                continue;
+            }
+        }
+        *slot.borrow_mut() = LazySlot::Realized(concrete);
+    }
 }
 
 /// Enable or disable runtime `NaN`/`Inf` checking on all floating-point outputs produced by
@@ -467,6 +650,9 @@ impl Drop for TraceGuard {
 /// Push a fresh `ActiveTrace` onto the thread-local stack, run `f`, and return both `f`'s
 /// result and the completed `ActiveTrace`. Always restores any previous trace even on panic.
 pub fn with_new_trace<R>(f: impl FnOnce() -> R) -> (R, ActiveTrace) {
+    if !is_tracing() {
+        flush_lazy_graph();
+    }
     let prev = ACTIVE_TRACE.with(|cell| cell.borrow_mut().replace(ActiveTrace::new()));
     let mut guard = TraceGuard { prev };
     let out = f();
@@ -487,7 +673,7 @@ pub fn with_active_trace<R>(f: impl FnOnce(&mut ActiveTrace) -> R) -> Option<R> 
     })
 }
 
-/// Execute an op either inside the active trace or eagerly on the PJRT device.
+/// Execute an op either inside the active trace (`jit`/`grad`/`vmap`) or lazily fused in eager mode.
 #[track_caller]
 pub fn trace_or_eager(
     engine_hint: Option<&Engine>,
@@ -514,68 +700,102 @@ pub fn trace_or_eager(
         },
     };
 
-    let (res, trace) = with_new_trace(|| with_active_trace(f).unwrap());
-    let bval = match res {
-        Ok(b) => b,
-        Err(e) => return Tensor::from_error(e.with_location(loc)),
-    };
-    if let Some(e) = trace.error {
-        return Tensor::from_error(e.with_location(loc));
+    // If a pending lazy graph belongs to a different Engine or exceeded the batch cap, flush it.
+    let need_pre_flush = LAZY_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|lg| lg.engine != engine || lg.trace.graph.nodes.len() >= LAZY_MAX_NODES)
+    });
+    if need_pre_flush {
+        flush_lazy_graph();
     }
 
-    let uses_rng = trace.rng_param_id.is_some();
-    let param_ids = trace.all_param_ids();
-    let out_val: Val = bval.val.clone();
-    let mut out_vals = vec![out_val.clone()];
-    if uses_rng {
-        if let Some(rng_out) = trace.rng_current.clone() {
-            out_vals.push(rng_out);
-        }
-    }
-    let mlir = build_module(&trace.graph.nodes, &param_ids, &out_vals);
-    let exec = match engine.compile(&mlir) {
-        Ok(e) => e,
-        Err(e) => return Tensor::from_error(e),
-    };
+    // Take or create the thread-local pending LazyGraph for `engine`.
+    let mut lazy = LAZY_STATE
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_else(|| LazyGraph {
+            engine: engine.clone(),
+            trace: ActiveTrace::new(),
+            handles: Vec::new(),
+        });
 
-    let mut owned_rng: Option<crate::backend::pjrt::Buffer> = None;
-    for (_, c) in &trace.captured {
-        if c.engine != engine {
-            return Tensor::from_error(Error::msg(
-                "cannot mix tensors from different PJRT Engine instances",
-            ));
+    // Snapshot graph lengths so an error in `f` never corrupts earlier live lazy tensors.
+    let prev_nodes = lazy.trace.graph.nodes.len();
+    let prev_caps = lazy.trace.captured.len();
+    let prev_debug = lazy.trace.debug_prints.len();
+    let prev_rng_param = lazy.trace.rng_param_id;
+    let prev_rng_cur = lazy.trace.rng_current.clone();
+
+    // Install `lazy.trace` as `ACTIVE_TRACE` so nested helper ops fuse directly into it.
+    let prev_active = ACTIVE_TRACE.with(|cell| cell.borrow_mut().replace(lazy.trace));
+    let mut guard = TraceGuard { prev: prev_active };
+    let res = with_active_trace(f).unwrap();
+    let mut trace = ACTIVE_TRACE
+        .with(|cell| cell.borrow_mut().take())
+        .expect("lazy trace missing");
+    ACTIVE_TRACE.with(|cell| {
+        *cell.borrow_mut() = guard.prev.take();
+    });
+
+    let (bval_opt, err_opt) = match res {
+        Ok(b) => match trace.error.take() {
+            Some(err) => (None, Some(err)),
+            None => (Some(b), None),
+        },
+        Err(e) => (None, Some(trace.error.take().unwrap_or(e))),
+    };
+    if let Some(err) = err_opt {
+        // Roll back any partial nodes/captures emitted by the failing op.
+        trace.graph.nodes.truncate(prev_nodes);
+        if trace.captured.len() > prev_caps {
+            for (_, c) in trace.captured.drain(prev_caps..) {
+                let key = Rc::as_ptr(&c.buffer) as usize;
+                trace.captured_by_ptr.remove(&key);
+            }
         }
-    }
-    if uses_rng {
-        match crate::rng::take_rng_device_buffer(&engine) {
-            Ok(buf) => owned_rng = Some(buf),
-            Err(e) => return Tensor::from_error(e),
-        }
-    }
-    let mut buf_refs: Vec<&crate::backend::pjrt::Buffer> =
-        Vec::with_capacity(trace.captured.len() + usize::from(uses_rng));
-    for (_, c) in &trace.captured {
-        buf_refs.push(&c.buffer);
-    }
-    if let Some(ref rng_buf) = owned_rng {
-        buf_refs.push(rng_buf);
+        trace.debug_prints.truncate(prev_debug);
+        trace.rng_param_id = prev_rng_param;
+        trace.rng_current = prev_rng_cur;
+        // Clear CSE intern table for safety after truncating nodes.
+        trace.graph.interned = vec![HashMap::new()];
+        lazy.trace = trace;
+        LAZY_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(lazy);
+        });
+        return Tensor::from_error(err.with_location(loc));
     }
 
-    let mut outputs = match engine.run_buffer_refs(&exec, &buf_refs) {
-        Ok(o) => o,
-        Err(e) => return Tensor::from_error(e),
+    let bval = bval_opt.unwrap();
+    let out_val = bval.val;
+    let shape = out_val.shape.clone();
+    let dtype = out_val.dtype;
+    let graph_id = trace.trace_id;
+    let slot = Rc::new(RefCell::new(LazySlot::Pending {
+        graph_id,
+        val: out_val,
+    }));
+    lazy.handles.push(Rc::downgrade(&slot));
+    let should_flush_now = debug_nans_enabled() || trace.graph.nodes.len() >= LAZY_MAX_NODES;
+    lazy.trace = trace;
+    LAZY_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(lazy);
+    });
+
+    let tensor = Tensor {
+        inner: TensorInner::Lazy(LazyHandle {
+            engine,
+            shape,
+            dtype,
+            slot,
+        }),
     };
-    if uses_rng {
-        if let Some(next_rng_buf) = outputs.pop() {
-            crate::rng::store_rng_device_buffer(engine.clone(), next_rng_buf);
+    if should_flush_now {
+        flush_lazy_graph();
+        if let Err(e) = tensor.check() {
+            return Tensor::from_error(e.with_location(loc));
         }
     }
-    let buf = outputs.remove(0);
-    let out = Tensor::from_device_buffer(engine, buf, out_val.shape, out_val.dtype);
-    if let Err(e) = check_tensor_nans("eager output", &out) {
-        return Tensor::from_error(e);
-    }
-    out
+    tensor
 }
 
 /// Find an `Engine` from a slice of tensors (returning the first error if any tensor is an Error).
@@ -593,6 +813,20 @@ pub fn find_engine(tensors: &[&Tensor]) -> Result<Option<Engine>> {
                     }
                 } else {
                     engine = Some(c.engine.clone());
+                }
+            }
+            TensorInner::Lazy(h) => {
+                if let LazySlot::Failed(e) = &*h.slot.borrow() {
+                    return Err(e.clone());
+                }
+                if let Some(ref existing) = engine {
+                    if existing != &h.engine {
+                        return Err(Error::msg(
+                            "cannot combine tensors from different PJRT Engine instances",
+                        ));
+                    }
+                } else {
+                    engine = Some(h.engine.clone());
                 }
             }
             TensorInner::Traced(_) | TensorInner::Abstract { .. } => {}

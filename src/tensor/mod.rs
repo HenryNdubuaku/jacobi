@@ -7,14 +7,17 @@ mod vision;
 
 pub use einsum::{einsum, einsum_in};
 
+use std::cell::RefCell;
 use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::rc::Rc;
 
 use crate::backend::pjrt::Buffer;
 use crate::error::{Error, Result};
-use crate::ir::graph::{BVal, Dtype, OpKind, per_shape};
-use crate::ir::trace::{find_engine, is_tracing, trace_or_eager, with_active_trace};
+use crate::ir::graph::{BVal, Dtype, OpKind, Val, per_shape};
+use crate::ir::trace::{
+    find_engine, flush_lazy_graph, is_tracing, trace_or_eager, with_active_trace,
+};
 use crate::runtime::{Engine, HostTensor};
 
 #[derive(Clone)]
@@ -31,9 +34,24 @@ pub(crate) struct TracedTensor {
     pub bval: BVal,
 }
 
+pub(crate) enum LazySlot {
+    Pending { graph_id: u64, val: Val },
+    Realized(ConcreteTensor),
+    Failed(Error),
+}
+
+#[derive(Clone)]
+pub(crate) struct LazyHandle {
+    pub engine: Engine,
+    pub shape: Vec<usize>,
+    pub dtype: Dtype,
+    pub slot: Rc<RefCell<LazySlot>>,
+}
+
 #[derive(Clone)]
 pub(crate) enum TensorInner {
     Concrete(ConcreteTensor),
+    Lazy(LazyHandle),
     Traced(TracedTensor),
     Abstract { shape: Vec<usize>, dtype: Dtype },
     Error(Error),
@@ -57,6 +75,12 @@ impl fmt::Debug for Tensor {
                 .field("shape", &c.shape)
                 .field("dtype", &c.dtype)
                 .field("backend", &c.engine.backend_name())
+                .finish(),
+            TensorInner::Lazy(h) => f
+                .debug_struct("Tensor::Lazy")
+                .field("shape", &h.shape)
+                .field("dtype", &h.dtype)
+                .field("backend", &h.engine.backend_name())
                 .finish(),
             TensorInner::Traced(t) => f
                 .debug_struct("Tensor::Traced")
@@ -108,49 +132,67 @@ impl Tensor {
         }
     }
 
-    pub(crate) fn share_buffer(&self, engine: &Engine) -> Result<Rc<Buffer>> {
+    pub(crate) fn materialize(&self) -> Result<ConcreteTensor> {
         match &self.inner {
-            TensorInner::Concrete(c) => {
-                if &c.engine != engine {
-                    return Err(Error::msg("tensor belongs to a different Engine instance"));
+            TensorInner::Concrete(c) => Ok(c.clone()),
+            TensorInner::Lazy(h) => {
+                if matches!(&*h.slot.borrow(), LazySlot::Pending { .. }) {
+                    flush_lazy_graph();
                 }
-                Ok(Rc::clone(&c.buffer))
+                match &*h.slot.borrow() {
+                    LazySlot::Realized(c) => Ok(c.clone()),
+                    LazySlot::Failed(e) => Err(e.clone()),
+                    LazySlot::Pending { .. } => {
+                        Err(Error::msg("lazy tensor was not realized after graph flush"))
+                    }
+                }
             }
-            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
-                "cannot extract device buffer from a traced or abstract tensor",
-            )),
+            TensorInner::Traced(_) | TensorInner::Abstract { .. } => {
+                Err(Error::msg("cannot materialize a traced or abstract tensor"))
+            }
             TensorInner::Error(e) => Err(e.clone()),
         }
+    }
+
+    /// Force evaluation of any pending lazy eager operations producing this tensor.
+    ///
+    /// Reading data (`.item()`, `.to_host()`, `.to_vec_f32()`, `.save()`) flushes automatically,
+    /// so calling `.eval()` is optional and mainly useful for explicit benchmarking barriers.
+    pub fn eval(&self) -> Result<()> {
+        match &self.inner {
+            TensorInner::Lazy(_) => {
+                let _ = self.materialize()?;
+                Ok(())
+            }
+            TensorInner::Error(e) => Err(e.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn share_buffer(&self, engine: &Engine) -> Result<Rc<Buffer>> {
+        let c = self.materialize()?;
+        if &c.engine != engine {
+            return Err(Error::msg("tensor belongs to a different Engine instance"));
+        }
+        Ok(Rc::clone(&c.buffer))
     }
 
     /// Return the addressable PJRT device index on which this concrete tensor currently resides.
     pub fn device_index(&self) -> Result<usize> {
-        match &self.inner {
-            TensorInner::Concrete(c) => c.buffer.device_index(),
-            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
-                "device_index() is only available on concrete tensors outside jit/pmap",
-            )),
-            TensorInner::Error(e) => Err(e.clone()),
-        }
+        let c = self.materialize()?;
+        c.buffer.device_index()
     }
 
     /// Copy this concrete tensor onto addressable PJRT device `device_idx`.
     pub fn to_device(&self, device_idx: usize) -> Result<Tensor> {
-        match &self.inner {
-            TensorInner::Concrete(c) => {
-                let buf = c.engine.copy_to_device(&c.buffer, device_idx)?;
-                Ok(Self::from_device_buffer(
-                    c.engine.clone(),
-                    buf,
-                    c.shape.clone(),
-                    c.dtype,
-                ))
-            }
-            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
-                "to_device() cannot be called on a traced or abstract tensor",
-            )),
-            TensorInner::Error(e) => Err(e.clone()),
-        }
+        let c = self.materialize()?;
+        let buf = c.engine.copy_to_device(&c.buffer, device_idx)?;
+        Ok(Self::from_device_buffer(
+            c.engine.clone(),
+            buf,
+            c.shape,
+            c.dtype,
+        ))
     }
 
     pub(crate) fn take_or_duplicate_buffer(self, engine: &Engine) -> Result<Buffer> {
@@ -160,6 +202,28 @@ impl Tensor {
                     return Err(Error::msg("tensor belongs to a different Engine instance"));
                 }
                 match Rc::try_unwrap(c.buffer) {
+                    Ok(buf) => Ok(buf),
+                    Err(shared) => engine.duplicate(&shared),
+                }
+            }
+            TensorInner::Lazy(h) => {
+                if matches!(&*h.slot.borrow(), LazySlot::Pending { .. }) {
+                    flush_lazy_graph();
+                }
+                let c = match &*h.slot.borrow() {
+                    LazySlot::Realized(c) => c.clone(),
+                    LazySlot::Failed(e) => return Err(e.clone()),
+                    LazySlot::Pending { .. } => {
+                        return Err(Error::msg("lazy tensor was not realized after graph flush"));
+                    }
+                };
+                if &c.engine != engine {
+                    return Err(Error::msg("tensor belongs to a different Engine instance"));
+                }
+                // Drop the slot reference if uniquely held so buffer donation still moves zero-copy.
+                let buffer_rc = c.buffer;
+                drop(h);
+                match Rc::try_unwrap(buffer_rc) {
                     Ok(buf) => Ok(buf),
                     Err(shared) => engine.duplicate(&shared),
                 }
@@ -424,6 +488,7 @@ impl Tensor {
     pub fn shape(&self) -> Vec<usize> {
         match &self.inner {
             TensorInner::Concrete(c) => c.shape.clone(),
+            TensorInner::Lazy(h) => h.shape.clone(),
             TensorInner::Traced(t) => per_shape(&t.bval),
             TensorInner::Abstract { shape, .. } => shape.clone(),
             TensorInner::Error(_) => vec![],
@@ -433,6 +498,7 @@ impl Tensor {
     pub fn raw_shape(&self) -> &[usize] {
         match &self.inner {
             TensorInner::Concrete(c) => &c.shape,
+            TensorInner::Lazy(h) => &h.shape,
             TensorInner::Traced(t) => &t.bval.val.shape,
             TensorInner::Abstract { shape, .. } => shape,
             TensorInner::Error(_) => &[],
@@ -461,6 +527,7 @@ impl Tensor {
     pub fn dtype(&self) -> Dtype {
         match &self.inner {
             TensorInner::Concrete(c) => c.dtype,
+            TensorInner::Lazy(h) => h.dtype,
             TensorInner::Traced(t) => t.bval.val.dtype,
             TensorInner::Abstract { dtype, .. } => *dtype,
             TensorInner::Error(_) => Dtype::F32,
@@ -470,6 +537,7 @@ impl Tensor {
     pub fn engine(&self) -> Option<Engine> {
         match &self.inner {
             TensorInner::Concrete(c) => Some(c.engine.clone()),
+            TensorInner::Lazy(h) => Some(h.engine.clone()),
             _ => None,
         }
     }
@@ -477,30 +545,24 @@ impl Tensor {
     pub fn check(&self) -> Result<()> {
         match &self.inner {
             TensorInner::Error(e) => Err(e.clone()),
+            TensorInner::Lazy(h) => match &*h.slot.borrow() {
+                LazySlot::Failed(e) => Err(e.clone()),
+                _ => Ok(()),
+            },
             _ => Ok(()),
         }
     }
 
     pub fn to_host(&self) -> Result<HostTensor> {
-        match &self.inner {
-            TensorInner::Concrete(c) => c.engine.download(&c.buffer),
-            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
-                "cannot call to_host() on a traced or abstract tensor",
-            )),
-            TensorInner::Error(e) => Err(e.clone()),
-        }
+        let c = self.materialize()?;
+        c.engine.download(&c.buffer)
     }
 
     /// Download raw native-endian bytes preserving the exact device dtype (`BF16`, `F16`, `FP8`,
     /// `I16`, `I8`, etc.) without upcasting to `f32`.
     pub fn to_raw_bytes(&self) -> Result<Vec<u8>> {
-        match &self.inner {
-            TensorInner::Concrete(c) => Ok(c.engine.download_raw(&c.buffer)?.2),
-            TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
-                "cannot call to_raw_bytes() on a traced or abstract tensor",
-            )),
-            TensorInner::Error(e) => Err(e.clone()),
-        }
+        let c = self.materialize()?;
+        Ok(c.engine.download_raw(&c.buffer)?.2)
     }
 
     /// Export this concrete tensor as a DLPack [`crate::io::dlpack::DlPackCapsule`]

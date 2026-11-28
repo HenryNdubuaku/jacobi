@@ -2984,3 +2984,48 @@ fn rich_error_traces_pinpoint_caller_location() {
     let rerr = a.reshape(&[5, 5]).check().expect_err("reshape mismatch");
     assert!(rerr.to_string().contains("tests/framework.rs:"));
 }
+
+#[test]
+fn lazy_eager_fusion_batches_ops_into_one_xla_call() {
+    let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
+    sync();
+
+    let a = Tensor::from_f32(&[1.0, -2.0, 3.0, 4.0], &[2, 2]);
+    let b = Tensor::from_f32(&[0.5, 1.5, -1.0, 2.0], &[2, 2]);
+
+    // A multi-op eager chain with shared intermediates flushes in ONE fused XLA call!
+    let before = jacobi::lazy_flush_count();
+    let h = (&a * 2.0 + &b).relu();
+    let y = (&h * &a).sin().sum();
+    let z = h.mean();
+    assert_eq!(
+        jacobi::lazy_flush_count(),
+        before,
+        "ops should stay lazy until materialized"
+    );
+
+    let yv = y.item_f32().expect("y item");
+    assert_eq!(
+        jacobi::lazy_flush_count(),
+        before + 1,
+        "entire eager chain should flush in exactly 1 XLA execution"
+    );
+    // z was realized in the same fused flush, so reading it causes ZERO extra XLA calls!
+    let zv = z.item_f32().expect("z item");
+    assert_eq!(jacobi::lazy_flush_count(), before + 1);
+
+    // Verify exact math against manual values:
+    // a*2+b = [2.5, -2.5, 5.0, 10.0], relu = [2.5, 0.0, 5.0, 10.0]
+    let expected_z = (2.5 + 0.0 + 5.0 + 10.0) / 4.0;
+    let expected_y =
+        (2.5f32 * 1.0).sin() + 0.0f32.sin() + (5.0f32 * 3.0).sin() + (10.0f32 * 4.0).sin();
+    assert!((zv - expected_z).abs() < 1e-5, "{zv} vs {expected_z}");
+    assert!((yv - expected_y).abs() < 1e-4, "{yv} vs {expected_y}");
+
+    // Passing a pending lazy tensor directly into jit auto-materializes cleanly.
+    let pending = &a + &b;
+    let f = jit(|t: Tensor| (&t * 3.0).sum());
+    let out = f.call(pending).expect("jit on lazy tensor");
+    let expected_jit: f32 = [1.5, -0.5, 2.0, 6.0].iter().map(|v| v * 3.0).sum();
+    assert!((out.item_f32().unwrap() - expected_jit).abs() < 1e-4);
+}

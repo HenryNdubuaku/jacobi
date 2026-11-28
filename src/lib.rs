@@ -44,8 +44,9 @@ pub use io::text::SentencePiece;
 pub use io::text::Tokenizer;
 pub use ir::graph::{Dtype, Precision};
 pub use ir::trace::{
-    debug_nans_enabled, debug_print, set_debug_nans, set_default_precision, with_autocast,
-    with_debug_nans, with_debug_print_capture, with_precision,
+    debug_nans_enabled, debug_print, flush_lazy_graph as sync, lazy_flush_count, set_debug_nans,
+    set_default_precision, with_autocast, with_debug_nans, with_debug_print_capture,
+    with_precision,
 };
 pub use jacobi_macros::{Module, module};
 pub use module::{
@@ -84,8 +85,9 @@ pub mod prelude {
     pub use crate::io::text::Tokenizer;
     pub use crate::ir::graph::{Dtype, Precision};
     pub use crate::ir::trace::{
-        debug_nans_enabled, debug_print, set_debug_nans, set_default_precision, with_autocast,
-        with_debug_nans, with_debug_print_capture, with_precision,
+        debug_nans_enabled, debug_print, flush_lazy_graph as sync, set_debug_nans,
+        set_default_precision, with_autocast, with_debug_nans, with_debug_print_capture,
+        with_precision,
     };
     pub use crate::module::{Module, Unravel, ravel_module};
     pub use crate::nn::{
