@@ -1421,3 +1421,67 @@ fn schedules_ema_rmsprop_and_muon() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn initializers_and_sampling() -> Result<()> {
+    init_cpu();
+    manual_seed(99);
+
+    // Kaiming initializers
+    let kn = kaiming_normal(&[64, 32]);
+    assert_eq!(kn.shape(), vec![64, 32]);
+    let expected_std = (2.0_f32 / 64.0).sqrt();
+    let emp_std = kn.std().item()?;
+    assert!(
+        (emp_std - expected_std).abs() < 0.06,
+        "kaiming std {}",
+        emp_std
+    );
+
+    let ku = kaiming_uniform(&[3, 3, 16, 32]);
+    assert_eq!(ku.shape(), vec![3, 3, 16, 32]);
+    let limit = (6.0_f32 / (3.0 * 3.0 * 16.0)).sqrt();
+    assert!(ku.abs().max().item()? <= limit + 1e-5);
+
+    // Bernoulli
+    let bern = bernoulli(0.3, &[4000]);
+    let bvals = bern.to_vec_f32()?;
+    assert!(bvals.iter().all(|&v| v == 0.0 || v == 1.0));
+    let mean = bern.mean().item()?;
+    assert!((mean - 0.3).abs() < 0.04, "bernoulli mean {}", mean);
+
+    // Truncated normal strictly within [lo, hi] and near-zero mean
+    let tn = truncated_normal(&[2000], -1.5, 1.5);
+    let tvals = tn.to_vec_f32()?;
+    assert!(
+        tvals
+            .iter()
+            .all(|&v| v.is_finite() && (-1.5..=1.5).contains(&v))
+    );
+    assert!(tn.mean().item()?.abs() < 0.1);
+    assert!(tn.std().item()? > 0.5);
+
+    // sample_top_k: only top-2 indices (indices 2 and 4) can ever be drawn
+    let logits = Tensor::from_f32(&[-10.0, -5.0, 4.0, -8.0, 5.0, -2.0], &[6]);
+    let draw_topk = jit(|l: Tensor| l.sample_top_k(2, 1.0));
+    for _ in 0..20 {
+        let idx = draw_topk.call(logits.clone())?.item()? as i32;
+        assert!(
+            idx == 2 || idx == 4,
+            "top_k(2) drew unexpected index {}",
+            idx
+        );
+    }
+
+    // sample_top_p: with sharp logits, nucleus p=0.9 only includes index 4 (prob ~0.73) and index 2 (prob ~0.27)
+    let draw_topp = jit(|l: Tensor| l.sample_top_p(0.9, 1.0));
+    for _ in 0..20 {
+        let idx = draw_topp.call(logits.clone())?.item()? as i32;
+        assert!(
+            idx == 2 || idx == 4,
+            "top_p(0.9) drew unexpected index {}",
+            idx
+        );
+    }
+    Ok(())
+}

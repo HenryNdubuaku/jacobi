@@ -17,6 +17,16 @@ pub fn sample(logits: &Tensor) -> Tensor {
     crate::rng::sample(logits)
 }
 
+/// Top-k categorical sampling from a 1D logits vector with temperature scaling.
+pub fn sample_top_k(logits: &Tensor, k: usize, temperature: f64) -> Tensor {
+    crate::rng::sample_top_k(logits, k, temperature)
+}
+
+/// Top-p (nucleus) categorical sampling from a 1D logits vector with temperature scaling.
+pub fn sample_top_p(logits: &Tensor, p: f64, temperature: f64) -> Tensor {
+    crate::rng::sample_top_p(logits, p, temperature)
+}
+
 pub fn relu(x: &Tensor) -> Tensor {
     x.relu()
 }

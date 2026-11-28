@@ -441,6 +441,16 @@ impl Tensor {
         (self / temperature).sample()
     }
 
+    /// Top-k categorical sampling from a 1D logits vector with temperature scaling.
+    pub fn sample_top_k(&self, k: usize, temperature: f64) -> Self {
+        crate::rng::sample_top_k(self, k, temperature)
+    }
+
+    /// Top-p (nucleus) categorical sampling from a 1D logits vector with temperature scaling.
+    pub fn sample_top_p(&self, p: f64, temperature: f64) -> Self {
+        crate::rng::sample_top_p(self, p, temperature)
+    }
+
     /// Gather `count` random contiguous windows of length `size` along axis 0.
     pub fn random_windows(&self, count: usize, size: usize) -> Self {
         let n = self.len();

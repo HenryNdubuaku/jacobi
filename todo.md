@@ -10,7 +10,7 @@ Ordered from lowest-hanging fruit to deeper runtime work. Kept focused on what r
   Add `triu`, `tril`, `diag`, `eye`, `chunk`, `split`, `repeat`, `roll`, `masked_fill`, `all`, `any`, `prod`, `cumprod`, `is_nan`, `is_inf`, and `is_finite`.
 - [x] **Schedules, EMA, and optimizers (`optim`)**
   Add `linear_warmup`, `step_decay`, `one_cycle`, `Ema` (exponential moving average weights), `RMSprop`, and `Muon`.
-- [ ] **Sampling and initializers (`rng`)**
+- [x] **Sampling and initializers (`rng`)**
   Add `kaiming_normal`, `kaiming_uniform`, `bernoulli`, `truncated_normal`, and `sample_top_k` / `sample_top_p` (temperature and nucleus sampling).
 - [ ] **Shape-only tracing and flat packing (`transform`, `module`)**
   Add `eval_shape` (trace shapes and dtypes without compiling or allocating) and `ravel_module` (pack any `#[module]` into one flat 1D vector).

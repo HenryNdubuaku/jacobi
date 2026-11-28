@@ -23,7 +23,7 @@ use jacobi::prelude::*;
 `Error`, `Result`, `Dtype`, `with_autocast`, `Module`, `#[module]`, `Tensor`, `einsum`,
 `nn` (`Linear`, `Conv1d`, `Conv2d`, `Conv3d`, `BatchNorm2d`, `BatchNormStats`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`),
 `optim` (`Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`),
-`manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`,
+`manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`, `bernoulli`, `truncated_normal`, `kaiming_normal`, `kaiming_uniform`, `sample_top_k`, `sample_top_p`,
 `Backend`, `HostTensor`, `Prefetcher`, `use_backend`, `backend_name`,
 `jit`, `jit_autocast`, `eval`, `grad`, `value_and_grad`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `JitFn`, `PendingCall`,
 and (under default `hf` feature) `hub` and `Tokenizer`.
@@ -64,7 +64,8 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `manual_seed(seed: u64)` / `set_seed(seed: u64)`
 - `Tensor::rand(shape)`, `Tensor::rand_uniform(shape, lo: f32, hi: f32)`, `Tensor::randn(shape)`
 - `Tensor::randint(low: i64, high: i64, shape)` (`i32` in `[low, high)`), `Tensor::randperm(n)`
-- `t.sample() -> Tensor` (categorical sample from 1D logits)
+- `bernoulli(p, shape)`, `truncated_normal(shape, lo, hi)`, `kaiming_normal(shape)`, `kaiming_uniform(shape)`
+- `t.sample()`, `t.sample_temperature(temp)`, `t.sample_top_k(k, temp)`, `t.sample_top_p(p, temp)` (also `nn::sample_top_k`, `nn::sample_top_p`)
 
 ### Metadata, Host Reads, and Casts
 - `shape() -> Vec<usize>`, `ndim() -> usize`, `numel() -> usize`, `dtype() -> Dtype`

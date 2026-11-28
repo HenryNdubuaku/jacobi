@@ -36,7 +36,10 @@ pub use ir::graph::Dtype;
 pub use ir::trace::with_autocast;
 pub use jacobi_macros::{Module, module};
 pub use module::{Module, leaves, module_map, module_zip_map, named_leaves, unflatten};
-pub use rng::{manual_seed, rand, rand_uniform, randint, randn, randperm, set_seed};
+pub use rng::{
+    bernoulli, kaiming_normal, kaiming_uniform, manual_seed, rand, rand_uniform, randint, randn,
+    randperm, sample_top_k, sample_top_p, set_seed, truncated_normal,
+};
 pub use runtime::{
     Backend, Engine, EngineConfig, HostData, HostTensor, Prefetcher, backend_name, default_engine,
     installed_accelerator, set_engine, use_backend,
@@ -61,7 +64,10 @@ pub mod prelude {
         Linear, RmsNorm,
     };
     pub use crate::optim::{self, Adam, AdamW, Ema, Muon, RMSprop, Sgd};
-    pub use crate::rng::{manual_seed, rand, rand_uniform, randint, randn, randperm, set_seed};
+    pub use crate::rng::{
+        bernoulli, kaiming_normal, kaiming_uniform, manual_seed, rand, rand_uniform, randint,
+        randn, randperm, sample_top_k, sample_top_p, set_seed, truncated_normal,
+    };
     pub use crate::runtime::{Backend, HostTensor, Prefetcher, backend_name, use_backend};
     pub use crate::tensor::{Tensor, einsum};
     pub use crate::transform::{

@@ -184,6 +184,180 @@ pub fn sample(logits: &Tensor) -> Tensor {
     (logits + gumbel).argmax()
 }
 
+/// Draw Bernoulli samples (`0.0` or `1.0` as `f32`) with success probability `p`.
+/// Works eagerly and inside `jit`, `for_loop`, `while_loop`, and `vmap`.
+pub fn bernoulli(p: f64, shape: &[usize]) -> Tensor {
+    if !(0.0..=1.0).contains(&p) {
+        return Tensor::from_error(Error::msg(format!(
+            "bernoulli probability must be in [0, 1], got {}",
+            p
+        )));
+    }
+    rand(shape).lt_scalar(p).where_scalars(1.0, 0.0)
+}
+
+/// Sample from a standard normal `N(0, 1)` truncated to `[lo, hi]` via inverse CDF.
+/// Works eagerly and inside `jit`, `for_loop`, `while_loop`, and `vmap`.
+pub fn truncated_normal(shape: &[usize], lo: f64, hi: f64) -> Tensor {
+    if lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
+        return Tensor::from_error(Error::msg(format!(
+            "truncated_normal requires lo < hi, got [{}, {}]",
+            lo, hi
+        )));
+    }
+    let p_lo = norm_cdf_f64(lo).clamp(1e-7, 1.0 - 1e-7);
+    let p_hi = norm_cdf_f64(hi).clamp(1e-7, 1.0 - 1e-7);
+    let u = rand_uniform(shape, p_lo as f32, p_hi as f32).clamp(1e-7, 1.0 - 1e-7);
+    ndtri_tensor(&u).clamp(lo, hi)
+}
+
+/// Kaiming / He normal initialization (`std = sqrt(2 / fan_in)`).
+/// Infers `fan_in` from `shape` (`shape[0]` for 2D `[in, out]`, or `prod(shape[..rank-1])` for conv kernels `[K..., Cin, Cout]`).
+pub fn kaiming_normal(shape: &[usize]) -> Tensor {
+    let fan_in = infer_fan_in(shape);
+    let std = (2.0 / fan_in as f64).sqrt();
+    randn(shape) * std
+}
+
+/// Kaiming / He uniform initialization (`limit = sqrt(6 / fan_in)`).
+pub fn kaiming_uniform(shape: &[usize]) -> Tensor {
+    let fan_in = infer_fan_in(shape);
+    let limit = (6.0 / fan_in as f64).sqrt() as f32;
+    rand_uniform(shape, -limit, limit)
+}
+
+/// Top-k categorical sampling from a 1D logits vector with temperature scaling.
+/// Works eagerly and inside `jit` and `for_loop`.
+pub fn sample_top_k(logits: &Tensor, k: usize, temperature: f64) -> Tensor {
+    let shape = logits.shape();
+    if shape.len() != 1 || shape[0] == 0 {
+        return Tensor::from_error(Error::msg(format!(
+            "sample_top_k expects a non-empty 1D logits vector, got shape {:?}",
+            shape
+        )));
+    }
+    if temperature <= 0.0 {
+        return logits.argmax();
+    }
+    let vocab = shape[0];
+    let scaled = logits / temperature;
+    let k = k.clamp(1, vocab);
+    if k == vocab {
+        return sample(&scaled);
+    }
+    let sorted_idx = scaled.argsort().reverse(&[0]);
+    let top_idx = sorted_idx.slice_axis(0, 0, k);
+    let top_logits = scaled.take(&top_idx);
+    let picked = sample(&top_logits);
+    top_idx.take(&picked)
+}
+
+/// Top-p (nucleus) categorical sampling from a 1D logits vector with temperature scaling.
+/// Keeps the smallest prefix of highest-probability tokens whose cumulative probability reaches `p`.
+/// Works eagerly and inside `jit` and `for_loop`.
+pub fn sample_top_p(logits: &Tensor, p: f64, temperature: f64) -> Tensor {
+    let shape = logits.shape();
+    if shape.len() != 1 || shape[0] == 0 {
+        return Tensor::from_error(Error::msg(format!(
+            "sample_top_p expects a non-empty 1D logits vector, got shape {:?}",
+            shape
+        )));
+    }
+    if temperature <= 0.0 || p <= 0.0 {
+        return logits.argmax();
+    }
+    let scaled = logits / temperature;
+    if p >= 1.0 {
+        return sample(&scaled);
+    }
+    let sorted_idx = scaled.argsort().reverse(&[0]);
+    let sorted_logits = scaled.take(&sorted_idx);
+    let sorted_probs = sorted_logits.softmax();
+    let cum_before = sorted_probs.cumsum() - &sorted_probs;
+    let keep = cum_before.lt_scalar(p);
+    let neg_inf = Tensor::constant(-1e9, sorted_logits.dtype());
+    let masked_logits = Tensor::where_select(&keep, &sorted_logits, &neg_inf);
+    let picked = sample(&masked_logits);
+    sorted_idx.take(&picked)
+}
+
+fn infer_fan_in(shape: &[usize]) -> usize {
+    match shape.len() {
+        0 => 1,
+        1 => shape[0].max(1),
+        2 => shape[0].max(1),
+        n => shape[..n - 1].iter().product::<usize>().max(1),
+    }
+}
+
+fn norm_cdf_f64(x: f64) -> f64 {
+    0.5 * (1.0 + erf_f64(x / std::f64::consts::SQRT_2))
+}
+
+fn erf_f64(x: f64) -> f64 {
+    // Abramowitz & Stegun 7.1.26 (max error <= 1.5e-7)
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+        + 0.254829592)
+        * t;
+    sign * (1.0 - poly * (-ax * ax).exp())
+}
+
+/// Acklam's rational approximation to the inverse standard normal CDF (`ndtri`).
+fn ndtri_tensor(p: &Tensor) -> Tensor {
+    const P_LOW: f64 = 0.02425;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+
+    // Central region
+    let q = p - 0.5;
+    let r = &q * &q;
+    let c_num = (((((-3.969683028665376e+01 * &r + 2.209460984245205e+02) * &r
+        - 2.759285104469687e+02)
+        * &r
+        + 1.383_577_518_672_69e2)
+        * &r
+        - 3.066479806614716e+01)
+        * &r
+        + 2.506628277459239e+00)
+        * &q;
+    let c_den = (((((-5.447609879822406e+01 * &r + 1.615858368580409e+02) * &r
+        - 1.556989798598866e+02)
+        * &r
+        + 6.680131188771972e+01)
+        * &r
+        - 1.328068155288572e+01)
+        * &r)
+        + 1.0;
+    let central = c_num / c_den;
+
+    // Tail regions (symmetric via min(p, 1 - p))
+    let p_tail = p.minimum(&(1.0 - p)).max_scalar(1e-7);
+    let qt = (p_tail.log() * -2.0).sqrt();
+    let t_num = (((((-7.784894002430293e-03 * &qt - 3.223964580411365e-01) * &qt
+        - 2.400758277161838e+00)
+        * &qt
+        - 2.549732539343734e+00)
+        * &qt
+        + 4.374664141464968e+00)
+        * &qt)
+        + 2.938163982698783e+00;
+    let t_den = ((((7.784695709041462e-03 * &qt + 3.224671290700398e-01) * &qt
+        + 2.445134137142996e+00)
+        * &qt
+        + 3.754408661907416e+00)
+        * &qt)
+        + 1.0;
+    let lower_tail = t_num / t_den;
+    let upper_tail = -&lower_tail;
+
+    let is_low = p.lt_scalar(P_LOW);
+    let is_high = p.gt_scalar(P_HIGH);
+    let mid_or_high = Tensor::where_select(&is_high, &upper_tail, &central);
+    Tensor::where_select(&is_low, &lower_tail, &mid_or_high)
+}
+
 // ---------------------------------------------------------------------------
 // Optional explicit functional PRNG Key (for advanced / custom functional code)
 // ---------------------------------------------------------------------------
@@ -529,6 +703,16 @@ impl InitRng {
     pub fn he_normal(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
         let std = (2.0 / fan_in as f64).sqrt() as f32;
         self.normal(&[fan_in, fan_out], std)
+    }
+
+    /// Alias for [`InitRng::he_uniform`] (PyTorch naming).
+    pub fn kaiming_uniform(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
+        self.he_uniform(fan_in, fan_out)
+    }
+
+    /// Alias for [`InitRng::he_normal`] (PyTorch naming).
+    pub fn kaiming_normal(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
+        self.he_normal(fan_in, fan_out)
     }
 
     pub fn lecun_uniform(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
