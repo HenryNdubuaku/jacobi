@@ -106,17 +106,6 @@ cargo run --release --example gpt
 cargo run --release --example benchmark
 ```
 
-## Architecture
-
-- **`crates/jacobi-macros`** — Zero-dependency `#[module]` and `#[derive(Module)]` proc macros.
-- **`src/pjrt.rs` & `src/runtime.rs`** — Zero-dependency PJRT C ABI bindings (`dlopen`/`dlsym`), implicit thread-local backend with automatic plugin download (`~/.jacobi/`), and in-memory + on-disk executable caching.
-- **`src/graph.rs` & `src/emit.rs`** — SSA tensor IR with full NumPy/PyTorch broadcasting, convolutions, pooling, padding, gather/scatter, sort, `StopGrad` (`detach`), and `while` regions lowered to StableHLO MLIR.
-- **`src/grad.rs`** — Graph-to-graph reverse-mode autodiff supporting higher-order derivatives and `vmap(grad(...))`.
-- **`src/tensor.rs` & `src/transform.rs`** — Unified `Tensor` (eager + traced), `jit`, `eval`, `grad`, `value_and_grad`, `jacobian`, `vmap`, `for_loop`, `while_loop`.
-- **`src/rng.rs`** — Implicit PyTorch-style Threefry PRNG (`manual_seed`, `Tensor::rand`, `randn`, `randint`, `randperm`, `dropout`, `sample`) automatically threaded through XLA graphs and `while` loops (plus optional explicit `rng::Key`).
-- **`src/nn.rs` & `src/optim.rs`** — PyTorch-style `Linear`, `Conv2d`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `scaled_dot_product_attention`, `Sgd`, `Adam`, `AdamW`, `clip_grad_norm`, and LR schedules.
-- **`src/io/`** — Zero-dependency `.safetensors`, `.npy`, gzipped IDX (MNIST), `.png`, `.wav`, `.csv`, HuggingFace byte-level BPE tokenizer, SVG `Figure` plotting, `.mlir` export, and HTTP inference server.
-
 ## Testing
 
 ```sh
