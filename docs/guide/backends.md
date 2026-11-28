@@ -54,4 +54,7 @@ set_engine(engine);
 | `JACOBI_LOGS=1` | Show verbose XLA runtime logs |
 | `JACOBI_DEBUG_NANS=1` | Fail immediately when any floating-point output contains `NaN` or `Inf` |
 | `JACOBI_CUDNN_FMHA=1` | Lower `nn::flash_attention` on CUDA directly to cuDNN `__cudnn$fmha` |
+| `JACOBI_GPU_MEMORY_FRACTION` | Fraction of GPU memory reserved by PJRT BFC allocator (e.g. `0.90`, falls back to `XLA_PYTHON_CLIENT_MEM_FRACTION`) |
+| `JACOBI_GPU_PREALLOCATE` | Enable or disable PJRT GPU memory preallocation (`true` or `false`, falls back to `XLA_PYTHON_CLIENT_PREALLOCATE`) |
+| `JACOBI_GPU_ALLOCATOR` | Override PJRT GPU allocator (`bfc`, `cuda_async`, or `platform`, falls back to `XLA_PYTHON_CLIENT_ALLOCATOR`) |
 | `HF_TOKEN` | Authenticate with gated Hugging Face repositories and datasets |

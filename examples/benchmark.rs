@@ -52,7 +52,11 @@ fn main() -> Result<()> {
     );
 
     let mut backends = vec![Backend::Cpu];
-    if let Some(accel) = installed_accelerator() {
+    if let Ok(path) = std::env::var("PJRT_PLUGIN_PATH") {
+        if !path.is_empty() && std::path::Path::new(&path).exists() {
+            backends.push(Backend::PluginPath(std::path::PathBuf::from(path)));
+        }
+    } else if let Some(accel) = installed_accelerator() {
         backends.push(match accel {
             "cuda" => Backend::Cuda,
             "metal" => Backend::Metal,
@@ -124,13 +128,18 @@ fn main() -> Result<()> {
         } else {
             format!(", {:.1}x the cpu", cpu_seconds / median)
         };
+        let time_str = if median < 1.0 {
+            format!("{:.4}s", median)
+        } else {
+            format!("{:.2}s", median)
+        };
         println!(
-            "{}: ok — loss {:.4} -> {:.4} (compiled in {:.2}s, trained in {:.2}s median of 5{})",
+            "{}: ok, loss {:.4} -> {:.4} (compiled in {:.2}s, trained in {} median of 5{})",
             backend.name(),
             before,
             after,
             compiled,
-            median,
+            time_str,
             speedup
         );
     }

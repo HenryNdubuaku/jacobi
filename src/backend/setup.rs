@@ -142,7 +142,10 @@ pub fn detect_backends() -> Vec<&'static str> {
     match env::consts::OS {
         "macos" => backends.push("metal"),
         "linux" => {
-            if fs::metadata("/dev/nvidia0").is_ok() || fs::metadata("/proc/driver/nvidia").is_ok() {
+            if fs::metadata("/dev/nvidiactl").is_ok()
+                || fs::metadata("/dev/nvidia0").is_ok()
+                || fs::metadata("/proc/driver/nvidia").is_ok()
+            {
                 backends.push("cuda");
             } else if fs::metadata("/dev/kfd").is_ok() {
                 backends.push("rocm");
