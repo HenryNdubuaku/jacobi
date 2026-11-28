@@ -92,8 +92,8 @@ pub mod prelude {
     pub use crate::module::{Module, Unravel, ravel_module};
     pub use crate::nn::{
         self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, ConvTranspose1d,
-        ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, LayerNorm, Linear,
-        MultiheadAttention, RmsNorm, RoPE,
+        ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, Layer, LayerNorm, Linear,
+        MultiheadAttention, RmsNorm, RoPE, Sequential,
     };
     pub use crate::optim::{self, Adam, AdamW, Ema, Muon, RMSprop, Sgd};
     pub use crate::rng::{

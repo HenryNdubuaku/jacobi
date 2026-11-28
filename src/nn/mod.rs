@@ -1,12 +1,14 @@
 mod attention;
 mod conv;
 mod layers;
+mod sequential;
 
 pub use attention::{KvCache, MultiheadAttention, RoPE};
 pub use conv::{Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d};
 pub use layers::{
     BatchNorm2d, BatchNormStats, Dropout, Embedding, GroupNorm, LayerNorm, Linear, RmsNorm,
 };
+pub use sequential::{Layer, Sequential};
 
 use crate::tensor::Tensor;
 use crate::transform::vmap;

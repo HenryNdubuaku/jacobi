@@ -3029,3 +3029,67 @@ fn lazy_eager_fusion_batches_ops_into_one_xla_call() {
     let expected_jit: f32 = [1.5, -0.5, 2.0, 6.0].iter().map(|v| v * 3.0).sum();
     assert!((out.item_f32().unwrap() - expected_jit).abs() < 1e-4);
 }
+
+#[test]
+fn sequential_layer_and_residual_training() {
+    let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
+    manual_seed(123);
+
+    // Build a PyTorch/Flax-style Sequential MLP with a nested residual block and activations
+    let mut net = Sequential::new()
+        .add(Linear::new(4, 16))
+        .add_fn(|x| x.gelu())
+        .add(LayerNorm::new(16))
+        .add_residual(
+            Sequential::new()
+                .add(Linear::new(16, 16))
+                .add_fn(|x| x.silu())
+                .add(Linear::new(16, 16)),
+        )
+        .add(Linear::new(16, 2));
+
+    assert_eq!(net.len(), 5);
+    let named = jacobi::named_leaves(&net);
+    assert!(named.iter().any(|(k, _)| k == "0.w"));
+    assert!(named.iter().any(|(k, _)| k == "2.gain"));
+    assert!(named.iter().any(|(k, _)| k == "3.0.w"));
+    assert!(named.iter().any(|(k, _)| k == "4.b"));
+
+    let x = Tensor::randn(&[16, 4]);
+    let target = Tensor::randn(&[16, 2]);
+    let mut opt = AdamW::new(&net, 3e-2);
+
+    let step = jit(move |(mut m, mut o): (Sequential, AdamW<Sequential>)| {
+        let (loss, grads) = value_and_grad(|p| nn::mse_loss(&p.forward(&x), &target), &m);
+        o.step(&mut m, &grads);
+        (m, o, loss)
+    });
+
+    let mut first_loss = 0.0f32;
+    let mut last_loss = 0.0f32;
+    for i in 0..25 {
+        let loss;
+        (net, opt, loss) = step.call((net, opt)).expect("sequential train step");
+        let l = loss.item_f32().unwrap();
+        if i == 0 {
+            first_loss = l;
+        }
+        last_loss = l;
+    }
+    assert!(
+        last_loss < first_loss * 0.5,
+        "Sequential loss did not decrease: {first_loss} -> {last_loss}"
+    );
+
+    // Verify safetensors save/load round-trip on Sequential
+    let tmp = std::env::temp_dir().join(format!("jacobi_seq_{}.safetensors", std::process::id()));
+    net.save(&tmp).expect("save sequential");
+    let reloaded = net.zeros_like().load(&tmp).expect("load sequential");
+    let _ = std::fs::remove_file(&tmp);
+    let probe = Tensor::randn(&[2, 4]);
+    let y1 = net.forward(&probe).to_vec_f32().unwrap();
+    let y2 = reloaded.forward(&probe).to_vec_f32().unwrap();
+    for (a, b) in y1.iter().zip(&y2) {
+        assert!((a - b).abs() < 1e-5);
+    }
+}
