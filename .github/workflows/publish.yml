@@ -1,0 +1,241 @@
+name: Weekly Publish to crates.io
+
+on:
+  schedule:
+    # Every Monday at 09:00 UTC
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump if current version is already published (patch, minor, or none)"
+        required: false
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - none
+      force:
+        description: "Publish even if no crate source files changed since the last v* tag"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-crates
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify CARGO_REGISTRY_TOKEN secret is configured
+        env:
+          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Missing CARGO_REGISTRY_TOKEN repository secret. Add a crates.io API token under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Determine release version and whether to publish
+        id: plan
+        env:
+          BUMP: ${{ github.event.inputs.bump || 'patch' }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, urllib.request, urllib.error
+
+          def sh(cmd):
+              return subprocess.check_output(cmd, text=True).strip()
+
+          cargo_toml = open("Cargo.toml").read()
+          m = re.search(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', cargo_toml, re.M)
+          if not m:
+              raise SystemExit("Could not parse version in Cargo.toml")
+          maj, min_, pat = map(int, m.groups())
+          cur_ver = f"{maj}.{min_}.{pat}"
+
+          def is_published(crate, ver):
+              url = f"https://crates.io/api/v1/crates/{crate}/{ver}"
+              req = urllib.request.Request(url, headers={"User-Agent": "jacobi-release-bot/1.0"})
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      return r.status == 200
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return False
+                  raise
+
+          already_published = is_published("jacobi", cur_ver)
+
+          # Check if relevant files changed since the most recent vX.Y.Z release tag
+          tags = [
+              t
+              for t in sh(["git", "tag", "--list", "v*", "--sort=-creatordate"]).splitlines()
+              if re.fullmatch(r"v\d+\.\d+\.\d+", t)
+          ]
+          last_tag = tags[0] if tags else ""
+          changed = True
+          if last_tag and already_published:
+              diff = sh(["git", "diff", "--name-only", f"{last_tag}..HEAD", "--", "src", "crates", "Cargo.toml"])
+              changed = bool(diff.strip())
+
+          force = os.environ.get("FORCE", "false").lower() == "true"
+          bump = os.environ.get("BUMP", "patch")
+
+          if already_published and not changed and not force:
+              print(f"No changes in src/, crates/, or Cargo.toml since {last_tag}; skipping weekly publish.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("should_publish=false\n")
+              raise SystemExit(0)
+
+          if already_published:
+              if bump == "minor":
+                  new_ver = f"{maj}.{min_ + 1}.0"
+              elif bump == "patch":
+                  new_ver = f"{maj}.{min_}.{pat + 1}"
+              else:
+                  print(f"jacobi {cur_ver} is already published and bump=none; skipping.")
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                      out.write("should_publish=false\n")
+                  raise SystemExit(0)
+              needs_bump = True
+          else:
+              new_ver = cur_ver
+              needs_bump = False
+
+          print(f"Release plan: version={new_ver}, needs_bump={needs_bump}, last_tag={last_tag or 'none'}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("should_publish=true\n")
+              out.write(f"version={new_ver}\n")
+              out.write(f"needs_bump={'true' if needs_bump else 'false'}\n")
+          PY
+
+      - name: Setup Rust toolchain
+        if: steps.plan.outputs.should_publish == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo and PJRT plugin
+        if: steps.plan.outputs.should_publish == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            target
+            ~/.jacobi
+          key: ${{ runner.os }}-jacobi-pub-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-jacobi-pub-
+
+      - name: Bump workspace version
+        if: steps.plan.outputs.should_publish == 'true' && steps.plan.outputs.needs_bump == 'true'
+        env:
+          NEW_VER: ${{ steps.plan.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          ver = os.environ["NEW_VER"]
+
+          for path in ["Cargo.toml", "crates/jacobi-macros/Cargo.toml"]:
+              txt = open(path).read()
+              txt = re.sub(r'^(version\s*=\s*")[^"]+(")', rf'\g<1>{ver}\2', txt, count=1, flags=re.M)
+              txt = re.sub(
+                  r'(jacobi-macros\s*=\s*\{\s*version\s*=\s*")[^"]+(")',
+                  rf'\g<1>{ver}\2',
+                  txt,
+              )
+              open(path, "w").write(txt)
+          PY
+          cargo generate-lockfile
+
+      - name: Verify build, docs, and tests before publishing
+        if: steps.plan.outputs.should_publish == 'true'
+        env:
+          JACOBI_BACKEND: cpu
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo check --workspace --all-targets
+          cargo doc --workspace --no-deps
+          cargo test --workspace -- --test-threads=1
+
+      - name: Commit version bump locally
+        if: steps.plan.outputs.should_publish == 'true' && steps.plan.outputs.needs_bump == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml crates/jacobi-macros/Cargo.toml Cargo.lock
+          git commit -m "Release v$VERSION"
+
+      - name: Publish jacobi-macros and jacobi to crates.io
+        if: steps.plan.outputs.should_publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          is_published() {
+            local status
+            status=$(curl -s -o /dev/null -w "%{http_code}" -A "jacobi-release-bot/1.0" "https://crates.io/api/v1/crates/$1/$2")
+            [ "$status" = "200" ]
+          }
+
+          if ! is_published jacobi-macros "$VERSION"; then
+            echo "Publishing jacobi-macros v$VERSION..."
+            cargo publish -p jacobi-macros
+          else
+            echo "jacobi-macros v$VERSION already published."
+          fi
+
+          echo "Waiting for jacobi-macros v$VERSION to appear in crates.io index..."
+          for i in $(seq 1 30); do
+            if is_published jacobi-macros "$VERSION"; then
+              sleep 5
+              break
+            fi
+            sleep 3
+          done
+
+          if ! is_published jacobi "$VERSION"; then
+            echo "Publishing jacobi v$VERSION..."
+            cargo publish -p jacobi
+          else
+            echo "jacobi v$VERSION already published."
+          fi
+
+      - name: Push release commit, tag, and create GitHub Release
+        if: steps.plan.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          NEEDS_BUMP: ${{ steps.plan.outputs.needs_bump }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "$NEEDS_BUMP" = "true" ]; then
+            git push origin HEAD:main
+          fi
+
+          if ! git rev-parse "v$VERSION" >/dev/null 2>&1; then
+            git tag -a "v$VERSION" -m "Release v$VERSION"
+            git push origin "v$VERSION"
+          fi
+
+          gh release create "v$VERSION" --title "v$VERSION" --generate-notes || true
