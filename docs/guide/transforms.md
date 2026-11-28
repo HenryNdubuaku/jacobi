@@ -17,12 +17,15 @@ let out_async = pending.wait()?;
 
 Pair `call_async` with `DataLoader` or `Prefetcher::new(batch_iter, 2)` to load and preprocess the next host batch on a background thread while the accelerator runs the current step.
 
-For one-off computations, `eval` compiles and runs a closure right away. To inspect output shapes and dtypes without allocating buffers or compiling XLA executables, call `eval_shape`.
+For one-off computations, `eval` compiles and runs a closure right away. To inspect output shapes and dtypes without allocating buffers or compiling XLA executables, call `eval_shape`. To pre-compile and cache an executable ahead of time without allocating device memory, pass `Tensor::spec(&shape, dtype)` placeholders to `JitFn::compile_for`.
 
 ```rust
 let out = eval(|| model.forward(&x))?;
 let specs = eval_shape(&x, |t| model.forward(&t))?; // Vec<TensorSpec>
+let _mlir = f.compile_for(&Tensor::spec(&[1024], Dtype::F32))?;
 ```
+
+For multi-device data parallelism (`pmap`) and SPMD sharding (`Mesh`, `NamedSharding`, `shard_map`), see [Multi-Device and Interop](distributed.md).
 
 ## Reverse-Mode Autodiff (`grad`, `value_and_grad`, `jacobian`)
 

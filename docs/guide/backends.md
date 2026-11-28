@@ -45,4 +45,6 @@ set_engine(engine);
 | `JACOBI_OFFLINE=1` | Disable automatic PJRT plugin downloads |
 | `JACOBI_SEED` | Set the initial default RNG seed |
 | `JACOBI_LOGS=1` | Show verbose XLA runtime logs |
+| `JACOBI_DEBUG_NANS=1` | Fail immediately when any floating-point output contains `NaN` or `Inf` |
+| `JACOBI_CUDNN_FMHA=1` | Lower `nn::flash_attention` on CUDA directly to cuDNN `__cudnn$fmha` |
 | `HF_TOKEN` | Authenticate with gated Hugging Face repositories and datasets |

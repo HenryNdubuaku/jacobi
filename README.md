@@ -7,10 +7,10 @@
 A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 
 - Downloads PJRT plugins automatically on first run. No `protoc` or `libclang` required.
-- Supports `jit`, `grad`, `jvp`, `hvp`, `vmap`, `checkpoint`, `custom_vjp`, `for_loop`, `scan`, `cond`, and `switch`.
-- Includes `Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`, `RoPE`, `MultiheadAttention`, `KvCache`, implicit RNG, and `BF16`, `FP16`, `FP8`, `FP4`, and `INT8` support.
-- Integrates with Hugging Face `tokenizers`, `safetensors`, `hf-hub`, and Datasets.
-- Supports `.npy`, `.png`, `.wav`, `.csv`, StableHLO and ONNX export, and HTTP serving.
+- Supports `jit`, `grad`, `jvp`, `hvp`, `vmap`, `pmap`, `shard_map`, `checkpoint`, `custom_vjp`, `for_loop`, `scan`, `cond`, and `switch`.
+- Includes `Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`, `RoPE`, `MultiheadAttention`, `KvCache`, `flash_attention`, implicit RNG, and `BF16`, `FP16`, `FP8`, `FP4`, and `INT8` support.
+- Integrates with Hugging Face `tokenizers`, `safetensors`, `hf-hub`, Datasets, DLPack, and custom XLA FFI kernels.
+- Supports `.npy`, `.png`, `.wav`, `.csv`, StableHLO and ONNX export, HTTP serving, `debug_nans`, `debug_print`, and `memory_stats`.
 
 ## Quick Start
 

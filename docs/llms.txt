@@ -232,6 +232,7 @@ fn main() -> Result<()> {
 - [Transforms](https://henryndubuaku.github.io/jacobi/guide/transforms/)
 - [Models and Optimizers](https://henryndubuaku.github.io/jacobi/guide/models/)
 - [Mixed Precision](https://henryndubuaku.github.io/jacobi/guide/precision/)
+- [Multi-Device and Interop](https://henryndubuaku.github.io/jacobi/guide/distributed/)
 - [Hugging Face](https://henryndubuaku.github.io/jacobi/guide/huggingface/)
 - [Export and Serving](https://henryndubuaku.github.io/jacobi/guide/export/)
 - [Data Formats and Plotting](https://henryndubuaku.github.io/jacobi/guide/io/)

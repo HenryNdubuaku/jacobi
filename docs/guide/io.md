@@ -12,9 +12,10 @@ The `jacobi::io` module provides pure-Rust helpers for common scientific data fo
 | `io::table` | `load_csv`, `save_csv` | Numeric CSV tables |
 | `io::text` | `SentencePiece`, `Tokenizer`, `load_bytes`, `decode_bytes` | Raw SentencePiece `.model`, HF tokenizers, and byte corpora |
 | `io::safetensors` | `save`, `save_with_metadata`, `read_metadata`, `load_map`, `load_sharded`, `load_into`, `load_from_map` | Single and sharded safetensors checkpoints with native `BF16`/`F16`/`I16` |
+| `io::dlpack` | `to_dlpack`, `from_dlpack`, `from_dlpack_ptr`, `DlPackCapsule` | Zero-copy DLPack C-ABI tensor exchange with PyTorch, NumPy, and JAX |
 | `io::onnx` | `export_onnx`, `trace_export_onnx` | Standalone ONNX (IR v9, Opset 18) models |
-| `io::export` | `export_mlir`, `trace_export_mlir` | Standalone StableHLO MLIR modules |
-| `io::serve` | `serve_mlir` | Built-in HTTP JSON inference server |
+| `io::export` | `export_mlir`, `trace_export_mlir`, `export_mlir_with_weights` | Standalone and external-weight StableHLO MLIR modules |
+| `io::serve` | `serve_mlir`, `serve_mlir_with_weights`, `MlirRunner` | Built-in HTTP JSON inference server |
 
 ## SVG Plotting (`io::plot`)
 
