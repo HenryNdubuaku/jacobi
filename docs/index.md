@@ -65,95 +65,150 @@ let step = jit(move |(mut m, mut o): (Mlp, AdamW<Mlp>)| {
 
 </div>
 
-<div class="jacobi-columns" markdown>
+<div class="jacobi-features" markdown>
 
-<div class="jacobi-col" markdown>
+<div class="jacobi-feature-row" markdown>
+<div class="jacobi-feature-text" markdown>
 ### Zero runtime setup
 
 Run `cargo add jacobi` and go. PJRT plugins download automatically on first use, with no `protoc` or `libclang` required.
+
+[Hardware backends &rarr;](guide/backends.md)
+</div>
+<div class="jacobi-feature-code" markdown>
+
+```rust
+use jacobi::prelude::*;
+
+fn main() -> Result<()> {
+    println!("running on {}", backend_name()?);
+    let x = Tensor::randn(&[4, 8]);
+    println!("mean = {:.4}", x.mean().item()?);
+    Ok(())
+}
+```
+
+</div>
 </div>
 
-<div class="jacobi-col" markdown>
+<div class="jacobi-feature-row" markdown>
+<div class="jacobi-feature-text" markdown>
 ### Composable transforms
 
-Combine `jit`, `grad`, `vmap`, `for_loop`, and `scan` across plain Rust functions and structs, with buffer donation and async dispatch.
+Combine `jit`, `grad`, `vmap`, `for_loop`, and `scan` across plain Rust functions and structs, with automatic buffer donation and async dispatch.
+
+[Transforms guide &rarr;](guide/transforms.md)
+</div>
+<div class="jacobi-feature-code" markdown>
+
+```rust
+// Checkpointed reverse-mode differentiation without unrolling
+let dwh = grad(|w| {
+    let (h_final, _ys) = scan(&xs, h0.clone(), |h, x_t| {
+        let next = (h.matmul(&w) + x_t).tanh();
+        (next.clone(), next)
+    });
+    h_final.sum()
+}, &wh);
+```
+
+</div>
 </div>
 
-<div class="jacobi-col" markdown>
+<div class="jacobi-feature-row" markdown>
+<div class="jacobi-feature-text" markdown>
 ### PyTorch ergonomics
 
 Define models with `#[module]`, `Linear`, `Conv1d`/`2d`/`3d`, `BatchNorm2d`, `LayerNorm`, stateful `AdamW`, and implicit device RNG.
+
+[Models and optimizers &rarr;](guide/models.md)
+</div>
+<div class="jacobi-feature-code" markdown>
+
+```rust
+#[module]
+struct Block {
+    conv: Conv2d,
+    bn: BatchNorm2d,
+    proj: Linear,
+    heads: usize, // plain config fields pass through automatically
+}
+
+manual_seed(42);
+let mut opt = AdamW::new(&model, 1e-3).weight_decay(1e-2);
+```
+
+</div>
 </div>
 
-<div class="jacobi-col" markdown>
+<div class="jacobi-feature-row" markdown>
+<div class="jacobi-feature-text" markdown>
 ### Mixed precision
 
 Use `jit_autocast` for `BF16` and `FP16`, or train with dynamically scaled `FP8` and `FP4` matmuls while keeping norms and losses in `f32`.
+
+[Mixed precision &rarr;](guide/precision.md)
+</div>
+<div class="jacobi-feature-code" markdown>
+
+```rust
+let train_step = jit_autocast(Dtype::BF16, move |(mut m, mut o)| {
+    let (loss, grads) = value_and_grad(|p| p.loss(&x, &y), &m);
+    o.step(&mut m, &grads);
+    (m, o, loss)
+});
+
+// Or scaled FP8 / FP4 layers
+let h = nn::fp8_linear(&self.fc1, &x).relu();
+```
+
+</div>
 </div>
 
-<div class="jacobi-col" markdown>
+<div class="jacobi-feature-row" markdown>
+<div class="jacobi-feature-text" markdown>
 ### Hugging Face native
 
-Built on the official Rust `tokenizers`, `safetensors`, and `hf-hub` crates, plus Hugging Face Datasets streaming.
+Built on the official Rust `tokenizers`, `safetensors`, and `hf-hub` crates, plus Hugging Face Datasets streaming and memory-mapped checkpoint loading.
+
+[Hugging Face guide &rarr;](guide/huggingface.md)
+</div>
+<div class="jacobi-feature-code" markdown>
+
+```rust
+let tok = Tokenizer::from_pretrained("gpt2")?;
+let ids = tok.encode_tensor("Hello from Jacobi!")?;
+
+let weights = hub::load_safetensors("Qwen/Qwen2.5-0.5B")?;
+let ds = hub::load_dataset("roneneldan/TinyStories", "default", "train");
+let tokens = ds.tokenize_column(&tok, "text", 0, 100)?;
+```
+
+</div>
 </div>
 
-<div class="jacobi-col" markdown>
+<div class="jacobi-feature-row" markdown>
+<div class="jacobi-feature-text" markdown>
 ### Export and notebooks
 
-Save PyTorch-compatible `.safetensors`, export standalone `.onnx` or StableHLO `.mlir`, or run interactive notebooks in VS Code.
+Save PyTorch-compatible `.safetensors`, export standalone `.onnx` or StableHLO `.mlir`, or run interactive notebooks with inline SVG plots in VS Code.
+
+[Export and serving &rarr;](guide/export.md)
+</div>
+<div class="jacobi-feature-code" markdown>
+
+```rust
+model.save("model.safetensors")?;
+model.export_onnx(&sample_x, |m, x| m.forward(&x), "model.onnx")?;
+
+// Renders an inline SVG chart in VS Code and JupyterLab
+Figure::new().title("Loss").plot(&steps, &losses, None)?
+```
+
+</div>
 </div>
 
 </div>
-
-## Code Patterns
-
-=== "Autodiff and Loops"
-
-    ```rust
-    use jacobi::prelude::*;
-
-    // Checkpointed reverse-mode differentiation without unrolling
-    let (final_h, ys) = scan(&xs, h0, |h, x_t| {
-        let next = (h.matmul(&wh) + x_t).tanh();
-        (next.clone(), next)
-    });
-
-    let grads = grad(|w| scan(&xs, h0.clone(), |h, x_t| {
-        let next = (h.matmul(&w) + x_t).tanh();
-        (next.clone(), next)
-    }).0.sum(), &wh);
-    ```
-
-=== "Autocast and Prefetch"
-
-    ```rust
-    use jacobi::prelude::*;
-
-    // BF16 matmuls and convs with f32 master weights, norms, and losses
-    let train_step = jit_autocast(Dtype::BF16, move |(mut m, mut o): (Net, AdamW<Net>)| {
-        let (loss, grads) = value_and_grad(|p| nn::mse_loss(&p.forward(&x), &y), &m);
-        o.step(&mut m, &grads);
-        (m, o, loss)
-    });
-
-    // Overlap host data loading with async device execution
-    let pending = train_step.call_async((model, opt))?;
-    let (model, opt, loss) = pending.wait()?;
-    ```
-
-=== "Checkpoints and ONNX"
-
-    ```rust
-    // Save and reload PyTorch-compatible safetensors
-    model.save("model.safetensors")?;
-    let reloaded = model.load("model.safetensors")?;
-
-    // Export standalone ONNX (IR v9, Opset 18) with named weights
-    reloaded.export_onnx(&sample_x, |m, x| m.forward(&x), "model.onnx")?;
-
-    // Export standalone StableHLO MLIR
-    reloaded.export(&sample_x, |m, x| m.forward(&x), "model.mlir")?;
-    ```
 
 ## Documentation
 
