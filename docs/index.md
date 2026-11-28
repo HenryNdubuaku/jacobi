@@ -4,11 +4,11 @@
 
 # Welcome to Jacobi
 
-Jacobi is a friendly, fast machine learning framework for Rust. If you have ever used PyTorch, you will feel right at home, and under the hood [XLA/PJRT](https://openxla.org/xla) compiles your code for CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
+Jacobi is a machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 
-- **Zero setup.** Run `cargo add jacobi` and go. Jacobi downloads the right hardware plugin automatically on first run.
-- **Familiar Rust.** Plain structs with `#[module]`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), and effortless randomness with no backend generics or manual RNG keys.
-- **Ready for real models.** `jit`, `grad`, `vmap`, `BF16` / `FP8` / `FP4` mixed precision, and official Hugging Face `tokenizers`, `safetensors`, `hf-hub`, and Datasets support.
+- Downloads PJRT plugins automatically on first run with no `protoc` or `libclang` required.
+- Supports `jit`, `grad`, `vmap`, `for_loop`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), implicit RNG, and `BF16` / `FP16` / `FP8` / `FP4` mixed-precision training.
+- Integrates with Hugging Face `tokenizers`, `safetensors` (including sharded checkpoints), `hf-hub`, and Datasets, plus `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
 
 ## A Quick Taste
 
@@ -31,6 +31,6 @@ fn main() -> Result<()> {
 ## Where to Go Next
 
 - **[Getting Started](getting-started.md)** walks you through installing Jacobi and training your first neural network in 5 minutes.
-- **[Guide](guide.md)** covers tensors, `jit`/`grad`/`vmap`, `#[module]`, mixed precision, and Hugging Face tools.
+- **[Guide](guide/tensors.md)** covers tensors, `jit`/`grad`/`vmap`, `#[module]`, mixed precision, and Hugging Face tools.
 - **[Examples](examples.md)** walks through runnable MLP, CNN, Vision Transformer, GPT, and benchmark programs.
-- **[API Reference](https://henryndubuaku.github.io/jacobi/api/jacobi/)** is the generated `rustdoc` reference for every type and function.
+- **[Rustdoc](https://henryndubuaku.github.io/jacobi/api/jacobi/)** is the generated API reference for every type and function.

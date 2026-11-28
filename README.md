@@ -4,11 +4,11 @@
 
 # Jacobi
 
-A minimalist machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
+A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 
-- **Zero runtime setup.** Run `cargo add jacobi` and go. PJRT plugins download automatically on first use, with no `protoc` or `libclang` needed.
-- **PyTorch ergonomics with XLA speed.** Get `jit`, `grad`, `vmap`, `for_loop`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), implicit RNG, and native `BF16` / `FP16` / `FP8` / `FP4` mixed-precision training.
-- **Hugging Face ecosystem native.** Built on official `tokenizers`, `safetensors` (including sharded checkpoints), `hf-hub`, and HF Datasets, plus `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
+- Downloads PJRT plugins automatically on first run with no `protoc` or `libclang` required.
+- Supports `jit`, `grad`, `vmap`, `for_loop`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), implicit RNG, and `BF16` / `FP16` / `FP8` / `FP4` mixed-precision training.
+- Integrates with Hugging Face `tokenizers`, `safetensors` (including sharded checkpoints), `hf-hub`, and Datasets, plus `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
 
 ## Quick Start
 
@@ -116,4 +116,4 @@ cargo run --release --example benchmark
 cargo test --workspace -- --test-threads=1
 ```
 
-Read the [documentation](https://henryndubuaku.github.io/jacobi/), browse the [examples](https://henryndubuaku.github.io/jacobi/examples/), or check the [roadmap](todo.md).
+Read the [documentation](https://henryndubuaku.github.io/jacobi/) or browse the [examples](https://henryndubuaku.github.io/jacobi/examples/).

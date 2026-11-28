@@ -25,6 +25,7 @@ theme:
   features:
     - navigation.instant
     - navigation.tabs
+    - navigation.sections
     - navigation.top
     - content.code.copy
     - search.suggest
@@ -44,6 +45,11 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Getting Started: getting-started.md
-  - Guide: guide.md
+  - Guide:
+      - Tensors and Math: guide/tensors.md
+      - Transforms: guide/transforms.md
+      - Models and Optimizers: guide/models.md
+      - Mixed Precision: guide/precision.md
+      - Hugging Face and I/O: guide/io.md
   - Examples: examples.md
-  - API Reference: https://henryndubuaku.github.io/jacobi/api/jacobi/
+  - Rustdoc: https://henryndubuaku.github.io/jacobi/api/jacobi/

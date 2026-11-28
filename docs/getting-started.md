@@ -105,4 +105,4 @@ fn main() -> Result<()> {
 }
 ```
 
-Ready to explore more? Read the [Guide](guide.md) or browse the [Examples](examples.md).
+Ready to explore more? Read the [Guide](guide/tensors.md) or browse the [Examples](examples.md).
