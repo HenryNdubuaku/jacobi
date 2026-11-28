@@ -1,16 +1,17 @@
 //! # Jacobi
 //!
-//! A minimalist, zero-dependency machine learning framework for Rust with
-//! PyTorch-style ergonomics compiled to CPUs, GPUs (NVIDIA CUDA, Apple Metal,
-//! AMD ROCm), and TPUs via XLA/PJRT.
+//! A minimalist machine learning framework for Rust with PyTorch-style ergonomics,
+//! compiled to CPUs, GPUs (NVIDIA CUDA, Apple Metal, AMD ROCm), and TPUs via XLA/PJRT.
 //!
-//! - **Zero external dependencies & zero setup:** Direct PJRT C ABI bindings;
+//! - **Zero runtime setup:** Direct PJRT C ABI bindings (`dlopen`/`dlsym`);
 //!   plugins auto-download on first use (`cargo add jacobi` and run).
-//! - **PyTorch-style ergonomics, XLA performance:** Implicit default backend,
-//!   implicit RNG (`manual_seed`, `Tensor::rand`, `Tensor::randn`, `Tensor::randint`,
-//!   `Tensor::randperm`, `nn::dropout`, `Tensor::sample`) automatically threaded
-//!   through `jit`, `for_loop`, `while_loop`, and `vmap`, plus stateful optimizers
-//!   (`Sgd`, `Adam`, `AdamW` with `opt.step(&mut model, &grads)`).
+//! - **PyTorch-style ergonomics, XLA speed:** Implicit default backend, implicit RNG
+//!   (`manual_seed`, `Tensor::rand`, `Tensor::randn`, `Tensor::randint`, `Tensor::randperm`,
+//!   `nn::dropout`, `Tensor::sample`) automatically threaded through `jit`, `for_loop`,
+//!   `while_loop`, and `vmap`, plus stateful optimizers (`Sgd`, `Adam`, `AdamW`).
+//! - **Hugging Face ecosystem native:** Powered by official `tokenizers`, `safetensors`,
+//!   and `hf-hub` crates (`Tokenizer::from_pretrained`, `hub::load_safetensors`,
+//!   `hub::load_dataset`).
 //! - **`#[module]` macro:** Marks any Rust struct as differentiable, serializable,
 //!   and compatible with [`jit`], [`grad()`], [`vmap`], [`for_loop`], and optimizers.
 
@@ -20,6 +21,8 @@ pub mod emit;
 pub mod error;
 pub mod grad;
 pub mod graph;
+#[cfg(feature = "hf")]
+pub mod hub;
 pub mod io;
 pub mod module;
 pub mod nn;
@@ -34,6 +37,8 @@ pub mod transform;
 
 pub use error::{Error, Result};
 pub use graph::Dtype;
+#[cfg(feature = "hf")]
+pub use io::text::Tokenizer;
 pub use jacobi_macros::{module, Module};
 pub use module::{leaves, module_map, module_zip_map, named_leaves, unflatten, Module};
 pub use rng::{manual_seed, rand, rand_uniform, randint, randn, randperm, set_seed};
@@ -49,6 +54,10 @@ pub use transform::{
 pub mod prelude {
     pub use crate::error::{Error, Result};
     pub use crate::graph::Dtype;
+    #[cfg(feature = "hf")]
+    pub use crate::hub;
+    #[cfg(feature = "hf")]
+    pub use crate::io::text::Tokenizer;
     pub use crate::module::Module;
     pub use crate::nn::{self, Conv2d, Dropout, Embedding, LayerNorm, Linear, RmsNorm};
     pub use crate::optim::{self, Adam, AdamW, Sgd};

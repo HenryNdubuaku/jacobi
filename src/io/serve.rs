@@ -3,9 +3,10 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 
+use serde_json::Value;
+
 use crate::error::{Error, Result};
 use crate::graph::Dtype;
-use crate::io::safetensors::{parse_json, Json};
 use crate::pjrt::LoadedExecutable;
 use crate::runtime::{Engine, HostTensor};
 
@@ -83,17 +84,17 @@ fn port_text(p: &Port) -> String {
     s
 }
 
-fn fill(v: &Json, shape: &[usize], out: &mut Vec<f64>) -> Result<()> {
+fn fill(v: &Value, shape: &[usize], out: &mut Vec<f64>) -> Result<()> {
     if shape.is_empty() {
-        return match v {
-            Json::Num(n) => {
-                out.push(*n);
+        return match v.as_f64() {
+            Some(n) => {
+                out.push(n);
                 Ok(())
             }
-            _ => Err(Error::msg("request inputs must be nested arrays of numbers")),
+            None => Err(Error::msg("request inputs must be nested arrays of numbers")),
         };
     }
-    let Json::Arr(items) = v else {
+    let Some(items) = v.as_array() else {
         return Err(Error::msg("request inputs must be nested arrays of numbers"));
     };
     if items.len() != shape[0] {
@@ -109,7 +110,7 @@ fn fill(v: &Json, shape: &[usize], out: &mut Vec<f64>) -> Result<()> {
     Ok(())
 }
 
-fn feed(v: &Json, port: &Port) -> Result<HostTensor> {
+fn feed(v: &Value, port: &Port) -> Result<HostTensor> {
     let mut vals = Vec::new();
     fill(v, &port.shape, &mut vals)?;
     let shape = port.shape.clone();
@@ -152,13 +153,12 @@ fn infer(
     engine: &Engine,
     executable: &LoadedExecutable,
 ) -> Result<String> {
-    let Json::Obj(fields) = parse_json(body, "request")? else {
+    let root: Value = serde_json::from_slice(body)
+        .map_err(|e| Error::msg(format!("invalid JSON request: {}", e)))?;
+    let Some(given) = root.get("inputs").and_then(|v| v.as_array()) else {
         return Err(Error::msg(
             "request body must be a json object like {\"inputs\": [...]}",
         ));
-    };
-    let Some((_, Json::Arr(given))) = fields.iter().find(|(k, _)| k == "inputs") else {
-        return Err(Error::msg("request body must have an \"inputs\" array"));
     };
     if given.len() != inputs.len() {
         return Err(Error::msg(format!(

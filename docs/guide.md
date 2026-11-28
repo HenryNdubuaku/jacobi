@@ -89,13 +89,30 @@ opt.set_lr(optim::cosine_decay(1e-3, step, total_steps)); // no XLA recompile
 
 Every `#[module]` automatically derives `Clone` and gains `num_params`, `map`, `zip_map`, `update`, `update_in_place`, `zeros_like`, `save`, `load`, and `export`.
 
-## 6. Zero-Dependency I/O (`jacobi::io`)
+## 6. Hugging Face Ecosystem & I/O (`jacobi::hub`, `jacobi::io`)
 
-- `io::safetensors::{save, load_map, load_into}`
+Jacobi integrates directly with the official Rust [`tokenizers`](https://crates.io/crates/tokenizers), [`safetensors`](https://crates.io/crates/safetensors), and [`hf-hub`](https://crates.io/crates/hf-hub) crates (enabled by default via the `hf` feature; disable with `default-features = false` for a minimal core):
+
+```rust
+// Load any Hugging Face tokenizer (BPE, Unigram/SentencePiece, WordPiece)
+let tok = Tokenizer::from_pretrained("gpt2")?;
+let ids = tok.encode_tensor("Hello from Jacobi!")?;
+
+// Download single or sharded safetensors weights from HF Hub
+let weights = hub::load_safetensors("Qwen/Qwen2.5-0.5B")?;
+
+// Stream rows or tokenized text from any Hugging Face dataset
+let ds = hub::load_dataset("roneneldan/TinyStories", "default", "train");
+let train_tokens = ds.tokenize_column(&tok, "text", 0, 100)?;
+```
+
+All I/O modules:
+- `hub::{download, dataset_file, load_tokenizer, load_config, load_safetensors, load_into, load_dataset}`
+- `io::text::{Tokenizer, load_bytes, decode_bytes}`
+- `io::safetensors::{save, load_map, load_sharded, load_into, load_from_map}`
 - `io::npy::{load_npy, save_npy, load_idx_gz}`
 - `io::image::{load_png, save_png}`
 - `io::audio::{load_wav, save_wav}`
-- `io::text::{BpeTokenizer, load_bytes, decode_bytes}`
 - `io::table::{load_csv, save_csv}`
 - `io::plot::Figure` (renders `.svg` line, scatter, and `imshow` plots)
 - `io::export::{export_mlir, trace_export_mlir}`

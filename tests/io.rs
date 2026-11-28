@@ -92,18 +92,54 @@ fn png_and_wav_fixtures_and_roundtrip() -> Result<()> {
 }
 
 #[test]
-fn bpe_plot_and_mlir_export() -> Result<()> {
+fn hf_tokenizer_sharded_safetensors_plot_and_mlir_export() -> Result<()> {
     init_cpu();
-    let tok_path = std::env::temp_dir().join("jacobi_test_tok.json");
+
+    // Official Hugging Face tokenizers crate (loads standard HF tokenizer.json)
+    #[cfg(feature = "hf")]
+    {
+        let tok_json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            "model": {
+                "type": "BPE",
+                "vocab": {"a": 0, "b": 1, "Ġ": 2, "aa": 3, "aab": 4, "Ġaab": 5},
+                "merges": ["a a", "aa b", "Ġ aab"]
+            }
+        }"#;
+        let tok = Tokenizer::from_bytes(tok_json.as_bytes())?;
+        assert_eq!(tok.vocab_size(), 6);
+        let ids = tok.encode("aab aab")?;
+        assert_eq!(ids, vec![4, 5]);
+        assert_eq!(tok.decode(&ids)?, "aab aab");
+        let t_ids = tok.encode_tensor("aab aab")?;
+        assert_eq!(tok.decode_tensor(&t_ids)?, "aab aab");
+    }
+
+    // Sharded safetensors checkpoint roundtrip
+    let dir = std::env::temp_dir().join("jacobi_sharded_test");
+    let _ = fs::create_dir_all(&dir);
+    let mut shard1 = std::collections::BTreeMap::new();
+    shard1.insert("w1".to_string(), Tensor::from_f32(&[1.0, 2.0], &[2]));
+    let mut shard2 = std::collections::BTreeMap::new();
+    shard2.insert("w2".to_string(), Tensor::from_f32(&[3.0, 4.0], &[2]));
+    io::safetensors::save(&shard1, dir.join("model-00001-of-00002.safetensors"))?;
+    io::safetensors::save(&shard2, dir.join("model-00002-of-00002.safetensors"))?;
+    let index_path = dir.join("model.safetensors.index.json");
     fs::write(
-        &tok_path,
-        r#"{"model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "Ġ": 2, "aa": 3, "aab": 4, "Ġaab": 5}, "merges": ["a a", "aa b", "Ġ aab"]}, "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false}}"#,
+        &index_path,
+        r#"{"weight_map": {"w1": "model-00001-of-00002.safetensors", "w2": "model-00002-of-00002.safetensors"}}"#,
     )?;
-    let tok = io::text::BpeTokenizer::from_file(&tok_path)?;
-    let ids = tok.encode("aab aab")?;
-    assert_eq!(ids, vec![4, 5]);
-    assert_eq!(tok.decode(&ids)?, "aab aab");
-    let _ = fs::remove_file(&tok_path);
+    let loaded = io::safetensors::load_sharded(&index_path)?;
+    assert_eq!(loaded["w1"].to_vec_f32()?, vec![1.0, 2.0]);
+    assert_eq!(loaded["w2"].to_vec_f32()?, vec![3.0, 4.0]);
+    let _ = fs::remove_dir_all(&dir);
 
     let x = Tensor::linspace(0.0, 6.28, 16);
     let y = x.sin();

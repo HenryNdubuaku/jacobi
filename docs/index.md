@@ -4,11 +4,11 @@
 
 # Jacobi
 
-A minimalist, zero-dependency ML framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
+A minimalist ML framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
 
-- **Zero dependencies, zero setup** — `cargo add jacobi` and run; PJRT plugins download automatically on first use.
+- **Zero runtime setup** — `cargo add jacobi` and run; PJRT plugins download automatically on first use (no `protoc` or `libclang`).
 - **PyTorch ergonomics, XLA speed** — `jit`, `grad`, `vmap`, `for_loop`, stateful optimizers (`Sgd`, `Adam`, `AdamW`), and implicit RNG with no backend generics or manual key splitting.
-- **Batteries included** — `#[module]`, `nn` layers, `.safetensors`, `.npy`, `.png`, `.wav`, `.csv`, BPE, StableHLO export, and HTTP serving.
+- **Hugging Face ecosystem native** — Official `tokenizers`, `safetensors` (including sharded checkpoints), `hf-hub`, and HF Datasets (`hub::load_dataset`), plus `.npy`, `.png`, `.wav`, `.csv`, StableHLO export, and HTTP serving.
 
 ## Installation
 

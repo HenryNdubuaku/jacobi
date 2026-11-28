@@ -1,10 +1,7 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
-use crate::io::safetensors::{parse_json, Json};
 use crate::tensor::Tensor;
 
 /// Load a raw text file as a 1D `i32` tensor of byte values `0..=255`.
@@ -33,253 +30,75 @@ pub fn decode_bytes(tensor: &Tensor) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Zero-dependency HuggingFace byte-level BPE tokenizer (GPT-2 family).
-pub struct BpeTokenizer {
-    id_to_token: HashMap<u32, String>,
-    token_to_id: HashMap<String, u32>,
-    ranks: HashMap<(String, String), usize>,
-    byte_to_char: [char; 256],
-    char_to_byte: HashMap<char, u8>,
-    add_prefix_space: bool,
-    words: Mutex<HashMap<String, Arc<Vec<u32>>>>,
-}
+/// Wrapper around the official Hugging Face [`tokenizers::Tokenizer`].
+///
+/// Supports every Hugging Face `tokenizer.json` architecture (BPE, Unigram/SentencePiece,
+/// WordPiece, Llama 3, Qwen, Gemma, Mistral, GPT-2, BERT) and integrates directly with
+/// [`Tensor`] and [`crate::hub`].
+#[cfg(feature = "hf")]
+#[derive(Debug, Clone)]
+pub struct Tokenizer(tokenizers::Tokenizer);
 
-fn byte_unicode() -> ([char; 256], HashMap<char, u8>) {
-    let mut byte_to_char = ['\0'; 256];
-    let mut mapped = [false; 256];
-    for b in (0x21..=0x7E).chain(0xA1..=0xAC).chain(0xAE..=0xFF) {
-        byte_to_char[b as usize] = char::from_u32(b).unwrap();
-        mapped[b as usize] = true;
-    }
-    let mut n = 0;
-    for b in 0..256 {
-        if !mapped[b] {
-            byte_to_char[b] = char::from_u32(256 + n).unwrap();
-            n += 1;
-        }
-    }
-    let mut char_to_byte = HashMap::new();
-    for (b, &c) in byte_to_char.iter().enumerate() {
-        char_to_byte.insert(c, b as u8);
-    }
-    (byte_to_char, char_to_byte)
-}
-
-fn field<'a>(fields: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
-    fields.iter().find(|(k, _)| k == name).map(|(_, v)| v)
-}
-
-fn is_other(c: char) -> bool {
-    !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric()
-}
-
-fn split_words(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut words = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let mut end = i + 1;
-        if chars[i] == '\'' && i + 1 < chars.len() {
-            let two: String = chars[i + 1..].iter().take(2).collect();
-            if two.starts_with('s')
-                || two.starts_with('t')
-                || two.starts_with('m')
-                || two.starts_with('d')
-            {
-                end = i + 2;
-            }
-            if two == "re" || two == "ve" || two == "ll" {
-                end = i + 3;
-            }
-        }
-        if end == i + 1 {
-            let start = if chars[i] == ' ' && i + 1 < chars.len() {
-                i + 1
-            } else {
-                i
-            };
-            let class: Option<fn(char) -> bool> = if chars[start].is_alphabetic() {
-                Some(char::is_alphabetic)
-            } else if chars[start].is_numeric() {
-                Some(char::is_numeric)
-            } else if is_other(chars[start]) {
-                Some(is_other)
-            } else {
-                None
-            };
-            if let Some(class) = class {
-                end = start + 1;
-                while end < chars.len() && class(chars[end]) {
-                    end += 1;
-                }
-            } else {
-                end = i + 1;
-                while end < chars.len() && chars[end].is_whitespace() {
-                    end += 1;
-                }
-                if end < chars.len() && end - i >= 2 {
-                    end -= 1;
-                }
-            }
-        }
-        words.push(chars[i..end].iter().collect());
-        i = end;
-    }
-    words
-}
-
-impl BpeTokenizer {
+#[cfg(feature = "hf")]
+impl Tokenizer {
+    /// Load any Hugging Face `tokenizer.json` from a local path.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let path_str = path.as_ref().to_string_lossy();
-        let bytes = fs::read(path.as_ref())?;
-        let Json::Obj(root) = parse_json(&bytes, &path_str)? else {
-            return Err(Error::msg(format!("{} is not a JSON object", path_str)));
-        };
-        let Some(Json::Obj(model)) = field(&root, "model") else {
-            return Err(Error::msg(format!("{} has no model section", path_str)));
-        };
-        if let Some(Json::Str(kind)) = field(model, "type") {
-            if kind != "BPE" {
-                return Err(Error::msg(format!(
-                    "{} is a {} tokenizer; only BPE is supported",
-                    path_str, kind
-                )));
-            }
-        }
-        let add_prefix_space = match field(&root, "pre_tokenizer") {
-            Some(Json::Obj(pre)) => {
-                match field(pre, "type") {
-                    Some(Json::Str(kind)) if kind == "ByteLevel" => {}
-                    Some(Json::Str(kind)) => {
-                        return Err(Error::msg(format!(
-                            "{} uses {} pre_tokenizer; only ByteLevel is supported",
-                            path_str, kind
-                        )))
-                    }
-                    _ => {
-                        return Err(Error::msg(format!(
-                            "{} has a malformed pre_tokenizer",
-                            path_str
-                        )))
-                    }
-                }
-                matches!(field(pre, "add_prefix_space"), Some(Json::Bool(true)))
-            }
-            _ => {
-                return Err(Error::msg(format!(
-                    "{} has no pre_tokenizer; only byte-level BPE is supported",
-                    path_str
-                )))
-            }
-        };
-        let Some(Json::Obj(vocab)) = field(model, "vocab") else {
-            return Err(Error::msg(format!("{} has no vocab", path_str)));
-        };
-        let mut token_to_id = HashMap::new();
-        let mut id_to_token = HashMap::new();
-        for (token, id) in vocab {
-            let Json::Num(id) = id else {
-                return Err(Error::msg(format!("{} has a malformed vocab", path_str)));
-            };
-            token_to_id.insert(token.clone(), *id as u32);
-            id_to_token.insert(*id as u32, token.clone());
-        }
-        if let Some(Json::Arr(added)) = field(&root, "added_tokens") {
-            for entry in added {
-                let Json::Obj(fields) = entry else { continue };
-                if let (Some(Json::Num(id)), Some(Json::Str(content))) =
-                    (field(fields, "id"), field(fields, "content"))
-                {
-                    token_to_id.insert(content.clone(), *id as u32);
-                    id_to_token.insert(*id as u32, content.clone());
-                }
-            }
-        }
-        let Some(Json::Arr(merges)) = field(model, "merges") else {
-            return Err(Error::msg(format!("{} has no merges", path_str)));
-        };
-        let mut ranks = HashMap::new();
-        for (rank, merge) in merges.iter().enumerate() {
-            let (a, b) = match merge {
-                Json::Str(s) => match s.split_once(' ') {
-                    Some((a, b)) => (a.to_string(), b.to_string()),
-                    None => {
-                        return Err(Error::msg(format!(
-                            "{} has a malformed merge: {}",
-                            path_str, s
-                        )))
-                    }
-                },
-                Json::Arr(pair) => match (pair.first(), pair.get(1)) {
-                    (Some(Json::Str(a)), Some(Json::Str(b))) => (a.clone(), b.clone()),
-                    _ => return Err(Error::msg(format!("{} has a malformed merge entry", path_str))),
-                },
-                _ => return Err(Error::msg(format!("{} has a malformed merges list", path_str))),
-            };
-            ranks.insert((a, b), rank);
-        }
-        let (byte_to_char, char_to_byte) = byte_unicode();
-        Ok(Self {
-            id_to_token,
-            token_to_id,
-            ranks,
-            byte_to_char,
-            char_to_byte,
-            add_prefix_space,
-            words: Mutex::new(HashMap::new()),
-        })
+        let inner = tokenizers::Tokenizer::from_file(path.as_ref())
+            .map_err(|e| Error::msg(format!("cannot load tokenizer {}: {}", path.as_ref().display(), e)))?;
+        Ok(Self(inner))
+    }
+
+    /// Load a Hugging Face `tokenizer.json` from raw UTF-8 JSON bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let inner = tokenizers::Tokenizer::from_bytes(bytes)
+            .map_err(|e| Error::msg(format!("cannot parse tokenizer JSON: {}", e)))?;
+        Ok(Self(inner))
+    }
+
+    /// Download (or reuse cached) `tokenizer.json` from a Hugging Face Hub model repository
+    /// (e.g. `"gpt2"`, `"Qwen/Qwen2.5-0.5B"`, `"meta-llama/Llama-3.2-1B"`).
+    pub fn from_pretrained(repo_id: &str) -> Result<Self> {
+        let path = crate::hub::download(repo_id, "tokenizer.json")?;
+        Self::from_file(path)
+    }
+
+    /// Access the underlying Hugging Face [`tokenizers::Tokenizer`].
+    pub fn inner(&self) -> &tokenizers::Tokenizer {
+        &self.0
+    }
+
+    /// Consume this wrapper and return the underlying [`tokenizers::Tokenizer`].
+    pub fn into_inner(self) -> tokenizers::Tokenizer {
+        self.0
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.token_to_id.len()
+        self.0.get_vocab_size(true)
     }
 
-    fn encode_word(&self, word: &str) -> Result<Arc<Vec<u32>>> {
-        if let Some(ids) = self.words.lock().unwrap().get(word) {
-            return Ok(ids.clone());
-        }
-        let mut parts: Vec<String> = word
-            .bytes()
-            .map(|b| self.byte_to_char[b as usize].to_string())
-            .collect();
-        while parts.len() > 1 {
-            let mut best: Option<(usize, usize)> = None;
-            for p in 0..parts.len() - 1 {
-                if let Some(&r) = self.ranks.get(&(parts[p].clone(), parts[p + 1].clone())) {
-                    if best.is_none_or(|(br, _)| r < br) {
-                        best = Some((r, p));
-                    }
-                }
-            }
-            let Some((_, p)) = best else { break };
-            let merged = format!("{}{}", parts[p], parts[p + 1]);
-            parts.splice(p..p + 2, [merged]);
-        }
-        let mut ids = Vec::with_capacity(parts.len());
-        for t in &parts {
-            let id = *self.token_to_id.get(t).ok_or_else(|| {
-                Error::msg(format!("tokenizer vocab has no entry for {:?}", t))
-            })?;
-            ids.push(id);
-        }
-        let ids = Arc::new(ids);
-        self.words.lock().unwrap().insert(word.to_string(), ids.clone());
-        Ok(ids)
+    pub fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.0.token_to_id(token)
     }
 
+    pub fn id_to_token(&self, id: u32) -> Option<String> {
+        self.0.id_to_token(id)
+    }
+
+    /// Encode text into token IDs (including any configured special tokens).
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let text = if self.add_prefix_space && !text.starts_with(' ') {
-            format!(" {}", text)
-        } else {
-            text.to_string()
-        };
-        let mut ids = Vec::new();
-        for word in split_words(&text) {
-            ids.extend(self.encode_word(&word)?.iter());
-        }
-        Ok(ids)
+        self.encode_with_special_tokens(text, true)
     }
 
+    /// Encode text into token IDs with explicit control over special tokens.
+    pub fn encode_with_special_tokens(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+        let enc = self
+            .0
+            .encode(text, add_special_tokens)
+            .map_err(|e| Error::msg(format!("tokenization failed: {}", e)))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    /// Encode text directly into a 1D `i32` [`Tensor`] on device.
     pub fn encode_tensor(&self, text: &str) -> Result<Tensor> {
         let ids = self.encode(text)?;
         let vals: Vec<i32> = ids.into_iter().map(|id| id as i32).collect();
@@ -288,23 +107,28 @@ impl BpeTokenizer {
         Ok(t)
     }
 
-    pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        let mut bytes = Vec::new();
-        for &id in ids {
-            let token = self
-                .id_to_token
-                .get(&id)
-                .ok_or_else(|| Error::msg(format!("token id {} not found in vocab", id)))?;
-            for c in token.chars() {
-                match self.char_to_byte.get(&c) {
-                    Some(&b) => bytes.push(b),
-                    None => bytes.extend(c.to_string().as_bytes()),
-                }
-            }
-        }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    /// Encode a batch of strings in parallel.
+    pub fn encode_batch(&self, texts: &[&str], add_special_tokens: bool) -> Result<Vec<Vec<u32>>> {
+        let encs = self
+            .0
+            .encode_batch(texts.to_vec(), add_special_tokens)
+            .map_err(|e| Error::msg(format!("batch tokenization failed: {}", e)))?;
+        Ok(encs.into_iter().map(|e| e.get_ids().to_vec()).collect())
     }
 
+    /// Decode token IDs back into a string (skipping special tokens).
+    pub fn decode(&self, ids: &[u32]) -> Result<String> {
+        self.decode_with_special_tokens(ids, true)
+    }
+
+    /// Decode token IDs back into a string with explicit control over special tokens.
+    pub fn decode_with_special_tokens(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
+        self.0
+            .decode(ids, skip_special_tokens)
+            .map_err(|e| Error::msg(format!("detokenization failed: {}", e)))
+    }
+
+    /// Decode a 1D integer [`Tensor`] of token IDs back into a string.
     pub fn decode_tensor(&self, tensor: &Tensor) -> Result<String> {
         let host = tensor.to_host()?;
         let ids: Vec<u32> = host
