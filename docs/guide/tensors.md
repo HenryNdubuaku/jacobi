@@ -57,13 +57,13 @@ Standard Rust operators (`+`, `-`, `*`, `/`, `-x`) and NumPy/PyTorch broadcastin
 | Group | Methods |
 | --- | --- |
 | **Elementwise** | `pow`, `powf`, `atan2`, `abs`, `exp`, `expm1`, `log`, `log1p`, `erf`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`, `sigmoid`, `log_sigmoid`, `relu`, `leaky_relu`, `elu`, `softplus`, `mish`, `gelu`, `gelu_exact`, `silu`, `floor`, `ceil`, `round`, `sign`, `maximum`, `minimum`, `clamp`, `modulo` |
-| **Comparisons & Predicates** | `eq_tensor`, `ne_tensor`, `lt`, `le`, `gt`, `ge`, `*_scalar`, `Tensor::where_select`, `where_scalars`, `masked_fill`, `is_nan`, `is_inf`, `is_finite` |
+| **Comparisons & Predicates** | `eq_tensor`, `ne_tensor`, `lt`, `le`, `gt`, `ge`, `*_scalar`, `Tensor::where_select`, `where_scalars`, `masked_fill`, `logical_and`, `logical_or`, `logical_xor`, `logical_not`, `is_nan`, `is_inf`, `is_finite` |
 | **Reductions** | `sum`, `mean`, `max`, `min`, `prod`, `all`, `any`, `var`, `std`, `norm`, `logsumexp`, `softmax`, `log_softmax` (plus `*_axis` and `*_axes`) |
-| **Linear Algebra & FFT** | `matmul`, `matmul_in`, `einsum`, `cholesky`, `triangular_solve`, `cholesky_solve`, `solve`, `rfft`, `irfft`, `fft`, `ifft` |
-| **Shapes** | `reshape`, `flatten`, `unsqueeze`, `squeeze`, `broadcast_to`, `transpose`, `permute`, `concat`, `stack`, `slice_axis`, `dynamic_slice`, `pad`, `reverse`, `triu`, `tril`, `diag`, `chunk`, `split`, `repeat`, `roll` |
-| **Indexing & Sort** | `take`, `gather`, `scatter_add`, `index` (supports negative indices like `-1`), `sort`, `argsort`, `top_k`, `top_k_axis`, `argmax`, `argmin`, `one_hot`, `bincount`, `cumsum`, `cumsum_axis`, `cumprod`, `cumprod_axis` |
+| **Linear Algebra & FFT** | `matmul`, `matmul_in`, `einsum`, `einsum_in`, `cholesky`, `triangular_solve`, `cholesky_solve`, `solve`, `rfft`, `irfft`, `fft`, `ifft` |
+| **Shapes** | `reshape`, `flatten`, `unsqueeze`, `squeeze`, `broadcast_to`, `transpose`, `permute`, `concat`, `stack`, `slice_axis`, `dynamic_slice`, `pad`, `reverse`, `triu`, `tril`, `diag`, `chunk`, `split`, `repeat`, `repeat_interleave`, `roll` |
+| **Indexing & Sort** | `take`, `gather`, `scatter_add`, `scatter_set`, `segment_sum`, `index` (supports negative indices like `-1`), `sort`, `sort_axis`, `argsort`, `argsort_axis`, `top_k`, `top_k_axis`, `argmax`, `argmax_axis`, `argmin`, `argmin_axis`, `searchsorted`, `unique`, `one_hot`, `bincount`, `cumsum`, `cumsum_axis`, `cumprod`, `cumprod_axis`, `cumlogsumexp`, `cumlogsumexp_axis` |
 | **Vision & Sequences** | `conv1d`, `conv1d_grouped`, `conv_transpose1d`, `conv2d`, `conv2d_grouped`, `conv_transpose2d`, `conv3d`, `conv3d_grouped`, `max_pool1d`, `avg_pool1d`, `max_pool2d`, `avg_pool2d`, `adaptive_avg_pool2d`, `upsample_nearest`, `resize_bilinear`, `crop` |
-| **Reading & Casting** | `item`, `item_f64`, `to_vec_f32`, `to_vec_f64`, `to_host`, `to_dtype`, `to_f32`, `to_f64`, `to_bf16`, `to_f16`, `to_fp8_e4m3`, `to_fp8_e5m2`, `to_fp4`, `to_i8`, `to_u8`, `to_i32`, `to_i64`, `to_u32`, `detach`, `shape`, `dtype`, `numel` |
+| **Reading & Casting** | `item`, `item_f64`, `to_vec_f32`, `to_vec_f64`, `to_host`, `to_raw_bytes`, `to_dtype`, `to_f32`, `to_f64`, `to_bf16`, `to_f16`, `to_fp8_e4m3`, `to_fp8_e5m2`, `to_fp4`, `to_i8`, `to_i16`, `to_u8`, `to_i32`, `to_i64`, `to_u32`, `detach`, `shape`, `dtype`, `numel` |
 
 ## Error Handling
 

@@ -4,13 +4,15 @@ Jacobi supports saving weights for training restarts, exporting standalone infer
 
 ## Safetensors Checkpoints
 
-Every `#[module]` saves and reloads PyTorch-compatible `.safetensors` files using dotted parameter paths such as `l1.w` and `l1.b`.
+Every `#[module]` saves and reloads PyTorch-compatible `.safetensors` files using dotted parameter paths such as `l1.w` and `l1.b`, preserving native `BF16`, `F16`, `FP8`, `I16`, `I8`, and `F32` dtypes without upcasting.
 
 ```rust
 model.save("checkpoint.safetensors")?;
 
 let restored = model.load("checkpoint.safetensors")?;
 ```
+
+To store custom `__metadata__` fields (such as step count or model config JSON), use `io::safetensors::save_with_metadata(&model, metadata, "checkpoint.safetensors")?` and inspect them later without loading tensor data via `io::safetensors::read_metadata("checkpoint.safetensors")?`.
 
 For multi-file checkpoints, `io::safetensors::load_sharded("model.safetensors.index.json")` loads all shards into a single map, and `io::safetensors::load_from_map(&model, &map)` hydrates any `#[module]`.
 

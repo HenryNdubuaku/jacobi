@@ -82,9 +82,9 @@ for step in 0..100 {
 }
 ```
 
-Available optimizers are `Sgd` (with optional momentum and weight decay), `Adam`, `AdamW`, `RMSprop`, and `Muon` (Newton-Schulz orthogonalized momentum for 2D matrix weights). `Ema` tracks exponential moving averages of any `#[module]`.
+Available optimizers are `Sgd` (with optional momentum and weight decay), `Adam`, `AdamW`, `RMSprop`, and `Muon` (Newton-Schulz orthogonalized momentum for 2D matrix weights). Use `.no_decay_1d(&model)` or `.weight_decay_filter(&model, |name, t| ...)` on `Adam` and `AdamW` to skip weight decay on biases and normalization scales. `Ema` tracks exponential moving averages of any `#[module]`.
 
-Gradient utilities include `optim::clip_grad_norm`, `optim::clip_grad_value`, and `optim::global_norm`. Built-in schedules are `optim::linear_warmup`, `optim::step_decay`, `optim::one_cycle`, `optim::cosine_decay`, and `optim::warmup_cosine`.
+Gradient utilities include `optim::clip_grad_norm`, `optim::clip_grad_value`, and `optim::global_norm`. Built-in schedules are `optim::linear_warmup`, `optim::step_decay`, `optim::one_cycle`, `optim::cosine_decay`, `optim::warmup_cosine`, and `optim::wsd_schedule`.
 
 ## Data Loading (`Dataset` and `DataLoader`)
 

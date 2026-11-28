@@ -8,10 +8,10 @@ The `jacobi::io` module provides pure-Rust helpers for common scientific data fo
 | --- | --- | --- |
 | `io::npy` | `load_npy`, `save_npy`, `load_idx_gz` | NumPy `.npy` arrays and gzipped MNIST IDX files |
 | `io::image` | `load_png`, `save_png` | 8-bit PNG images as `NHWC` float tensors |
-| `io::audio` | `load_wav`, `save_wav` | 16-bit PCM WAV waveforms |
+| `io::audio` | `load_wav`, `load_wav_i16`, `save_wav` | 16-bit PCM WAV waveforms (`f32` or raw `i16`) |
 | `io::table` | `load_csv`, `save_csv` | Numeric CSV tables |
-| `io::text` | `Tokenizer`, `load_bytes`, `decode_bytes` | HF tokenizers and raw byte corpora |
-| `io::safetensors` | `save`, `load_map`, `load_sharded`, `load_into`, `load_from_map` | Single and sharded safetensors checkpoints |
+| `io::text` | `SentencePiece`, `Tokenizer`, `load_bytes`, `decode_bytes` | Raw SentencePiece `.model`, HF tokenizers, and byte corpora |
+| `io::safetensors` | `save`, `save_with_metadata`, `read_metadata`, `load_map`, `load_sharded`, `load_into`, `load_from_map` | Single and sharded safetensors checkpoints with native `BF16`/`F16`/`I16` |
 | `io::onnx` | `export_onnx`, `trace_export_onnx` | Standalone ONNX (IR v9, Opset 18) models |
 | `io::export` | `export_mlir`, `trace_export_mlir` | Standalone StableHLO MLIR modules |
 | `io::serve` | `serve_mlir` | Built-in HTTP JSON inference server |
@@ -36,3 +36,13 @@ Figure::new()
 ```
 
 `Figure` supports line plots (`.plot`), scatter plots (`.scatter`), and 2D heatmaps or images (`.imshow`), returning raw SVG via `.render_svg()` or writing directly with `.save_svg(path)`.
+
+## SentencePiece `.model` Tokenizers (`SentencePiece`)
+
+Load raw SentencePiece `.model` protobuf files directly in pure Rust (with Unigram Viterbi, BPE, Char, and `<0xXX>` byte fallback) and recover exact UTF-8 byte offsets for alignment and timestamping.
+
+```rust
+let sp = SentencePiece::from_file("tokenizer.model")?;
+let spans = sp.encode_with_offsets("hello world!"); // Vec<(token_id, byte_start, byte_end)>
+let text = sp.decode(&sp.encode("hello world!"));
+```

@@ -1,6 +1,6 @@
 # Mixed Precision and Quantization
 
-Jacobi supports native XLA and GPU low-precision and integer dtypes including `Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, `Dtype::F4E2M1FN`, `Dtype::I8`, and `Dtype::U8`.
+Jacobi supports native XLA and GPU low-precision and integer dtypes including `Dtype::BF16`, `Dtype::F16`, `Dtype::F8E4M3FN`, `Dtype::F8E5M2`, `Dtype::F4E2M1FN`, `Dtype::I8`, `Dtype::I16`, and `Dtype::U8`.
 
 ## Autocast (`jit_autocast` and `with_autocast`)
 
@@ -45,15 +45,24 @@ let out = nn::fp8_linear(&self.fc2, &h);
 let out_fp4 = nn::fp4_linear(&self.fc2, &h);
 ```
 
-You can also control accumulation precision directly on any matrix multiplication with `matmul_in`.
+You can also control accumulation precision directly on any matrix multiplication or Einstein summation with `matmul_in` and `einsum_in`.
 
 ```rust
 let c = a.to_fp8_e4m3().matmul_in(&b.to_fp8_e4m3(), Dtype::F32);
+let e = einsum_in("bhqd,bhkd->bhqk", &[&q_bf16, &k_bf16], Dtype::F32);
 ```
 
-## INT8 and UINT8 Quantization
+## Exact Float32 Precision (`Precision::Highest`)
 
-`Dtype::I8` and `Dtype::U8` work end to end across PJRT, StableHLO, `HostTensor`, `.safetensors`, `.npy`, and `.onnx` export. Use `matmul_in(..., Dtype::I32)` for integer quantized matrix multiplications with `i32` accumulation.
+On NVIDIA Ampere, Hopper, and Blackwell GPUs, XLA defaults to TF32 tensor cores for `f32` matmuls and convolutions. Wrap sensitive blocks in `with_precision(Precision::Highest, || ...)` or call `set_default_precision(Precision::Highest)` to emit StableHLO `HIGHEST` precision across forward and backward passes.
+
+```rust
+let out = with_precision(Precision::Highest, || a.matmul(&b));
+```
+
+## Integer Dtypes (`I8`, `I16`, and `U8`)
+
+`Dtype::I8`, `Dtype::I16` (16-bit PCM audio), and `Dtype::U8` work end to end across PJRT, StableHLO, `HostTensor`, `.safetensors`, `.npy`, and `.onnx` export. Use `matmul_in(..., Dtype::I32)` or `einsum_in(..., Dtype::I32)` for integer quantized contractions with `i32` accumulation.
 
 ```rust
 let qa = a.to_i8();
