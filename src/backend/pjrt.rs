@@ -850,14 +850,19 @@ impl Client {
                 .raw()
                 .PJRT_Client_Compile
                 .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Client_Compile"))?;
-            let format = b"mlir";
+            // LLVM's MemoryBuffer (used by jax-metal and other PJRT MLIR parsers) requires a
+            // trailing NUL byte immediately past `code_size`.
+            let mut nul_buf = Vec::with_capacity(mlir.len() + 1);
+            nul_buf.extend_from_slice(mlir);
+            nul_buf.push(0);
+            let format = b"mlir\0";
             let program = PJRT_Program {
                 struct_size: std::mem::size_of::<PJRT_Program>(),
                 extension_start: ptr::null_mut(),
-                code: mlir.as_ptr() as *mut c_char,
+                code: nul_buf.as_ptr() as *mut c_char,
                 code_size: mlir.len(),
                 format: format.as_ptr() as *const c_char,
-                format_size: format.len(),
+                format_size: 4,
             };
             let mut args = PJRT_Client_Compile_Args {
                 struct_size: std::mem::size_of::<PJRT_Client_Compile_Args>(),

@@ -7,9 +7,33 @@ pub fn tensor_type(shape: &[usize], dtype: Dtype) -> String {
     format!("tensor<{}{}>", dims, dtype.mlir_name())
 }
 
-fn mlir_float(n: f64) -> String {
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if mant != 0 { 1 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        return sign;
+    }
+    sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
+}
+
+fn mlir_float_typed(n: f64, dtype: Dtype) -> String {
     if !n.is_finite() {
-        return format!("0x{:016X}", n.to_bits());
+        return match dtype {
+            Dtype::F64 => format!("0x{:016X}", n.to_bits()),
+            Dtype::F32 => format!("0x{:08X}", (n as f32).to_bits()),
+            Dtype::BF16 => format!("0x{:04X}", ((n as f32).to_bits() >> 16) as u16),
+            Dtype::F16 => format!("0x{:04X}", f32_to_f16_bits(n as f32)),
+            _ => format!("0x{:08X}", (n as f32).to_bits()),
+        };
     }
     let s = format!("{:?}", n);
     if s.contains('e') && !s.contains('.') {
@@ -45,7 +69,7 @@ fn dense_text(vals: &[f64], shape: &[usize], dtype: Dtype) -> String {
                     "false".into()
                 }
             }
-            _ => mlir_float(vals[0]),
+            _ => mlir_float_typed(vals[0], dtype),
         };
     }
     let inner: usize = shape[1..].iter().product::<usize>().max(1);
@@ -161,8 +185,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
                 }
                 Dtype::I8 | Dtype::I16 | Dtype::I32 | Dtype::I64 => format!("{}", *n as i64),
                 Dtype::U8 | Dtype::U32 => format!("{}", *n as u32),
-                Dtype::F32 if !n.is_finite() => format!("0x{:08X}", (*n as f32).to_bits()),
-                _ => mlir_float(*n),
+                _ => mlir_float_typed(*n, node.dtype),
             };
             format!("stablehlo.constant dense<{}> : {}", lit, out)
         }
@@ -805,6 +828,39 @@ fn write_case(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     s.push_str(&format!(") : ({}) -> {}\n", idx_ty, ret_sig));
 }
 
+fn write_logistic(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
+    let ind = " ".repeat(indent);
+    let node = &nodes[id];
+    let x = val_name(node.inputs[0], nodes);
+    let ty = tensor_type(&node.shape, node.dtype);
+    let scalar_ty = tensor_type(&[], node.dtype);
+    let half_lit = mlir_float_typed(0.5, node.dtype);
+    if node.shape.is_empty() {
+        s.push_str(&format!(
+            "{ind}%log_h_{id} = stablehlo.constant dense<{half_lit}> : {ty}\n"
+        ));
+    } else {
+        s.push_str(&format!(
+            "{ind}%log_hs_{id} = stablehlo.constant dense<{half_lit}> : {scalar_ty}\n"
+        ));
+        s.push_str(&format!(
+            "{ind}%log_h_{id} = stablehlo.broadcast_in_dim %log_hs_{id}, dims = [] : ({scalar_ty}) -> {ty}\n"
+        ));
+    }
+    s.push_str(&format!(
+        "{ind}%log_hx_{id} = stablehlo.multiply {x}, %log_h_{id} : {ty}\n"
+    ));
+    s.push_str(&format!(
+        "{ind}%log_th_{id} = stablehlo.tanh %log_hx_{id} : {ty}\n"
+    ));
+    s.push_str(&format!(
+        "{ind}%log_thh_{id} = stablehlo.multiply %log_th_{id}, %log_h_{id} : {ty}\n"
+    ));
+    s.push_str(&format!(
+        "{ind}%{id} = stablehlo.add %log_thh_{id}, %log_h_{id} : {ty}\n"
+    ));
+}
+
 fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
     for &id in ids {
         match &nodes[id].kind {
@@ -815,6 +871,7 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
             | OpKind::StopGrad
             | OpKind::Remat { .. }
             | OpKind::CustomVjp { .. } => {}
+            OpKind::Unary(name) if name == "logistic" => write_logistic(s, id, nodes, indent),
             OpKind::While { .. } => write_while(s, id, nodes, indent),
             OpKind::Case { .. } => write_case(s, id, nodes, indent),
             OpKind::Sort { .. } => write_sort(s, id, nodes, indent),

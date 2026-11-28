@@ -319,7 +319,7 @@ pub fn scaled_dot_product_attention(
     }
     let kt = k.permute(&perm);
     let mut scores = if orig_dtype.is_low_precision() {
-        q.matmul_in(&kt, crate::ir::graph::Dtype::F32) * (1.0 / d.sqrt())
+        q.matmul_in(&kt, orig_dtype).to_f32() * (1.0 / d.sqrt())
     } else {
         q.matmul(&kt) * (1.0 / d.sqrt())
     };
