@@ -3288,3 +3288,101 @@ fn rng_state_preserved_across_failed_execution() -> Result<()> {
     assert_ne!(r1, zero_draw);
     Ok(())
 }
+
+#[test]
+fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()> {
+    // 1. Varying Rust f64 scalars (e.g. learning rate schedule) must NOT recompile on every step
+    //    and must NOT write transient micro-graphs to the on-disk cache.
+    let tmp_disk = std::env::temp_dir().join(format!(
+        "jacobi_lazy_no_disk_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_disk);
+    let eng1 = jacobi::Engine::with_config(
+        jacobi::EngineConfig::default()
+            .backend(Backend::Cpu)
+            .cache_dir(&tmp_disk)
+            .disk_cache(true),
+    )?;
+    jacobi::set_engine(eng1.clone());
+    sync();
+
+    let mut w = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[4]);
+    let g = Tensor::from_f32(&[0.5, -0.5, 1.0, 0.25], &[4]);
+    let mut w_ref = [1.0f32, 2.0, 3.0, 4.0];
+    let g_ref = [0.5f32, -0.5, 1.0, 0.25];
+    let compiles_before = eng1.compile_count();
+    for step in 1..=15 {
+        let lr = 0.01 * step as f64;
+        w = (&w - &g * lr).relu();
+        sync();
+        for i in 0..4 {
+            w_ref[i] = (w_ref[i] - g_ref[i] * lr as f32).max(0.0);
+        }
+    }
+    assert_close(&w.to_vec_f32()?, &w_ref, 1e-5);
+    assert_eq!(
+        eng1.compile_count() - compiles_before,
+        1,
+        "varying scalar schedule must compile only once, not once per step"
+    );
+    let disk_entries = std::fs::read_dir(&tmp_disk)
+        .map(|rd| rd.count())
+        .unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&tmp_disk);
+    assert_eq!(
+        disk_entries, 0,
+        "lazy-eager flushes must stay ephemeral and never write to disk cache"
+    );
+
+    // 2. Exceeding the 128-node auto-flush cap in a loop that never reads intermediate values.
+    sync();
+    let flushes_before = jacobi::lazy_flush_count();
+    let mut acc = Tensor::from_f32(&[1.0, 2.0], &[2]);
+    for _ in 0..160 {
+        acc = &acc + 1.0;
+    }
+    assert!(
+        jacobi::lazy_flush_count() > flushes_before,
+        "crossing 128 pending nodes must trigger an automatic flush"
+    );
+    assert_close(&acc.to_vec_f32()?, &[161.0, 162.0], 1e-4);
+
+    // 3. Rollback after a failing op leaves previously queued lazy tensors completely intact.
+    sync();
+    let base = Tensor::from_f32(&[2.0, 3.0, 4.0, 5.0], &[2, 2]);
+    let good = &base * 3.0 + 1.0;
+    let bad = base.matmul(&Tensor::zeros(&[5, 5]));
+    assert!(bad.check().is_err(), "bad matmul must report an error");
+    assert_close(&good.to_vec_f32()?, &[7.0, 10.0, 13.0, 16.0], 1e-5);
+
+    // 4. Lazy eager RNG is reproducible and survives a rolled-back error cleanly.
+    manual_seed(99);
+    let r_a = Tensor::rand(&[4]) * 2.0;
+    let r_err = r_a.matmul(&Tensor::zeros(&[7, 7]));
+    assert!(r_err.check().is_err());
+    let r_b = Tensor::randn(&[4]) + 1.0;
+    let a_vals = r_a.to_vec_f32()?;
+    let b_vals = r_b.to_vec_f32()?;
+
+    manual_seed(99);
+    let r_a_ref = (Tensor::rand(&[4]) * 2.0).to_vec_f32()?;
+    let r_b_ref = (Tensor::randn(&[4]) + 1.0).to_vec_f32()?;
+    assert_close(&a_vals, &r_a_ref, 1e-6);
+    assert_close(&b_vals, &r_b_ref, 1e-6);
+
+    // 5. Switching engines flushes pending lazy tensors on the previous engine cleanly.
+    let eng2 = jacobi::Engine::with_config(
+        jacobi::EngineConfig::default()
+            .backend(Backend::Cpu)
+            .disk_cache(false),
+    )?;
+    let p1 = Tensor::from_f32(&[10.0, 20.0], &[2]) * 2.0;
+    jacobi::set_engine(eng2.clone());
+    let p2 = Tensor::from_f32(&[3.0, 4.0], &[2]) + 5.0;
+    assert_close(&p1.to_vec_f32()?, &[20.0, 40.0], 1e-6);
+    assert_close(&p2.to_vec_f32()?, &[8.0, 9.0], 1e-6);
+    assert_eq!(p1.engine().as_ref().map(jacobi::Engine::id), Some(eng1.id()));
+    assert_eq!(p2.engine().as_ref().map(jacobi::Engine::id), Some(eng2.id()));
+    Ok(())
+}

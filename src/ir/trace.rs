@@ -70,10 +70,12 @@ impl CollectiveContext {
 
 pub struct ActiveTrace {
     pub trace_id: u64,
+    pub is_lazy: bool,
     pub graph: Graph,
     pub params: Vec<usize>,
     pub(crate) captured: Vec<(usize, ConcreteTensor)>,
     captured_by_ptr: HashMap<usize, usize>,
+    pub(crate) scalar_args: Vec<(usize, f64, Dtype)>,
     pub grad_depth: usize,
     pub region_depth: usize,
     pub vmap_prefix: Vec<usize>,
@@ -87,12 +89,22 @@ pub struct ActiveTrace {
 
 impl ActiveTrace {
     pub fn new() -> Self {
+        Self::with_lazy_flag(false)
+    }
+
+    pub fn new_lazy() -> Self {
+        Self::with_lazy_flag(true)
+    }
+
+    fn with_lazy_flag(is_lazy: bool) -> Self {
         Self {
             trace_id: NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed),
+            is_lazy,
             graph: Graph::new(),
             params: Vec::new(),
             captured: Vec::new(),
             captured_by_ptr: HashMap::new(),
+            scalar_args: Vec::new(),
             grad_depth: 0,
             region_depth: 0,
             vmap_prefix: Vec::new(),
@@ -102,6 +114,25 @@ impl ActiveTrace {
             collective: None,
             debug_prints: Vec::new(),
             error: None,
+        }
+    }
+
+    /// Emit a scalar value in the graph. Inside lazy eager mode, non-trivial scalars are passed
+    /// as dynamic scalar `Input` parameters so varying `f64` values (such as a learning-rate
+    /// schedule) reuse the exact same compiled XLA executable with zero recompilations.
+    pub fn scalar_or_const(&mut self, value: f64, dtype: Dtype) -> Val {
+        if self.is_lazy
+            && matches!(
+                dtype,
+                Dtype::F32 | Dtype::F64 | Dtype::I32 | Dtype::I64 | Dtype::U32
+            )
+            && !matches!(value, 0.0 | 1.0 | -1.0)
+        {
+            let val = self.graph.emit(OpKind::Input, vec![], vec![], dtype);
+            self.scalar_args.push((val.id, value, dtype));
+            val
+        } else {
+            self.graph.constant(value, dtype)
         }
     }
 
@@ -253,6 +284,7 @@ impl ActiveTrace {
     pub fn all_param_ids(&self) -> Vec<usize> {
         let mut ids = self.params.clone();
         ids.extend(self.captured.iter().map(|&(id, _)| id));
+        ids.extend(self.scalar_args.iter().map(|&(id, _, _)| id));
         if let Some(id) = self.rng_param_id {
             ids.push(id);
         }
@@ -260,12 +292,38 @@ impl ActiveTrace {
     }
 }
 
-const LAZY_MAX_NODES: usize = 128;
+const DEFAULT_LAZY_MAX_NODES: usize = 128;
+
+fn lazy_max_nodes() -> usize {
+    std::env::var("JACOBI_LAZY_MAX_NODES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.max(1))
+        .unwrap_or(DEFAULT_LAZY_MAX_NODES)
+}
+
+fn upload_scalar_arg(engine: &Engine, value: f64, dtype: Dtype) -> Result<crate::backend::pjrt::Buffer> {
+    use crate::runtime::HostTensor;
+    let host = match dtype {
+        Dtype::F32 => HostTensor::scalar_f32(value as f32),
+        Dtype::F64 => HostTensor::scalar_f64(value),
+        Dtype::I32 => HostTensor::scalar_i32(value as i32),
+        Dtype::I64 => HostTensor::scalar_i64(value as i64),
+        Dtype::U32 => HostTensor::scalar_u32(value as u32),
+        other => {
+            return Err(Error::msg(format!(
+                "unsupported dynamic lazy scalar dtype {}",
+                other
+            )));
+        }
+    };
+    engine.upload(&host)
+}
 
 struct LazyGraph {
     engine: Engine,
     trace: ActiveTrace,
-    handles: Vec<Weak<RefCell<LazySlot>>>,
+    handles: Vec<(&'static std::panic::Location<'static>, Weak<RefCell<LazySlot>>)>,
 }
 
 thread_local! {
@@ -296,7 +354,8 @@ pub fn flush_lazy_graph() {
     let engine = lazy.engine;
     let trace = lazy.trace;
     let mut live_slots: Vec<(Rc<RefCell<LazySlot>>, Val)> = Vec::new();
-    for weak in lazy.handles {
+    let mut batch_locs: Vec<String> = Vec::new();
+    for (loc, weak) in lazy.handles {
         if let Some(rc) = weak.upgrade() {
             let pending_val = match &*rc.borrow() {
                 LazySlot::Pending { graph_id, val } if *graph_id == trace.trace_id => {
@@ -305,6 +364,10 @@ pub fn flush_lazy_graph() {
                 _ => None,
             };
             if let Some(val) = pending_val {
+                let tag = format!("{}:{}", loc.file(), loc.line());
+                if batch_locs.len() < 4 && !batch_locs.contains(&tag) {
+                    batch_locs.push(tag);
+                }
                 live_slots.push((rc, val));
             }
         }
@@ -315,9 +378,15 @@ pub fn flush_lazy_graph() {
         return;
     }
 
+    let locs_summary = batch_locs.join(", ");
     let fail_all = |err: Error| {
+        let attributed = if locs_summary.is_empty() {
+            err
+        } else {
+            Error::msg(format!("{} (lazy batch ops: {})", err, locs_summary))
+        };
         for (slot, _) in &live_slots {
-            *slot.borrow_mut() = LazySlot::Failed(err.clone());
+            *slot.borrow_mut() = LazySlot::Failed(attributed.clone());
         }
     };
 
@@ -344,13 +413,25 @@ pub fn flush_lazy_graph() {
 
     let param_ids = trace.all_param_ids();
     let mlir = build_module(&trace.graph.nodes, &param_ids, &out_vals);
-    let exec = match engine.compile(&mlir) {
+    let exec = match engine.compile_ephemeral(&mlir) {
         Ok(e) => e,
         Err(e) => {
             fail_all(e);
             return;
         }
     };
+
+    let mut scalar_bufs: Vec<crate::backend::pjrt::Buffer> =
+        Vec::with_capacity(trace.scalar_args.len());
+    for &(_, val, dt) in &trace.scalar_args {
+        match upload_scalar_arg(&engine, val, dt) {
+            Ok(buf) => scalar_bufs.push(buf),
+            Err(e) => {
+                fail_all(e);
+                return;
+            }
+        }
+    }
 
     let mut owned_rng: Option<crate::backend::pjrt::Buffer> = None;
     if uses_rng {
@@ -362,10 +443,14 @@ pub fn flush_lazy_graph() {
             }
         }
     }
-    let mut buf_refs: Vec<&crate::backend::pjrt::Buffer> =
-        Vec::with_capacity(trace.captured.len() + usize::from(uses_rng));
+    let mut buf_refs: Vec<&crate::backend::pjrt::Buffer> = Vec::with_capacity(
+        trace.captured.len() + scalar_bufs.len() + usize::from(uses_rng),
+    );
     for (_, c) in &trace.captured {
         buf_refs.push(&c.buffer);
+    }
+    for sb in &scalar_bufs {
+        buf_refs.push(sb);
     }
     if let Some(ref rng_buf) = owned_rng {
         buf_refs.push(rng_buf);
@@ -700,11 +785,13 @@ pub fn trace_or_eager(
         },
     };
 
+    let max_nodes = lazy_max_nodes();
+
     // If a pending lazy graph belongs to a different Engine or exceeded the batch cap, flush it.
     let need_pre_flush = LAZY_STATE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .is_some_and(|lg| lg.engine != engine || lg.trace.graph.nodes.len() >= LAZY_MAX_NODES)
+            .is_some_and(|lg| lg.engine != engine || lg.trace.graph.nodes.len() >= max_nodes)
     });
     if need_pre_flush {
         flush_lazy_graph();
@@ -715,13 +802,14 @@ pub fn trace_or_eager(
         .with(|cell| cell.borrow_mut().take())
         .unwrap_or_else(|| LazyGraph {
             engine: engine.clone(),
-            trace: ActiveTrace::new(),
+            trace: ActiveTrace::new_lazy(),
             handles: Vec::new(),
         });
 
     // Snapshot graph lengths so an error in `f` never corrupts earlier live lazy tensors.
     let prev_nodes = lazy.trace.graph.nodes.len();
     let prev_caps = lazy.trace.captured.len();
+    let prev_scalars = lazy.trace.scalar_args.len();
     let prev_debug = lazy.trace.debug_prints.len();
     let prev_rng_param = lazy.trace.rng_param_id;
     let prev_rng_cur = lazy.trace.rng_current.clone();
@@ -745,7 +833,7 @@ pub fn trace_or_eager(
         Err(e) => (None, Some(trace.error.take().unwrap_or(e))),
     };
     if let Some(err) = err_opt {
-        // Roll back any partial nodes/captures emitted by the failing op.
+        // Roll back any partial nodes/captures/scalars emitted by the failing op.
         trace.graph.nodes.truncate(prev_nodes);
         if trace.captured.len() > prev_caps {
             for (_, c) in trace.captured.drain(prev_caps..) {
@@ -753,6 +841,7 @@ pub fn trace_or_eager(
                 trace.captured_by_ptr.remove(&key);
             }
         }
+        trace.scalar_args.truncate(prev_scalars);
         trace.debug_prints.truncate(prev_debug);
         trace.rng_param_id = prev_rng_param;
         trace.rng_current = prev_rng_cur;
@@ -774,8 +863,8 @@ pub fn trace_or_eager(
         graph_id,
         val: out_val,
     }));
-    lazy.handles.push(Rc::downgrade(&slot));
-    let should_flush_now = debug_nans_enabled() || trace.graph.nodes.len() >= LAZY_MAX_NODES;
+    lazy.handles.push((loc, Rc::downgrade(&slot)));
+    let should_flush_now = debug_nans_enabled() || trace.graph.nodes.len() >= max_nodes;
     lazy.trace = trace;
     LAZY_STATE.with(|cell| {
         *cell.borrow_mut() = Some(lazy);

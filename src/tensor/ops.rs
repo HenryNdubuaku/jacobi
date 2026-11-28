@@ -30,7 +30,7 @@ impl Tensor {
         trace_or_eager(eng.as_ref(), |tr| {
             let a = tr.lift(self)?;
             let c = BVal {
-                val: tr.graph.constant(scalar, a.val.dtype),
+                val: tr.scalar_or_const(scalar, a.val.dtype),
                 bdims: 0,
             };
             if swap {
@@ -282,15 +282,16 @@ impl Tensor {
         })
     }
 
+    #[track_caller]
     fn cmp_scalar(&self, dir: &str, scalar: f64) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
-            Err(e) => return Self::from_error(e),
+            Err(e) => return Self::from_error(e.with_location(std::panic::Location::caller())),
         };
         trace_or_eager(eng.as_ref(), |tr| {
             let a = tr.lift(self)?;
             let c = BVal {
-                val: tr.graph.constant(scalar, a.val.dtype),
+                val: tr.scalar_or_const(scalar, a.val.dtype),
                 bdims: 0,
             };
             tr.graph.bcompare(dir, a, c)
