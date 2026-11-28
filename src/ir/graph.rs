@@ -172,6 +172,9 @@ pub enum OpKind {
         axis: usize,
         num: usize,
     },
+    TopK {
+        k: usize,
+    },
     Gather(usize),
     Scatter,
     Concat(usize),
@@ -279,6 +282,7 @@ impl Graph {
                 | OpKind::StopGrad
                 | OpKind::While { .. }
                 | OpKind::Sort { .. }
+                | OpKind::TopK { .. }
                 | OpKind::DenseConst(_)
         );
         if internable {

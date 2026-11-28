@@ -366,9 +366,57 @@ impl Graph {
             | OpKind::Constant(_)
             | OpKind::DenseConst(_)
             | OpKind::Compare(_) => Ok(vec![]),
-            OpKind::While { .. } | OpKind::Proj(_) => Err(Error::msg(
+            OpKind::While { .. } => Err(Error::msg(
                 "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",
             )),
+            OpKind::TopK { .. } => Ok(vec![]),
+            OpKind::Proj(slot) => {
+                let parent_id = node.inputs[0];
+                if let OpKind::TopK { k } = self.nodes[parent_id].kind {
+                    if *slot != 0 {
+                        return Ok(vec![]);
+                    }
+                    let x = self.val(self.nodes[parent_id].inputs[0]);
+                    let top_shape = self.nodes[parent_id].shape.clone();
+                    let idx = self.emit(OpKind::Proj(1), vec![parent_id], top_shape, Dtype::I32);
+                    let rank = x.shape.len();
+                    let n = x.shape[rank - 1];
+                    let dx = if rank == 1 {
+                        let flat_idx = self.convert(&idx, Dtype::I64);
+                        let zeros = self.zeros_like(&x);
+                        self.emit(
+                            OpKind::Scatter,
+                            vec![zeros.id, flat_idx.id, g.id],
+                            x.shape.clone(),
+                            x.dtype,
+                        )
+                    } else {
+                        let batch: usize = x.shape[..rank - 1].iter().product();
+                        let idx_2d = self.reshape(&idx, vec![batch, k]);
+                        let idx_i64 = self.convert(&idx_2d, Dtype::I64);
+                        let row_iota = self.emit(OpKind::Iota, vec![], vec![batch], Dtype::I32);
+                        let row_i64 = self.convert(&row_iota, Dtype::I64);
+                        let stride_c = self.constant(n as f64, Dtype::I64);
+                        let row_off = self.ewise("multiply", row_i64, stride_c)?;
+                        let row_off_2d = self.reshape(&row_off, vec![batch, 1]);
+                        let flat_2d = self.ewise("add", row_off_2d, idx_i64)?;
+                        let flat_idx = self.reshape(&flat_2d, vec![batch * k]);
+                        let flat_g = self.reshape(g, vec![batch * k]);
+                        let zeros = self.zeros(&[batch * n], x.dtype);
+                        let dx_flat = self.emit(
+                            OpKind::Scatter,
+                            vec![zeros.id, flat_idx.id, flat_g.id],
+                            vec![batch * n],
+                            x.dtype,
+                        );
+                        self.reshape(&dx_flat, x.shape.clone())
+                    };
+                    return Ok(vec![(x.id, dx)]);
+                }
+                Err(Error::msg(
+                    "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",
+                ))
+            }
             OpKind::Sort { axis, num } => {
                 if *num != 1 || *axis != 0 || ins[0].shape.len() != 1 {
                     return Err(Error::msg(

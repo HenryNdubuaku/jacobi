@@ -1664,3 +1664,53 @@ fn special_math_erf_expm1_log1p_atan2() -> Result<()> {
     assert_close(&dx.to_vec_f32()?, &[-0.5, -0.5, 0.5], 1e-5);
     Ok(())
 }
+
+#[test]
+fn top_k_values_indices_vjp_and_vmap() -> Result<()> {
+    init_cpu();
+
+    // 1D top_k + VJP
+    let x1 = Tensor::from_f32(&[3.0, 1.0, 9.0, 5.0, 2.0], &[5]);
+    let (vals1, idx1) = x1.top_k(2);
+    assert_close(&vals1.to_vec_f32()?, &[9.0, 5.0], 1e-6);
+    assert_eq!(idx1.to_vec_f32()?, vec![2.0, 3.0]);
+    let g1 = grad(
+        |t: Tensor| {
+            let (v, _) = t.top_k(2);
+            (v * Tensor::from_f32(&[10.0, 2.0], &[2])).sum()
+        },
+        &x1,
+    );
+    assert_close(&g1.to_vec_f32()?, &[0.0, 0.0, 10.0, 2.0, 0.0], 1e-6);
+
+    // 2D batched top_k + VJP (MoE-style routing across batch)
+    let x2 = Tensor::from_f32(&[1.0, 4.0, 2.0, 3.0, 8.0, 5.0, 9.0, 6.0], &[2, 4]);
+    let (vals2, idx2) = x2.top_k(2);
+    assert_close(&vals2.to_vec_f32()?, &[4.0, 3.0, 9.0, 8.0], 1e-6);
+    assert_eq!(idx2.to_vec_f32()?, vec![1.0, 3.0, 2.0, 0.0]);
+    let w2 = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+    let g2 = grad(
+        |t: Tensor| {
+            let (v, _) = t.top_k(2);
+            (&v * &w2).sum()
+        },
+        &x2,
+    );
+    assert_close(
+        &g2.to_vec_f32()?,
+        &[0.0, 1.0, 0.0, 2.0, 4.0, 0.0, 3.0, 0.0],
+        1e-6,
+    );
+
+    // top_k_axis along axis 0
+    let (v0, i0) = x2.top_k_axis(1, 0);
+    assert_eq!(v0.shape(), vec![1, 4]);
+    assert_close(&v0.to_vec_f32()?, &[8.0, 5.0, 9.0, 6.0], 1e-6);
+    assert_eq!(i0.to_vec_f32()?, vec![1.0, 1.0, 1.0, 1.0]);
+
+    // vmap(top_k)
+    let (vv, vi) = vmap(|row: Tensor| row.top_k(2), &x2);
+    assert_close(&vv.to_vec_f32()?, &[4.0, 3.0, 9.0, 8.0], 1e-6);
+    assert_eq!(vi.to_vec_f32()?, vec![1.0, 3.0, 2.0, 0.0]);
+    Ok(())
+}

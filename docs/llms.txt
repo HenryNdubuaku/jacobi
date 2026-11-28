@@ -86,7 +86,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `pad(&[(lo, hi), ...], pad_value: f64)`, `Tensor::concat(&[&a, &b], axis)`, `Tensor::stack(&[&a, &b], axis)`
 - `slice_axis(axis, start, end)`, `dynamic_slice(&start, size)`
 - `take(&indices)`, `index(idx: isize)`, `gather(axis, &indices)`, `scatter_add(axis, &indices, &updates)`
-- `sort()`, `argsort()`, `argmax()`, `argmin()`, `one_hot(depth)`, `bincount(bins)`, `cumsum()`, `cumsum_axis(axis)`, `cumprod()`, `cumprod_axis(axis)`
+- `sort()`, `argsort()`, `top_k(k) -> (values, indices)`, `top_k_axis(k, axis)`, `argmax()`, `argmin()`, `one_hot(depth)`, `bincount(bins)`, `cumsum()`, `cumsum_axis(axis)`, `cumprod()`, `cumprod_axis(axis)`
 - `conv1d(&k, stride, pad)`, `conv1d_grouped(&k, stride, pad, groups)`
 - `conv2d(&k, [sh, sw], [(ph0, ph1), (pw0, pw1)])`, `conv2d_grouped(&k, stride, pad, groups)`
 - `conv3d(&k, [sd, sh, sw], pad)`, `conv3d_grouped(&k, stride, pad, groups)`

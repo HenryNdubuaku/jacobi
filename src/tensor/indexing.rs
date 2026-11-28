@@ -169,6 +169,50 @@ impl Tensor {
         })
     }
 
+    /// Return `(values, indices)` of the `k` largest elements along the last axis.
+    /// Differentiable with respect to `self` and works inside `jit` and `vmap`.
+    pub fn top_k(&self, k: usize) -> (Self, Self) {
+        if let Err(e) = find_engine(&[self]) {
+            return (Self::from_error(e.clone()), Self::from_error(e));
+        }
+        if crate::ir::trace::is_tracing() {
+            return crate::ir::trace::with_active_trace(|tr| match top_k_in_trace(tr, self, k) {
+                Ok((v, i)) => (tr.wrap(v), tr.wrap(i)),
+                Err(err) => {
+                    tr.record_error(err);
+                    let d1 = tr.dummy();
+                    let d2 = tr.dummy();
+                    (tr.wrap(d1), tr.wrap(d2))
+                }
+            })
+            .unwrap();
+        }
+        match crate::transform::eval(|| self.top_k(k)) {
+            Ok(pair) => pair,
+            Err(e) => (Self::from_error(e.clone()), Self::from_error(e)),
+        }
+    }
+
+    /// Return `(values, indices)` of the `k` largest elements along `axis`.
+    pub fn top_k_axis(&self, k: usize, axis: usize) -> (Self, Self) {
+        let rank = self.ndim();
+        if axis >= rank {
+            let err = Error::msg(format!(
+                "top_k_axis {} out of range for shape {:?}",
+                axis,
+                self.shape()
+            ));
+            return (Self::from_error(err.clone()), Self::from_error(err));
+        }
+        if axis == rank - 1 {
+            return self.top_k(k);
+        }
+        let mut perm: Vec<usize> = (0..rank).collect();
+        perm.swap(axis, rank - 1);
+        let (vals, idx) = self.permute(&perm).top_k(k);
+        (vals.permute(&perm), idx.permute(&perm))
+    }
+
     pub fn argmax(&self) -> Self {
         self.arg_extreme(true)
     }
@@ -436,6 +480,49 @@ impl Tensor {
             })
         })
     }
+}
+
+fn top_k_in_trace(
+    tr: &mut crate::ir::trace::ActiveTrace,
+    x: &Tensor,
+    k: usize,
+) -> Result<(BVal, BVal)> {
+    let v = tr.lift(x)?;
+    let per = per_shape(&v);
+    if per.is_empty() {
+        return Err(Error::msg("top_k expects rank >= 1"));
+    }
+    let last_dim = *per.last().unwrap();
+    if k == 0 || k > last_dim {
+        return Err(Error::msg(format!(
+            "top_k k={} out of range for last axis size {}",
+            k, last_dim
+        )));
+    }
+    let mut out_shape = v.val.shape.clone();
+    *out_shape.last_mut().unwrap() = k;
+    let tk = tr.graph.emit(
+        OpKind::TopK { k },
+        vec![v.val.id],
+        out_shape.clone(),
+        v.val.dtype,
+    );
+    let vals = tr
+        .graph
+        .emit(OpKind::Proj(0), vec![tk.id], out_shape.clone(), v.val.dtype);
+    let idx = tr
+        .graph
+        .emit(OpKind::Proj(1), vec![tk.id], out_shape, Dtype::I32);
+    Ok((
+        BVal {
+            val: vals,
+            bdims: v.bdims,
+        },
+        BVal {
+            val: idx,
+            bdims: v.bdims,
+        },
+    ))
 }
 
 fn build_flat_gather_indices(

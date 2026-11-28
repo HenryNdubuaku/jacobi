@@ -245,9 +245,7 @@ pub fn sample_top_k(logits: &Tensor, k: usize, temperature: f64) -> Tensor {
     if k == vocab {
         return sample(&scaled);
     }
-    let sorted_idx = scaled.argsort().reverse(&[0]);
-    let top_idx = sorted_idx.slice_axis(0, 0, k);
-    let top_logits = scaled.take(&top_idx);
+    let (top_logits, top_idx) = scaled.top_k(k);
     let picked = sample(&top_logits);
     top_idx.take(&picked)
 }

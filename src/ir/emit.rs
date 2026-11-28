@@ -63,6 +63,7 @@ fn val_name(id: usize, nodes: &[Node]) -> String {
             let count = match &nodes[w].kind {
                 OpKind::While { iter_args, .. } => iter_args.len(),
                 OpKind::Sort { num, .. } => *num,
+                OpKind::TopK { .. } => 2,
                 _ => unreachable!("Proj of a single-result node"),
             };
             if count == 1 {
@@ -87,6 +88,7 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
         | OpKind::StopGrad
         | OpKind::While { .. }
         | OpKind::Sort { .. }
+        | OpKind::TopK { .. }
         | OpKind::Scatter
         | OpKind::ReduceWindow { .. }
         | OpKind::SelectAndScatter { .. } => unreachable!("handled by region writer"),
@@ -600,6 +602,18 @@ fn write_region(s: &mut String, ids: &[usize], nodes: &[Node], indent: usize) {
             | OpKind::StopGrad => {}
             OpKind::While { .. } => write_while(s, id, nodes, indent),
             OpKind::Sort { .. } => write_sort(s, id, nodes, indent),
+            OpKind::TopK { k } => {
+                let node = &nodes[id];
+                let ind = " ".repeat(indent);
+                let x = val_name(node.inputs[0], nodes);
+                let xt = tensor_type(&nodes[node.inputs[0]].shape, nodes[node.inputs[0]].dtype);
+                let vt = tensor_type(&node.shape, node.dtype);
+                let it = tensor_type(&node.shape, Dtype::I32);
+                s.push_str(&format!(
+                    "{}%{}:2 = \"chlo.top_k\"({}) {{k = {} : i64}} : ({}) -> ({}, {})\n",
+                    ind, id, x, k, xt, vt, it
+                ));
+            }
             OpKind::Scatter => write_scatter(s, id, nodes, indent),
             OpKind::ReduceWindow { .. } => write_reduce_window(s, id, nodes, indent),
             OpKind::SelectAndScatter { .. } => write_select_and_scatter(s, id, nodes, indent),
