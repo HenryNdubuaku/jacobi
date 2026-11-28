@@ -276,6 +276,17 @@ impl Figure {
         fs::write(path, svg)?;
         Ok(())
     }
+
+    /// Render this figure inline in Jupyter and VS Code notebooks via `evcxr_jupyter`.
+    pub fn evcxr_display(&self) {
+        match self.render_svg() {
+            Ok(svg) => println!("EVCXR_BEGIN_CONTENT image/svg+xml\n{}\nEVCXR_END_CONTENT", svg),
+            Err(e) => println!(
+                "EVCXR_BEGIN_CONTENT text/plain\nFigure error: {}\nEVCXR_END_CONTENT",
+                e
+            ),
+        }
+    }
 }
 
 fn escape(s: &str) -> String {

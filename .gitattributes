@@ -1,3 +1,4 @@
 docs/** linguist-documentation
+notebooks/** linguist-documentation
 assets/** linguist-vendored
 benchmark.sh linguist-documentation

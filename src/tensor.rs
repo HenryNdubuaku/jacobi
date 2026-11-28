@@ -1880,6 +1880,32 @@ impl Neg for Tensor {
     fn neg(self) -> Tensor { (&self).neg() }
 }
 
+impl Tensor {
+    /// Render a compact HTML summary of this tensor in Jupyter and VS Code notebooks via `evcxr_jupyter`.
+    pub fn evcxr_display(&self) {
+        match self.to_host() {
+            Ok(host) => {
+                let body = format!("{}", host)
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                println!(
+                    "EVCXR_BEGIN_CONTENT text/html\n<div style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45\"><div style=\"font-weight:600;margin-bottom:4px\">Tensor shape={:?} dtype={}</div><pre style=\"margin:0;padding:8px 10px;border-radius:6px;border:1px solid rgba(128,128,128,0.25);overflow-x:auto\">{}</pre></div>\nEVCXR_END_CONTENT",
+                    host.shape(),
+                    host.dtype(),
+                    body
+                );
+            }
+            Err(e) => {
+                println!(
+                    "EVCXR_BEGIN_CONTENT text/plain\nTensor error: {}\nEVCXR_END_CONTENT",
+                    e
+                );
+            }
+        }
+    }
+}
+
 /// Helper to create a dense constant inside an active trace or upload on default backend.
 pub(crate) fn traced_or_concrete_from_f32(data: Vec<f32>, shape: Vec<usize>) -> Tensor {
     Tensor::from_f32(&data, &shape)

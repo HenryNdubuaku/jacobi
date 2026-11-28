@@ -113,6 +113,8 @@ cargo run --release --example gpt
 cargo run --release --example benchmark
 ```
 
+Interactive Jupyter notebooks for VS Code and JupyterLab are in [`notebooks/`](notebooks/).
+
 ## Testing
 
 ```sh

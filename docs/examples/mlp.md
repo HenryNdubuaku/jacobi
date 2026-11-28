@@ -6,7 +6,7 @@ Full source in [`examples/mlp.rs`](https://github.com/HenryNdubuaku/jacobi/blob/
 
 - Defining a trainable model with `#[module]` and `Linear`
 - Compiling an entire training epoch (shuffle, minibatch slicing, `grad`, and `Sgd` updates) into a single XLA program with `for_loop`
-- Saving and reloading `.safetensors` checkpoints and exporting standalone StableHLO `.mlir`
+- Saving and reloading `.safetensors` checkpoints
 
 ## Model Definition
 
@@ -62,4 +62,4 @@ let train_epoch = jit(move |(mut model, mut opt): (Mlp, Sgd<Mlp>)| {
 });
 ```
 
-After 20 epochs, the script writes `mlp.safetensors`, reloads the weights, checks predictions, and exports `mlp.mlir`. You can also call `model.export_onnx(&eval_x, |m, x| m.forward(&x), "mlp.onnx")?` to export an ONNX model.
+After 20 epochs, the script saves `jacobi_mlp.safetensors`, reloads the weights, and prints predictions. You can also export to ONNX (`model.export_onnx(...)`) or StableHLO (`model.export(...)`).

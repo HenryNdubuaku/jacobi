@@ -80,6 +80,7 @@ nav:
       - guide/index.md
       - Start Here:
           - Getting Started: getting-started.md
+          - Notebooks: guide/notebooks.md
           - Hardware Backends: guide/backends.md
       - Core Concepts:
           - Tensors and Randomness: guide/tensors.md

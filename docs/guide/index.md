@@ -1,6 +1,8 @@
 # User Guide
 
-The guide walks through every part of Jacobi, from basic tensors and autodiff to mixed-precision training, Hugging Face integration, and model export.
+The guide walks through every part of Jacobi, from installation and interactive notebooks to mixed-precision training, Hugging Face integration, and model export.
+
+## Start Here
 
 <div class="grid cards jacobi-cards-3col" markdown>
 
@@ -10,11 +12,23 @@ The guide walks through every part of Jacobi, from basic tensors and autodiff to
 
     Install the crate, run your first tensor ops, and train a compiled neural network.
 
+-   :material-notebook-outline: **[Notebooks](notebooks.md)**
+
+    ---
+
+    Run interactive Rust notebooks in VS Code or JupyterLab with inline SVG plots and tensor previews.
+
 -   :material-server: **[Hardware Backends](backends.md)**
 
     ---
 
     Choose between CPU, CUDA, Metal, ROCm, and TPU, and configure caching or offline mode.
+
+</div>
+
+## Core Concepts
+
+<div class="grid cards jacobi-cards-2col" markdown>
 
 -   :material-matrix: **[Tensors and Randomness](tensors.md)**
 
@@ -39,6 +53,12 @@ The guide walks through every part of Jacobi, from basic tensors and autodiff to
     ---
 
     Train in `BF16`, `FP16`, `FP8`, and `FP4` with `f32` accumulation and straight-through gradients.
+
+</div>
+
+## Ecosystem and Deployment
+
+<div class="grid cards jacobi-cards-3col" markdown>
 
 -   :material-hub-outline: **[Hugging Face](huggingface.md)**
 

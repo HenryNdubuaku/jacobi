@@ -20,7 +20,7 @@ Put `JACOBI_BACKEND=cpu` in front of any command if you want to force CPU execut
 
     ---
 
-    Fits `sin(x)` with a compiled full-epoch loop, implicit `randperm` shuffling, safetensors saving, and MLIR export.
+    Fits `sin(x)` with a compiled full-epoch loop, implicit `randperm` shuffling, and `.safetensors` checkpoint export.
 
 -   :material-image-filter-center-focus: **[CNN Image Classifier](cnn.md)**
 

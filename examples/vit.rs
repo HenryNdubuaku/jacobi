@@ -122,5 +122,10 @@ fn main() -> Result<()> {
             println!("step {:2}: loss = {:.4}", step, loss.item()?);
         }
     }
+
+    let st_path = std::env::temp_dir().join("jacobi_vit.safetensors");
+    model.save(&st_path)?;
+    let _reloaded = model.load(&st_path)?;
+    println!("saved safetensors to {}", st_path.display());
     Ok(())
 }

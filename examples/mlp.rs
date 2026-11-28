@@ -64,19 +64,15 @@ fn main() -> Result<()> {
         }
     }
 
-    // Save & reload weights via safetensors
+    // Save and reload weights via safetensors
     let st_path = std::env::temp_dir().join("jacobi_mlp.safetensors");
     model.save(&st_path)?;
+    println!("saved safetensors to {}", st_path.display());
     let reloaded = model.load(&st_path)?;
 
     let eval_x = Tensor::linspace(-std::f64::consts::PI, std::f64::consts::PI, 9).reshape(&[9, 1]);
     let preds = eval(|| reloaded.forward(&eval_x))?;
     println!("eval predictions:\n{}", preds.to_host()?);
-
-    // Export standalone StableHLO MLIR
-    let mlir_path = std::env::temp_dir().join("jacobi_mlp.mlir");
-    reloaded.export(&eval_x, |m, x| m.forward(&x), &mlir_path)?;
-    println!("exported StableHLO to {}", mlir_path.display());
 
     Ok(())
 }
