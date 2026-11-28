@@ -1,6 +1,9 @@
 # Multi-Device, Custom Kernels, and Debugging
 
-Jacobi scales across multiple accelerators over PJRT without external NCCL bindings, supports custom device kernels through XLA FFI, exchanges buffers via DLPack, and includes built-in runtime diagnostics.
+Jacobi scales across multiple devices over PJRT without external NCCL bindings, supports custom device kernels through XLA FFI, exchanges buffers via DLPack, and includes built-in runtime diagnostics.
+
+> **Experimental**
+> Automated CI exercises multi-device `pmap` and `shard_map` on virtual CPU devices (`XLA_FLAGS="--xla_force_host_platform_device_count=4"`). Multi-GPU CUDA, TPU, and multi-host execution paths are experimental.
 
 ## Discovering Devices
 

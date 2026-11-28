@@ -53,16 +53,19 @@ To inspect or compile MLIR text in memory, call `io::export::trace_export_mlir` 
 
 ## HTTP Inference Server and Ecosystem Interop
 
-Serve either a standalone `.mlir` file or an external-weight `.mlir` + `.safetensors` pair over HTTP JSON (`GET /`, `GET /health`, `POST /predict`). Weights upload to the accelerator once at startup and stay resident in device memory with zero per-request copies.
+Serve either a standalone `.mlir` file or an external-weight `.mlir` + `.safetensors` pair over HTTP JSON (`GET /`, `GET /health`, `POST /predict`). Weights upload to the accelerator once at startup and stay resident in device memory with zero per-request copies. By default the server binds to loopback (`127.0.0.1`) and rejects request bodies larger than 64 MiB. Use `serve_mlir_on`, `serve_mlir_with_weights_on`, or `JACOBI_SERVE_HOST` when you intentionally want to bind another interface.
 
 ```rust
 use jacobi::io::serve;
 
-// Standalone baked .mlir
+// Standalone baked .mlir (binds 127.0.0.1:8080 by default)
 serve::serve_mlir("model.mlir", 8080)?;
 
 // Large model with external .safetensors weights
 serve::serve_mlir_with_weights("model.mlir", "model.safetensors", 8080)?;
+
+// Explicit interface binding
+serve::serve_mlir_on("model.mlir", "0.0.0.0", 8080)?;
 ```
 
 For in-process serving without HTTP overhead, load directly into `io::serve::MlirRunner::load_with_weights("model.mlir", "model.safetensors")?` and call `.run(&feeds)?`.

@@ -3,11 +3,13 @@ set -u
 
 STEPS="${BENCH_STEPS:-200}"
 export BENCH_STEPS="$STEPS"
+PYTHON="${PYTHON:-python3}"
+JACOBI_VER="$(awk -F'"' '/^version *=/{print $2; exit}' Cargo.toml 2>/dev/null || echo 'unknown')"
 
 echo "machine: $(uname -ms), $STEPS training steps of a 1-1024-1024-1 tanh net on 2048 points"
-echo "versions: $(vector version 2>/dev/null || echo 'vector missing'), $(python3 -c 'import sys; print("python", sys.version.split()[0])' 2>/dev/null)"
-python3 -c 'import jax; print("jax", jax.__version__)' 2>/dev/null
-python3 -c 'import torch; print("torch", torch.__version__)' 2>/dev/null
+echo "versions: jacobi $JACOBI_VER ($(rustc --version 2>/dev/null || echo 'rustc missing')), $($PYTHON -c 'import sys; print("python", sys.version.split()[0])' 2>/dev/null)"
+$PYTHON -c 'import jax; print("jax", jax.__version__)' 2>/dev/null
+$PYTHON -c 'import torch; print("torch", torch.__version__)' 2>/dev/null
 command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1
 echo "timings are the median of 5 runs after one warm-up; identical weights everywhere, so losses must match"
 echo
@@ -20,7 +22,7 @@ cargo run --release --quiet --example benchmark -- "$STEPS" | tee -a "$OUT" || e
 echo
 
 echo "== python/jax =="
-if JAX_OUT="$(python3 - <<'EOF' 2>/dev/null
+if JAX_OUT="$($PYTHON - <<'EOF' 2>/dev/null
 import os, time, warnings
 warnings.filterwarnings("ignore")
 import jax, jax.numpy as jnp
@@ -83,7 +85,7 @@ fi
 echo
 
 echo "== python/pytorch =="
-if TORCH_OUT="$(python3 - <<'EOF' 2>/dev/null
+if TORCH_OUT="$($PYTHON - <<'EOF' 2>/dev/null
 import os, time, math
 import torch
 

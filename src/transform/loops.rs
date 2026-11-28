@@ -7,9 +7,9 @@ use crate::tensor::Tensor;
 
 /// Fused fixed-count loop compiled to a single `stablehlo.while` op on device.
 ///
-/// Inside `grad(...)`, uses compiled reverse-mode differentiation with gradient checkpointing
-/// (rematerializing step activations in a reverse `stablehlo.while` loop without unrolling),
-/// keeping compiled graph size `O(1)` regardless of `steps`.
+/// Inside `grad(...)`, uses compiled reverse-mode differentiation without unrolling: compiled
+/// graph size stays `O(1)` regardless of `steps`, per-step activations are recomputed during
+/// backward, and carried states are stored in a tape of size `O(steps * state)`.
 pub fn for_loop<S: Module>(steps: usize, init: S, body: impl Fn(Tensor, S) -> S) -> S {
     if !is_tracing() {
         return match eval(|| for_loop_traced(steps, init.clone_via_leaves(), &body)) {

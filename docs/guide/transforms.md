@@ -4,13 +4,15 @@ Jacobi compiles plain Rust closures into fused XLA programs. Every transform com
 
 ## Lazy Eager Fusion (`sync` and `Tensor::eval`)
 
-Outside `jit`, eager operations automatically batch into a pending XLA graph and flush together as one fused XLA execution the moment you read a value (`.item()`, `.to_host()`, `.to_vec_f32()`, `.save()`, `debug_print`), pass a tensor into `jit` or `pmap`, or reach the internal batch threshold. You never need to manage it manually, and you can call `sync()` or `tensor.eval()?` whenever you want an explicit timing barrier.
+Outside `jit`, eager operations automatically batch into a pending XLA graph and flush together as one fused XLA execution the moment you read a value (`.item()`, `.to_host()`, `.to_vec_f32()`, `.save()`, `debug_print`), pass a tensor into `jit` or `pmap`, or reach the batch threshold (default 128 IR nodes, configurable via `JACOBI_LAZY_MAX_NODES`). Varying Rust scalars such as learning-rate schedules are passed as dynamic scalar inputs so the fused graph reuses its cached executable without recompiling, and lazy flushes stay in the bounded in-memory LRU cache rather than writing to `~/.jacobi/cache`.
+
+For tight training loops that never read intermediate values, wrap the step in `jit(...)` or call `sync()` at the end of each step so flush boundaries align cleanly with your loop. You can also call `tensor.eval()?` whenever you want an explicit timing barrier.
 
 Shape and dtype errors record caller source locations via `#[track_caller]`, reporting the exact Rust file and line in both eager mode and inside `jit`.
 
 ## Compilation (`jit`, `call_async`, `eval`, and `eval_shape`)
 
-`jit` traces your function once per unique `(shape, dtype)` signature and caches the compiled executable in memory and on disk (`~/.jacobi/cache`). Matching uniquely-owned input and output buffers are donated in place via `tf.aliasing_output` automatically (toggle with `.donate(false)`).
+`jit` traces your function once per unique `(engine, precision, autocast, shapes, dtypes)` signature and caches the compiled executable in memory (bounded LRU, default 256 entries) and on disk (`~/.jacobi/cache`, bounded at 512 MiB by default). Matching uniquely-owned input and output buffers are donated in place via `tf.aliasing_output` automatically (toggle with `.donate(false)`).
 
 ```rust
 let f = jit(|x: Tensor| (&x * 2.0 + 1.0).tanh().sum());
@@ -105,7 +107,7 @@ let trained = for_loop(100, model, |_step, mut m| {
 });
 ```
 
-Inside `grad`, `for_loop` uses compiled reverse-mode differentiation with gradient checkpointing. Instead of unrolling the graph, it saves per-step carried states and rematerializes step activations in a reverse `stablehlo.while` loop so compiled graph size stays constant regardless of step count.
+Inside `grad`, `for_loop` uses compiled reverse-mode differentiation without unrolling. Compiled graph size stays `O(1)` regardless of step count, per-step internal activations are recomputed during the reverse `stablehlo.while` pass, and carried states are recorded in a tape of size `O(steps * state)`.
 
 For sequence recurrences that consume a leading axis `[T, ...]` and collect per-step outputs `[T, ...]`, use `scan`.
 
