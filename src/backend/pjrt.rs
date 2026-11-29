@@ -2,13 +2,145 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::io::Write;
 use std::ptr;
 use std::rc::Rc;
 use std::slice;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::backend::distributed::{DistributedConfig, KvError, KvStoreClient};
 use crate::error::{Error, Result};
+
+pub(crate) fn native_logs_enabled() -> bool {
+    for key in ["JACOBI_LOGS", "VECTOR_LOGS"] {
+        if let Some(val) = std::env::var_os(key) {
+            let s = val.to_string_lossy().to_ascii_lowercase();
+            if !s.is_empty() && !matches!(s.as_str(), "0" | "false" | "no" | "off") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+struct NativeLogSilencer {
+    _lock: Option<MutexGuard<'static, ()>>,
+    saved_stderr: Option<c_int>,
+    saved_stdout: Option<c_int>,
+}
+
+#[cfg(unix)]
+impl NativeLogSilencer {
+    fn new(silence_stdout: bool) -> Self {
+        use std::os::unix::io::AsRawFd;
+
+        unsafe extern "C" {
+            fn dup(oldfd: c_int) -> c_int;
+            fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+            fn fflush(stream: *mut c_void) -> c_int;
+        }
+
+        if native_logs_enabled() {
+            return Self {
+                _lock: None,
+                saved_stderr: None,
+                saved_stdout: None,
+            };
+        }
+
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let lock = LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        unsafe {
+            fflush(ptr::null_mut());
+        }
+
+        let devnull = match std::fs::OpenOptions::new().write(true).open("/dev/null") {
+            Ok(f) => f,
+            Err(_) => {
+                return Self {
+                    _lock: Some(lock),
+                    saved_stderr: None,
+                    saved_stdout: None,
+                };
+            }
+        };
+        let null_fd = devnull.as_raw_fd();
+
+        let saved_stderr = unsafe {
+            let saved = dup(2);
+            if saved >= 0 {
+                dup2(null_fd, 2);
+                Some(saved)
+            } else {
+                None
+            }
+        };
+
+        let saved_stdout = if silence_stdout {
+            unsafe {
+                let saved = dup(1);
+                if saved >= 0 {
+                    dup2(null_fd, 1);
+                    Some(saved)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        drop(devnull);
+
+        Self {
+            _lock: Some(lock),
+            saved_stderr,
+            saved_stdout,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NativeLogSilencer {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+            fn close(fd: c_int) -> c_int;
+            fn fflush(stream: *mut c_void) -> c_int;
+        }
+
+        if self.saved_stderr.is_some() || self.saved_stdout.is_some() {
+            unsafe {
+                fflush(ptr::null_mut());
+                if let Some(fd) = self.saved_stderr.take() {
+                    dup2(fd, 2);
+                    close(fd);
+                }
+                if let Some(fd) = self.saved_stdout.take() {
+                    dup2(fd, 1);
+                    close(fd);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct NativeLogSilencer;
+
+#[cfg(not(unix))]
+impl NativeLogSilencer {
+    fn new(_silence_stdout: bool) -> Self {
+        Self
+    }
+}
 
 #[cfg(unix)]
 mod dl {
@@ -1102,6 +1234,7 @@ impl Api {
             return Ok(api);
         }
 
+        let _silence = NativeLogSilencer::new(true);
         let api = unsafe {
             let handle = dl::open(path)?;
             let sym = dl::symbol(handle, b"GetPjrtApi\0")?;
@@ -1125,6 +1258,7 @@ impl Api {
             }
             api
         };
+        drop(_silence);
 
         guard.insert(path.to_string(), api);
         Ok(api)
@@ -1405,9 +1539,11 @@ impl Api {
                 args.kv_try_get_callback = pjrt_kv_try_get_cb as *const c_void;
                 args.kv_try_get_user_arg = kvp as *mut c_void;
             }
+            let _silence = NativeLogSilencer::new(true);
             let create_res = self.check_err(create_fn(&mut args));
             if let Err(e) = create_res {
                 if dist_cfg.is_some() {
+                    drop(_silence);
                     if let Some(kvp) = kv_ptr {
                         drop(Box::from_raw(kvp));
                     }
@@ -1417,10 +1553,15 @@ impl Api {
                     args.create_options = ptr::null();
                     args.num_options = 0;
                     args.client = ptr::null_mut();
-                    self.check_err(create_fn(&mut args))?;
+                    let retry_res = self.check_err(create_fn(&mut args));
+                    drop(_silence);
+                    retry_res?;
                 } else {
+                    drop(_silence);
                     return Err(e);
                 }
+            } else {
+                drop(_silence);
             }
             drop(options);
             drop(opt_str_vals);
@@ -1462,7 +1603,9 @@ impl Drop for ClientRaw {
                     extension_start: ptr::null_mut(),
                     client: self.ptr,
                 };
+                let _silence = NativeLogSilencer::new(true);
                 let err = destroy_fn(&mut args);
+                drop(_silence);
                 let _ = self.api.check_err(err);
             }
             if let Some(kvp) = self.kv_store.take() {
@@ -1763,7 +1906,10 @@ impl Client {
                 compile_options_size: compile_opts.len(),
                 executable: ptr::null_mut(),
             };
-            self.raw.api.check_err(compile_fn(&mut args))?;
+            let _silence = NativeLogSilencer::new(true);
+            let err = compile_fn(&mut args);
+            drop(_silence);
+            self.raw.api.check_err(err)?;
             if args.executable.is_null() {
                 return Err(Error::msg("PJRT_Client_Compile returned null executable"));
             }
@@ -1791,7 +1937,10 @@ impl Client {
                 overridden_serialized_compile_options: ptr::null(),
                 overridden_serialized_compile_options_size: 0,
             };
-            self.raw.api.check_err(load_fn(&mut args))?;
+            let _silence = NativeLogSilencer::new(true);
+            let err = load_fn(&mut args);
+            drop(_silence);
+            self.raw.api.check_err(err)?;
             if args.loaded_executable.is_null() {
                 return Err(Error::msg(
                     "PJRT_Executable_DeserializeAndLoad returned null",
@@ -1878,7 +2027,9 @@ impl Drop for Executable {
                     extension_start: ptr::null_mut(),
                     executable: self.ptr,
                 };
+                let _silence = NativeLogSilencer::new(true);
                 let err = destroy_fn(&mut args);
+                drop(_silence);
                 let _ = self.api.check_err(err);
             }
         }
@@ -1953,7 +2104,9 @@ impl Drop for LoadedExecutable {
                     extension_start: ptr::null_mut(),
                     executable: self.ptr,
                 };
+                let _silence = NativeLogSilencer::new(true);
                 let err = destroy_fn(&mut args);
+                drop(_silence);
                 let _ = self.client.api().check_err(err);
             }
         }

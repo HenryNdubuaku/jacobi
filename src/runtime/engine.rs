@@ -414,11 +414,17 @@ impl Engine {
     }
 
     pub fn with_config(config: EngineConfig) -> Result<Self> {
-        if std::env::var_os("JACOBI_LOGS").is_none()
-            && std::env::var_os("VECTOR_LOGS").is_none()
-            && std::env::var_os("TF_CPP_MIN_LOG_LEVEL").is_none()
-        {
-            unsafe { std::env::set_var("TF_CPP_MIN_LOG_LEVEL", "2") };
+        if !crate::backend::pjrt::native_logs_enabled() {
+            for (key, val) in [
+                ("TF_CPP_MIN_LOG_LEVEL", "3"),
+                ("ABSL_MIN_LOG_LEVEL", "3"),
+                ("GLOG_minloglevel", "3"),
+                ("TF_CPP_MAX_VLOG_LEVEL", "0"),
+            ] {
+                if std::env::var_os(key).is_none() {
+                    unsafe { std::env::set_var(key, val) };
+                }
+            }
         }
         let (plugin_path, backend_name, api, client) = resolve_and_load(&config)?;
 
