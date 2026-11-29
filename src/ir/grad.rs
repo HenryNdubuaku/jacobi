@@ -326,18 +326,31 @@ impl Graph {
                     "nested compiled while loops inside checkpointed for_loop VJP aren't supported yet",
                 ));
             }
+            let new_kind = match old_node.kind {
+                OpKind::Remat {
+                    inputs: r_in,
+                    body: r_body,
+                    results: r_res,
+                } => OpKind::Remat {
+                    inputs: r_in.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+                    body: r_body.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+                    results: r_res.iter().map(|i| *remap.get(i).unwrap_or(i)).collect(),
+                },
+                other => other,
+            };
             let new_inputs: Vec<usize> = old_node
                 .inputs
                 .iter()
                 .map(|&inp| *remap.get(&inp).unwrap_or(&inp))
                 .collect();
-            let new_val = self.emit(old_node.kind, new_inputs, old_node.shape, old_node.dtype);
+            let new_val = self.emit(new_kind, new_inputs, old_node.shape, old_node.dtype);
             remap.insert(old_id, new_val.id);
             remat_ids.push(new_val.id);
         }
 
         // Single-step reverse-mode VJP over the rematerialized nodes.
         let mut step_cot: HashMap<usize, Val> = HashMap::new();
+        let mut step_remat_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         for (pos, &i) in float_state_indices.iter().enumerate() {
             let old_res = compute_results[i];
             let new_res = *remap.get(&old_res).unwrap_or(&old_res);
@@ -349,9 +362,31 @@ impl Graph {
             step_cot.insert(new_res, merged);
         }
         for &nid in remat_ids.iter().rev() {
+            if let Some(rc) = step_remat_cots.remove(&nid) {
+                for (input_id, contribution) in self.vjp_remat(nid, &rc)? {
+                    let merged = match step_cot.remove(&input_id) {
+                        Some(prev) => self.ewise("add", prev, contribution)?,
+                        None => contribution,
+                    };
+                    step_cot.insert(input_id, merged);
+                }
+                continue;
+            }
             let Some(g) = step_cot.get(&nid).cloned() else {
                 continue;
             };
+            if let OpKind::Proj(k) = self.nodes[nid].kind {
+                let parent = self.nodes[nid].inputs[0];
+                if matches!(self.nodes[parent].kind, OpKind::Remat { .. }) {
+                    let entry = step_remat_cots.entry(parent).or_default();
+                    let merged = match entry.remove(&k) {
+                        Some(prev) => self.ewise("add", prev, g)?,
+                        None => g,
+                    };
+                    entry.insert(k, merged);
+                    continue;
+                }
+            }
             for (input_id, contribution) in self.vjp(nid, &g)? {
                 let merged = match step_cot.remove(&input_id) {
                     Some(prev) => self.ewise("add", prev, contribution)?,

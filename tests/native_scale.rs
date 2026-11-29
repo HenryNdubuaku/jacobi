@@ -336,3 +336,41 @@ fn test_chunked_lm_head_and_cross_entropy_exact() {
         assert!(err < 1e-4, "chunked_cross_entropy {name} err={err}");
     }
 }
+
+#[test]
+fn test_remat_tiled_flash_attention_inside_for_loop_plus_chunked_lm_head() {
+    let _eng = cpu_engine();
+    manual_seed(77);
+
+    // Exercises the exact production training stack:
+    //   for_loop(2 layers) containing causal block-tiled `flash_attention` (which uses `remat`)
+    //   followed by `chunked_lm_head_loss` (a second `for_loop` over token chunks).
+    let (b, s, h, v) = (1, 1024, 16, 32);
+    let x = randn(&[b, s, h]) * 0.1;
+    let w_proj = randn(&[2, h, h]) * 0.1;
+    let lm_w = randn(&[h, v]) * 0.1;
+
+    let (loss, (gx, gw, glm)) = value_and_grad(
+        |(x, wp, lmw): (Tensor, Tensor, Tensor)| {
+            let h_out = for_loop(2, x, |layer_idx, st| {
+                let w = wp.dynamic_slice(&layer_idx, 1).squeeze(0);
+                let q = st
+                    .reshape(&[b * s, h])
+                    .matmul(&w)
+                    .reshape(&[b, 1, s, h]);
+                let attn = nn::flash_attention(&q, &q, &q, true, None).reshape(&[b, s, h]);
+                st + attn
+            });
+            chunked_lm_head_loss(&h_out, &lmw, 256, |logits| (&logits * &logits).mean())
+        },
+        &(x, w_proj, lm_w),
+    );
+    let lv = loss.to_vec_f32().unwrap()[0];
+    assert!(lv.is_finite() && lv > 0.0, "bad loss: {lv}");
+    for (name, g) in [("gx", gx), ("gw", gw), ("glm", glm)] {
+        let vals = g.to_vec_f32().unwrap();
+        assert!(vals.iter().all(|v| v.is_finite()), "{name} had non-finite grad");
+        let norm: f32 = vals.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(norm > 0.0, "{name} grad was zero");
+    }
+}
