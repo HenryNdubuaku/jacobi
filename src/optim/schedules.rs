@@ -1,0 +1,93 @@
+use crate::module::{Module, leaves, module_map};
+use crate::tensor::Tensor;
+
+pub fn global_norm<M: Module>(m: &M) -> Tensor {
+    let ls = leaves(m);
+    let mut iter = ls.iter();
+    let Some(first) = iter.next() else {
+        return Tensor::constant(0.0, crate::ir::graph::Dtype::F32);
+    };
+    let mut sum_sq = (first * first).sum();
+    for leaf in iter {
+        sum_sq = sum_sq + (leaf * leaf).sum();
+    }
+    sum_sq.sqrt()
+}
+
+pub fn clip_grad_norm<M: Module>(grads: &mut M, max_norm: f64) {
+    let norm = global_norm(grads);
+    let scale = (max_norm / (norm + 1e-6)).min_scalar(1.0);
+    *grads = module_map(grads, |g| g * &scale);
+}
+
+pub fn clip_grad_value<M: Module>(grads: &mut M, lo: f64, hi: f64) {
+    *grads = module_map(grads, |g| g.clamp(lo, hi));
+}
+
+pub fn linear_warmup(lr: f64, step: usize, warmup_steps: usize) -> f64 {
+    if warmup_steps == 0 || step >= warmup_steps {
+        lr
+    } else {
+        lr * ((step + 1) as f64 / warmup_steps as f64)
+    }
+}
+
+pub fn step_decay(lr: f64, step: usize, step_size: usize, gamma: f64) -> f64 {
+    let k = step / step_size.max(1);
+    lr * gamma.powi(k as i32)
+}
+
+pub fn one_cycle(max_lr: f64, step: usize, total_steps: usize, pct_start: f64) -> f64 {
+    let total = total_steps.max(1);
+    let clamped = step.min(total);
+    let pct = pct_start.clamp(0.01, 0.99);
+    let up_steps = ((total as f64) * pct).round().max(1.0) as usize;
+    let initial_lr = max_lr / 25.0;
+    let final_lr = initial_lr / 1e4;
+    if clamped < up_steps {
+        let t = clamped as f64 / up_steps as f64;
+        let cos = 0.5 * (1.0 - (std::f64::consts::PI * t).cos());
+        initial_lr + (max_lr - initial_lr) * cos
+    } else {
+        let down_steps = total.saturating_sub(up_steps).max(1);
+        let t = ((clamped - up_steps) as f64 / down_steps as f64).min(1.0);
+        let cos = 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+        final_lr + (max_lr - final_lr) * cos
+    }
+}
+
+pub fn cosine_decay(lr: f64, step: usize, total_steps: usize) -> f64 {
+    let t = (step.min(total_steps) as f64) / (total_steps.max(1) as f64);
+    lr * 0.5 * (1.0 + (std::f64::consts::PI * t).cos())
+}
+
+pub fn warmup_cosine(lr: f64, step: usize, warmup_steps: usize, total_steps: usize) -> f64 {
+    if warmup_steps > 0 && step < warmup_steps {
+        lr * ((step + 1) as f64 / warmup_steps as f64)
+    } else {
+        cosine_decay(
+            lr,
+            step.saturating_sub(warmup_steps),
+            total_steps.saturating_sub(warmup_steps).max(1),
+        )
+    }
+}
+
+pub fn wsd_schedule(
+    lr: f64,
+    step: usize,
+    warmup_steps: usize,
+    total_steps: usize,
+    decay_steps: usize,
+    min_lr: f64,
+) -> f64 {
+    if warmup_steps > 0 && step < warmup_steps {
+        return lr * ((step + 1) as f64 / warmup_steps as f64);
+    }
+    let decay_start = total_steps.saturating_sub(decay_steps).max(warmup_steps);
+    if step < decay_start || decay_steps == 0 {
+        return lr;
+    }
+    let t = ((step - decay_start) as f64 / decay_steps as f64).min(1.0);
+    lr + (min_lr - lr) * t
+}

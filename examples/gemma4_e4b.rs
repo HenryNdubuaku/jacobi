@@ -1,26 +1,3 @@
-//! Gemma-4-E4B (7.4B total / 4.6B effective) end-to-end training & inference benchmark in pure Rust.
-//!
-//! Architecture faithfully matches `google/gemma-4-E4B`:
-//! - 42 stacked Transformer layers (`hidden_size = 2560`, `intermediate_size = 10240`, GeGLU)
-//! - Grouped-Query Attention (`num_attention_heads = 8`, `num_key_value_heads = 2`, `head_dim = 256`)
-//!   with QK-Norm, RoPE, and FlashAttention
-//! - 4-norm Pre+Post RMSNorm per layer (`input`, `post_attention`, `pre_feedforward`, `post_feedforward`)
-//! - Per-Layer Embeddings (`ple_dim = 256`, `vocab_size = 262,144`) fused with model projection and
-//!   per-layer GeLU gating into every decoder block
-//! - Tied `262,144`-vocab embedding / LM head with final logit softcapping (`30.0`)
-//! - Single-level `for_loop(42)` for O(1) graph size and automatic `vjp_checkpointed_while` backward
-//! - Native FP8 (`F8E4M3FN`) Tensor Core training with Full `AdamW` or `EfficientAdamW`
-//!
-//! Run a compact CPU smoke test:
-//! ```sh
-//! cargo run --release --example gemma4_e4b -- --small --fp8 --adamw --efficient-train
-//! ```
-//!
-//! Run full Gemma-4-E4B on a single B200 / H200 GPU:
-//! ```sh
-//! cargo run --release --example gemma4_e4b -- --fp8 --batch 32 --seq 512 --efficient-train --rank 32
-//! ```
-
 use std::time::Instant;
 
 use jacobi::nn::{self, RoPE};
@@ -80,7 +57,7 @@ impl Gemma4Config {
         let l = self.num_hidden_layers as u64;
         let qd = (self.num_attention_heads * self.head_dim) as u64;
         let kvd = (self.num_key_value_heads * self.head_dim) as u64;
-        let emb = self.vocab_size as u64 * h; // tied embed + lm_head
+        let emb = self.vocab_size as u64 * h;
         let attn = l * (h * qd + h * kvd * 2 + qd * h);
         let mlp = l * 3 * h * self.intermediate_size as u64;
         let ple_gate = l * 2 * h * self.ple_dim as u64;
@@ -98,14 +75,13 @@ impl Gemma4Config {
 #[module]
 #[derive(Clone)]
 struct Gemma4Model {
-    // Tied token embedding & LM head `[V, H]`
     embed_w: Tensor,
-    // Gemma 4 Per-Layer Embedding table `[V, L * ple_dim]` and model projection `[H, L * ple_dim]`
+
     ple_embed_w: Tensor,
     ple_model_proj: Tensor,
     ple_proj_norm_g: Tensor,
     final_norm_g: Tensor,
-    // Stacked per-layer weights `[L, ...]`
+
     input_norm_g: Tensor,
     q_norm_g: Tensor,
     k_norm_g: Tensor,
@@ -232,7 +208,6 @@ impl Gemma4Model {
         let wo = self.wo.dynamic_slice(layer_idx, 1).squeeze(0);
         let post_a_g = self.post_attn_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
 
-        // 1. Pre-norm -> GQA Attention with QK-Norm + RoPE + FlashAttention -> Post-norm
         let h_in = rms_norm(x, &in_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
         let q = self
             .lin(cfg, &h_in, &wq)
@@ -256,7 +231,6 @@ impl Gemma4Model {
         let attn = self.lin(cfg, &ctx, &wo).reshape(&[b, t, h]);
         let x = x + &rms_norm(&attn, &post_a_g, cfg.rms_norm_eps);
 
-        // 2. Pre-FF norm -> GeGLU MLP -> Post-FF norm
         let pre_f_g = self.pre_ff_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let wg = self.w_gate.dynamic_slice(layer_idx, 1).squeeze(0);
         let wu = self.w_up.dynamic_slice(layer_idx, 1).squeeze(0);
@@ -269,12 +243,11 @@ impl Gemma4Model {
         let mlp = self.lin(cfg, &(gate * up), &wd).reshape(&[b, t, h]);
         let x = &x + &rms_norm(&mlp, &post_f_g, cfg.rms_norm_eps);
 
-        // 3. Gemma 4 Per-Layer Embedding (PLE) residual gating
         let ple_g = self.ple_gate_w.dynamic_slice(layer_idx, 1).squeeze(0);
         let ple_p = self.ple_proj_w.dynamic_slice(layer_idx, 1).squeeze(0);
         let ple_n = self.ple_post_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
-        // ple_all has shape `[L, B * T, ple_dim]`
-        let ple_l = ple_all.dynamic_slice(layer_idx, 1).squeeze(0); // [B * T, ple_dim]
+
+        let ple_l = ple_all.dynamic_slice(layer_idx, 1).squeeze(0);
         let x_flat = x.reshape(&[b * t, h]);
         let ple_gate = self.lin(cfg, &x_flat, &ple_g).gelu();
         let ple_out = self
@@ -289,10 +262,8 @@ impl Gemma4Model {
         let h = cfg.hidden_size;
         let l = cfg.num_hidden_layers;
 
-        // Scaled token embedding (`sqrt(H)` Gemma convention)
         let h0 = &self.embed_w.take(token_ids) * (h as f64).sqrt();
 
-        // Gemma 4 Per-Layer Embeddings: combine token PLE lookup with projected h0 -> `[L, B*T, ple_dim]`
         let ple_tok = self
             .ple_embed_w
             .take(token_ids)
@@ -307,7 +278,6 @@ impl Gemma4Model {
 
         let rope = RoPE::new(cfg.head_dim, t.max(64));
 
-        // Single-level O(1)-graph `for_loop(42)` -> automatic `vjp_checkpointed_while`
         let h_final = for_loop(l, h0, |layer_idx, st| {
             self.run_layer(cfg, &rope, &ple_all, &layer_idx, &st)
         });
@@ -315,8 +285,6 @@ impl Gemma4Model {
         rms_norm(&h_final, &self.final_norm_g, cfg.rms_norm_eps)
     }
 
-    /// Chunked tied LM-head (`embed_w^T`) -> logit softcap (30.0) -> scalar loss/checksum.
-    /// Avoids materializing `[B*T, 262144]` logits in HBM (cuts LM-head memory up to 150x).
     fn forward_loss(&self, cfg: &Gemma4Config, token_ids: &Tensor, squared: bool) -> Tensor {
         let h_norm = self.forward_hidden(cfg, token_ids);
         let cap = cfg.final_logit_softcapping;
@@ -482,7 +450,6 @@ fn main() -> Result<()> {
         None
     };
 
-    // Initialize weights directly on device
     let t_init = Instant::now();
     let cfg_i = cfg.clone();
     let init_fn = jit(move |(): ()| Gemma4Model::init(&cfg_i));

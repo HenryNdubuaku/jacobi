@@ -5,11 +5,6 @@ use crate::ir::trace::{is_tracing, with_active_trace};
 use crate::module::{Module, leaves, unflatten};
 use crate::tensor::Tensor;
 
-/// Activation checkpointing (gradient rematerialization, JAX-style `remat` / PyTorch `checkpoint`).
-///
-/// Outside `grad`, runs `f(input)` directly with zero overhead. Inside `grad`, drops intermediate
-/// activations of `f` after forward and recomputes them behind `stablehlo.optimization_barrier`
-/// during backward to trade compute for VRAM on deep blocks (e.g. Transformer layers).
 pub fn checkpoint<I: Module, O: Module>(f: impl Fn(I) -> O, input: &I) -> O {
     let active_grad = with_active_trace(|tr| tr.grad_depth > 0).unwrap_or(false);
     if !active_grad {
@@ -18,17 +13,10 @@ pub fn checkpoint<I: Module, O: Module>(f: impl Fn(I) -> O, input: &I) -> O {
     checkpoint_traced(&f, input)
 }
 
-/// Alias for [`checkpoint`] (JAX naming).
 pub fn remat<I: Module, O: Module>(f: impl Fn(I) -> O, input: &I) -> O {
     checkpoint(f, input)
 }
 
-/// Attach a custom reverse-mode derivative rule (`bwd`) to a forward computation (`fwd`).
-///
-/// `fwd(input)` returns `(output, residuals)`. During `grad`, `bwd(residuals, cotangent_output)`
-/// computes the gradient matching `input`'s structure, allowing straight-through estimators,
-/// custom chunked losses (e.g. vocab cross-entropy), or custom-precision backward passes.
-/// Works inside `jit`, `vmap`, `checkpoint`, `for_loop`, and higher-order `grad`.
 pub fn custom_vjp<I, O, R>(input: &I, fwd: impl FnOnce(I) -> (O, R), bwd: impl Fn(R, O) -> I) -> O
 where
     I: Module,
@@ -241,7 +229,6 @@ fn checkpoint_traced<I: Module, O: Module>(f: &dyn Fn(I) -> O, input: &I) -> O {
     }
 }
 
-/// Reverse-mode automatic differentiation returning both `(value, gradients)` with respect to `params`.
 pub fn value_and_grad<P: Module>(f: impl Fn(P) -> Tensor, params: &P) -> (Tensor, P) {
     if !is_tracing() {
         return match eval(|| value_and_grad_traced(&f, params)) {
@@ -355,16 +342,10 @@ fn value_and_grad_traced<P: Module>(f: &dyn Fn(P) -> Tensor, params: &P) -> (Ten
     }
 }
 
-/// Reverse-mode automatic differentiation returning gradients matching `params`.
 pub fn grad<P: Module>(f: impl Fn(P) -> Tensor, params: &P) -> P {
     value_and_grad(f, params).1
 }
 
-/// Forward-mode automatic differentiation returning `(primal_output, tangent_output)`.
-///
-/// Computes the directional derivative (Jacobian-vector product) `df(primals)[tangents]`
-/// in a single forward pass for any `#[module]` input `I` and output `O`.
-/// Works eagerly and inside `jit`, `vmap`, and `grad`.
 pub fn jvp<I: Module, O: Module>(f: impl Fn(I) -> O, primals: &I, tangents: &I) -> (O, O) {
     if !is_tracing() {
         return match eval(|| jvp_traced(&f, primals, tangents)) {
@@ -507,10 +488,6 @@ fn jvp_traced<I: Module, O: Module>(f: &dyn Fn(I) -> O, primals: &I, tangents: &
     }
 }
 
-/// Forward-mode Jacobian of `f: Tensor -> Tensor` (efficient for tall Jacobians where `out_dim >= in_dim`).
-///
-/// Given `x` of shape `in_shape` and `f(x)` of shape `out_shape`, returns a tensor of shape
-/// `[out_shape..., in_shape...]`.
 pub fn jacfwd(f: impl Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
     let in_shape = x.shape();
     let in_numel: usize = in_shape.iter().product::<usize>().max(1);
@@ -522,7 +499,7 @@ pub fn jacfwd(f: impl Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
         },
         &basis,
     );
-    // cols has shape [in_numel, out_shape...] -> permute to [out_shape..., in_numel] -> reshape [out_shape..., in_shape...]
+
     let cshape = cols.shape();
     let out_shape = &cshape[1..];
     let mut perm: Vec<usize> = (1..cshape.len()).collect();
@@ -532,17 +509,10 @@ pub fn jacfwd(f: impl Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
     cols.permute(&perm).reshape(&final_shape)
 }
 
-/// Hessian-vector product `H(f)(primals) @ tangents` computed via forward-over-reverse autodiff
-/// (`jvp(grad(f), primals, tangents)`).
-///
-/// Works on arbitrary `#[module]` parameter trees in O(1) passes regardless of parameter count.
 pub fn hvp<P: Module>(f: impl Fn(P) -> Tensor, primals: &P, tangents: &P) -> P {
     jvp(|p| grad(&f, &p), primals, tangents).1
 }
 
-/// Compute the full Jacobian of a vector-valued function `f: Tensor -> Tensor`.
-/// Full Hessian matrix of a scalar-valued function `f: R^n -> R` at `x`
-/// via forward-over-reverse autodiff (`jacfwd(grad(f))`).
 pub fn hessian(f: impl Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
     jacfwd(|p| grad(&f, &p), x)
 }
@@ -645,7 +615,6 @@ fn jacobian_traced(f: &dyn Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
     .unwrap()
 }
 
-/// Vectorizing map over axis 0 of all tensor leaves in `inputs`.
 pub fn vmap<I: Module, O: Module>(f: impl Fn(I) -> O, inputs: &I) -> O {
     if !is_tracing() {
         return eval(|| vmap_traced(&f, inputs)).expect("eager vmap failed");

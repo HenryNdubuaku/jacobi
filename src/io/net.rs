@@ -10,7 +10,6 @@ pub fn is_url(path: &str) -> bool {
     path.starts_with("http://") || path.starts_with("https://")
 }
 
-/// Download a URL once into `~/.jacobi/downloads/` and return the cached local path.
 pub fn fetch(url: &str) -> Result<PathBuf> {
     let bare = url.split(['?', '#']).next().unwrap_or(url);
     let ext = bare

@@ -4,13 +4,6 @@ use crate::ir::graph::{BVal, FftKind, OpKind, per_shape};
 use crate::ir::trace::{find_engine, is_tracing, trace_or_eager, with_active_trace};
 
 impl Tensor {
-    // ------------------------------------------------------------------
-    // Linear Algebra: Cholesky, Triangular Solve, General Linear Solve
-    // ------------------------------------------------------------------
-
-    /// Lower-triangular Cholesky decomposition `L` such that `L @ L^T = self`
-    /// for symmetric positive-definite matrices `[..., N, N]`.
-    /// Fully differentiable and `vmap`-safe.
     pub fn cholesky(&self) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -45,11 +38,6 @@ impl Tensor {
         raw.tril(0)
     }
 
-    /// Solve the triangular linear system `op(self) @ X = b`, where `self` is lower-triangular
-    /// (`lower = true`) or upper-triangular (`lower = false`), and `op(A) = A^T` if `transpose_a`.
-    ///
-    /// Supports `[..., N, N]` with RHS `b` of shape `[..., N]` or `[..., N, K]`.
-    /// Fully differentiable and `vmap`-safe.
     pub fn triangular_solve(&self, b: &Tensor, lower: bool, transpose_a: bool) -> Self {
         let a_shape = self.shape();
         let b_shape = b.shape();
@@ -119,17 +107,11 @@ impl Tensor {
         }
     }
 
-    /// Solve `A @ X = b` given a Cholesky factor `self = L` (`L @ L^T = A`).
     pub fn cholesky_solve(&self, b: &Tensor) -> Self {
         let y = self.triangular_solve(b, true, false);
         self.triangular_solve(&y, true, true)
     }
 
-    /// Solve a general linear system `self @ X = b` for square invertible `[..., N, N]` matrices
-    /// and RHS `b` of shape `[..., N]` or `[..., N, K]` via Householder QR factorization.
-    ///
-    /// Numerically stable for arbitrary (including non-symmetric and indefinite) matrices,
-    /// fully differentiable, and `vmap`-safe.
     pub fn solve(&self, b: &Tensor) -> Self {
         let a_shape = self.shape();
         let b_shape = b.shape();
@@ -162,23 +144,21 @@ impl Tensor {
         let row_axis = rank - 2;
         let col_axis = rank - 1;
 
-        // Augment [A | B] -> [..., N, N + K] and apply N - 1 Householder reflectors.
         let mut m = Tensor::concat(&[self, &b_2d], col_axis);
         for k in 0..n.saturating_sub(1) {
             let sub = m
                 .slice_axis(row_axis, k, n)
                 .slice_axis(col_axis, k, total_cols);
-            let x = sub.slice_axis(col_axis, 0, 1); // [..., n - k, 1]
+            let x = sub.slice_axis(col_axis, 0, 1);
             let norm_x = (&x * &x)
                 .sum_axis(row_axis)
                 .unsqueeze(row_axis)
                 .max_scalar(1e-30)
                 .sqrt();
-            let x0 = x.slice_axis(row_axis, 0, 1); // [..., 1, 1]
+            let x0 = x.slice_axis(row_axis, 0, 1);
             let sign_neg = x0.ge_scalar(0.0);
             let alpha = Tensor::where_select(&sign_neg, &-&norm_x, &norm_x);
 
-            // Build Householder vector v = x with v[0] = x0 - alpha
             let v0 = &x0 - &alpha;
             let v = if n - k > 1 {
                 let tail = x.slice_axis(row_axis, 1, n - k);
@@ -194,14 +174,13 @@ impl Tensor {
                 &(Tensor::constant(2.0, m.dtype()) / safe_v2),
                 &v_norm2.zeros_like(),
             );
-            // Reflector update: sub' = sub - beta * v @ (v^T @ sub)
+
             let mut vt_perm: Vec<usize> = (0..rank).collect();
             vt_perm.swap(row_axis, col_axis);
-            let vt = v.permute(&vt_perm); // [..., 1, n - k]
-            let vt_sub = vt.matmul(&sub); // [..., 1, total_cols - k]
+            let vt = v.permute(&vt_perm);
+            let vt_sub = vt.matmul(&sub);
             let upd = sub - v.matmul(&vt_sub) * beta;
 
-            // Stitch updated bottom-right submatrix back into m
             let right_part = if k > 0 {
                 let top_right = m
                     .slice_axis(row_axis, 0, k)
@@ -228,8 +207,6 @@ impl Tensor {
         }
     }
 
-    /// Matrix inverse `A^{-1}` for square invertible `[..., N, N]` matrices via Householder QR.
-    /// Fully differentiable and `vmap`-safe.
     pub fn inv(&self) -> Self {
         let shape = self.shape();
         if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
@@ -248,10 +225,6 @@ impl Tensor {
         self.solve(&rhs)
     }
 
-    /// Reduced Householder QR decomposition `(Q, R)` for `[..., M, N]` (`M >= N`),
-    /// where `Q` has shape `[..., M, N]` with orthonormal columns and `R` has shape
-    /// `[..., N, N]` upper-triangular such that `Q @ R = self`.
-    /// Fully differentiable and `vmap`-safe.
     pub fn qr(&self) -> (Self, Self) {
         let shape = self.shape();
         if shape.len() < 2 {
@@ -286,7 +259,7 @@ impl Tensor {
             let sub = r
                 .slice_axis(row_axis, k, m_rows)
                 .slice_axis(col_axis, k, n_cols);
-            let x = sub.slice_axis(col_axis, 0, 1); // [..., m - k, 1]
+            let x = sub.slice_axis(col_axis, 0, 1);
             let norm_x = (&x * &x)
                 .sum_axis(row_axis)
                 .unsqueeze(row_axis)
@@ -312,7 +285,7 @@ impl Tensor {
             );
             let mut vt_perm: Vec<usize> = (0..rank).collect();
             vt_perm.swap(row_axis, col_axis);
-            let vt = v.permute(&vt_perm); // [..., 1, m - k]
+            let vt = v.permute(&vt_perm);
             let vt_sub = vt.matmul(&sub);
             let upd = sub - v.matmul(&vt_sub) * &beta;
             let right_part = if k > 0 {
@@ -328,9 +301,8 @@ impl Tensor {
                 right_part
             };
 
-            // Accumulate Q <- Q @ H_k = Q[:, k:] - (Q[:, k:] @ v) @ (beta * v^T)
             let q_right = q.slice_axis(col_axis, k, m_rows);
-            let qv = q_right.matmul(&v); // [..., m, 1]
+            let qv = q_right.matmul(&v);
             let q_upd = q_right - (qv * &beta).matmul(&vt);
             q = if k > 0 {
                 let q_left = q.slice_axis(col_axis, 0, k);
@@ -344,8 +316,6 @@ impl Tensor {
         (q_thin, r_thin)
     }
 
-    /// Determinant of a square `[..., N, N]` matrix via Householder QR.
-    /// Fully differentiable and `vmap`-safe.
     pub fn det(&self) -> Self {
         let shape = self.shape();
         if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
@@ -387,7 +357,7 @@ impl Tensor {
                 &(Tensor::constant(2.0, dtype) / safe_v2),
                 &v_norm2.zeros_like(),
             );
-            // Each active Householder reflection flips determinant sign by -1.
+
             let step_sign = nonzero
                 .squeeze(col_axis)
                 .squeeze(row_axis)
@@ -425,9 +395,6 @@ impl Tensor {
         prod
     }
 
-    /// Symmetric eigendecomposition `(eigenvalues, eigenvectors)` of a concrete 2D symmetric `[N, N]`
-    /// matrix via cyclic Jacobi rotations (`A = V @ diag(w) @ V^T`), sorted in ascending order.
-    /// Returns `(w: [N], V: [N, N])` where column `j` of `V` is the eigenvector for `w[j]`.
     pub fn eigh(&self) -> (Self, Self) {
         let shape = self.shape();
         if shape.len() != 2 || shape[0] != shape[1] {
@@ -450,9 +417,6 @@ impl Tensor {
         )
     }
 
-    /// Thin singular value decomposition `(U, S, Vt)` of a concrete 2D `[M, N]` matrix
-    /// (`A = U @ diag(S) @ Vt`) with singular values sorted descending.
-    /// Output shapes: `U: [M, K]`, `S: [K]`, `Vt: [K, N]` where `K = min(M, N)`.
     pub fn svd(&self) -> (Self, Self, Self) {
         let shape = self.shape();
         if shape.len() != 2 {
@@ -484,7 +448,6 @@ impl Tensor {
         )
     }
 
-    /// Moore-Penrose pseudoinverse `A^+` of a concrete 2D `[M, N]` matrix via thin SVD.
     pub fn pinv(&self) -> Self {
         let (u, s, vt) = self.svd();
         if let Err(e) = s.check() {
@@ -504,7 +467,6 @@ impl Tensor {
         vt.transpose().matmul(&inv_s.diag()).matmul(&u.transpose())
     }
 
-    /// Numerical matrix rank of a concrete 2D `[M, N]` matrix via thin SVD.
     pub fn matrix_rank(&self) -> Result<usize> {
         let (_, s, _) = self.svd();
         let sv = s.to_vec_f64()?;
@@ -514,12 +476,6 @@ impl Tensor {
         Ok(sv.into_iter().filter(|&v| v > tol).count())
     }
 
-    // ------------------------------------------------------------------
-    // Fast Fourier Transforms (1D along last axis, real/imag Tensor pairs)
-    // ------------------------------------------------------------------
-
-    /// 1D real-to-complex FFT along the last axis (`[..., N] -> ([..., N/2+1], [..., N/2+1])`).
-    /// Returns `(real, imag)`. Fully differentiable and `vmap`-safe.
     pub fn rfft(&self) -> (Self, Self) {
         if let Err(e) = find_engine(&[self]) {
             return (Self::from_error(e.clone()), Self::from_error(e));
@@ -542,8 +498,6 @@ impl Tensor {
         }
     }
 
-    /// 1D complex-to-real inverse FFT along the last axis producing a real tensor of length `n`.
-    /// Expects `(real, imag)` of shape `[..., n/2 + 1]`. Fully differentiable and `vmap`-safe.
     pub fn irfft(real: &Tensor, imag: &Tensor, n: usize) -> Self {
         let eng = match find_engine(&[real, imag]) {
             Ok(e) => e,
@@ -595,14 +549,10 @@ impl Tensor {
         })
     }
 
-    /// 1D complex-to-complex FFT along the last axis (`([..., N], [..., N]) -> ([..., N], [..., N])`).
-    /// Fully differentiable and `vmap`-safe.
     pub fn fft(real: &Tensor, imag: &Tensor) -> (Self, Self) {
         complex_fft_pair(real, imag, FftKind::Fft)
     }
 
-    /// 1D complex-to-complex inverse FFT along the last axis (`([..., N], [..., N]) -> ([..., N], [..., N])`).
-    /// Fully differentiable and `vmap`-safe.
     pub fn ifft(real: &Tensor, imag: &Tensor) -> (Self, Self) {
         complex_fft_pair(real, imag, FftKind::Ifft)
     }
@@ -727,8 +677,6 @@ fn complex_fft_in_trace(
     ))
 }
 
-/// Cyclic Jacobi eigensolver for a real symmetric `n x n` matrix (row-major).
-/// Returns `(eigenvalues_asc, eigenvectors_row_major)` where column `j` is eigenvector `j`.
 fn jacobi_eigh_f64(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     if n == 0 {
         return (vec![], vec![]);
@@ -820,10 +768,8 @@ fn jacobi_eigh_f64(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (w, v_sorted)
 }
 
-/// Thin SVD `(U, S, Vt)` via one-sided Jacobi rotations on the smaller dimension.
 fn thin_svd_f64(a_in: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     if m < n {
-        // Transpose A (n x m), compute thin SVD (U', S, Vt'), then return (Vt'^T, S, U'^T)
         let mut at = vec![0.0; n * m];
         for i in 0..m {
             for j in 0..n {
@@ -831,7 +777,7 @@ fn thin_svd_f64(a_in: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f6
             }
         }
         let (ut, s, v) = thin_svd_tall_f64(&at, n, m);
-        // ut is [n, m], v is [m, m] (which is V^T of A^T = U^T of A)
+
         let mut u_out = vec![0.0; m * m];
         for i in 0..m {
             for j in 0..m {
@@ -850,9 +796,8 @@ fn thin_svd_f64(a_in: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f6
     }
 }
 
-/// One-sided Jacobi SVD for `m >= n`: orthogonalizes columns of `B = A @ V` so `B = U @ diag(S)`.
 fn thin_svd_tall_f64(a_in: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let mut b = a_in.to_vec(); // [m, n]
+    let mut b = a_in.to_vec();
     let mut v = vec![0.0; n * n];
     for i in 0..n {
         v[i * n + i] = 1.0;
@@ -929,7 +874,6 @@ fn thin_svd_tall_f64(a_in: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, V
                 u[row * n + col] = b[row * n + orig] / sigma;
             }
         } else {
-            // Complete an orthonormal column via Gram-Schmidt against previous columns
             for e in 0..m {
                 let mut cand = vec![0.0; m];
                 cand[e] = 1.0;

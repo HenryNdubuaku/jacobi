@@ -61,12 +61,10 @@ fn autodiff_broadcast_detach_and_higher_order_grad() -> Result<()> {
     approx_eq(db_v[0], 28.0, 1e-4);
     approx_eq(db_v[3], 112.0, 1e-4);
 
-    // detach() stops gradients cleanly
     let x = Tensor::scalar(3.0);
     let dg = grad(|t| &t * &t.detach() + &t * 2.0, &x);
-    approx_eq(dg.item()?, 5.0, 1e-5); // d/dt(t * 3_const + 2t) = 3 + 2 = 5
+    approx_eq(dg.item()?, 5.0, 1e-5);
 
-    // Higher-order scalar & matmul derivatives
     let x = Tensor::scalar(2.5);
     let d2 = grad(|x| grad(|t| &t * &t * &t, &x), &x);
     approx_eq(d2.item()?, 15.0, 1e-4);
@@ -193,7 +191,6 @@ fn vision_conv2d_pool_pad_resize_and_grads() -> Result<()> {
         .item()?;
     approx_eq(dk.to_vec_f32()?[0], (fp - fm) / (2.0 * eps), 1e-2);
 
-    // PyTorch-order Conv2d(in_ch, out_ch, kernel_size).stride(2)
     let conv = Conv2d::new(2, 4, 3).stride(2);
     let conv_out = conv.forward(&x);
     assert_eq!(conv_out.shape(), vec![2, 3, 3, 4]);
@@ -241,7 +238,6 @@ fn vision_conv2d_pool_pad_resize_and_grads() -> Result<()> {
 fn implicit_pytorch_rng_across_eager_jit_loops_and_vmap() -> Result<()> {
     init_cpu();
 
-    // Deterministic under manual_seed
     manual_seed(42);
     let a1 = Tensor::rand(&[8]).to_vec_f32()?;
     let b1 = Tensor::randn(&[8]).to_vec_f32()?;
@@ -252,7 +248,6 @@ fn implicit_pytorch_rng_across_eager_jit_loops_and_vmap() -> Result<()> {
     assert_eq!(b1, b2);
     assert!(a1.iter().all(|&x| (0.0..1.0).contains(&x)));
 
-    // Consecutive calls to the SAME jit function advance RNG without recompilation
     let draw = jit(|(): ()| Tensor::rand(&[6]));
     manual_seed(123);
     let j1 = draw.call(())?.to_vec_f32()?;
@@ -262,7 +257,6 @@ fn implicit_pytorch_rng_across_eager_jit_loops_and_vmap() -> Result<()> {
     assert_eq!(draw.call(())?.to_vec_f32()?, j1);
     assert_eq!(draw.call(())?.to_vec_f32()?, j2);
 
-    // Random ops inside compiled for_loop produce distinct values on every iteration
     let loop_draws = jit(|(): ()| {
         let init = Tensor::zeros(&[4]);
         for_loop(4, init, |step, acc| {
@@ -276,13 +270,11 @@ fn implicit_pytorch_rng_across_eager_jit_loops_and_vmap() -> Result<()> {
     assert_ne!(ld[1], ld[2]);
     assert_ne!(ld[2], ld[3]);
 
-    // Random ops inside vmap produce independent draws per batch row
     let batch = Tensor::zeros(&[3, 4]);
     let vdraws = eval(|| vmap(|row| row + Tensor::rand(&[4]), &batch))?.to_vec_f32()?;
     assert_ne!(&vdraws[0..4], &vdraws[4..8]);
     assert_ne!(&vdraws[4..8], &vdraws[8..12]);
 
-    // randint, randperm, dropout, sample
     let ints = Tensor::randint(5, 10, &[32]).to_host()?;
     assert!(ints.as_i32()?.iter().all(|&v| (5..10).contains(&v)));
     let mut perm = Tensor::randperm(6).to_host()?.as_i32()?.to_vec();
@@ -370,7 +362,6 @@ fn nn_optim_and_module_macro_training() -> Result<()> {
         after
     );
 
-    // Dynamic set_lr works across jit calls without recompilation
     let mut m2 = model;
     opt.set_lr(0.01);
     let step_fn = jit(move |(mut m, mut o): (Net, AdamW<Net>)| {
@@ -407,7 +398,6 @@ fn low_precision_bf16_f16_fp8_and_fp4_training() -> Result<()> {
     init_cpu();
     manual_seed(77);
 
-    // 1. Direct casts & host decoding for BF16, F16, FP8 (E4M3FN & E5M2), and packed 4-bit FP4 (E2M1FN)
     let base = Tensor::from_f32(&[-2.0, -0.5, 0.0, 0.5, 1.5, 3.0], &[2, 3]);
     let bf16 = base.to_bf16();
     assert_eq!(bf16.dtype(), Dtype::BF16);
@@ -429,7 +419,6 @@ fn low_precision_bf16_f16_fp8_and_fp4_training() -> Result<()> {
     assert_eq!(fp4.dtype(), Dtype::F4E2M1FN);
     assert_eq!(fp4.to_vec_f32()?, vec![-2.0, -0.5, 0.0, 0.5, 1.5, 3.0]);
 
-    // 2. BF16 mixed-precision training (FP32 master weights + AdamW, BF16 forward/backward)
     #[module]
     struct TinyMlp {
         l1: Linear,
@@ -484,7 +473,6 @@ fn low_precision_bf16_f16_fp8_and_fp4_training() -> Result<()> {
         last_loss
     );
 
-    // 3. FP8 (f8E4M3FN) training via dynamically scaled nn::fp8_linear + FP32 master weights
     let fp8_step = jit({
         let x = x.clone();
         let y = y.clone();
@@ -523,7 +511,6 @@ fn low_precision_bf16_f16_fp8_and_fp4_training() -> Result<()> {
         fp8_last
     );
 
-    // 4. FP4 (f4E2M1FN) training via dynamically scaled nn::fp4_linear + FP32 master weights
     let fp4_step = jit({
         let x = x.clone();
         let y = y.clone();
@@ -589,7 +576,6 @@ fn buffer_donation_async_dispatch_prefetch_and_autocast() -> Result<()> {
     init_cpu();
     manual_seed(101);
 
-    // 1. PJRT buffer donation (tf.aliasing_output)
     let step_fn = jit(|(w, b): (Tensor, Tensor)| (&w * 0.9 + 1.0, &b + 0.5));
     let w0 = Tensor::from_f32(&[1.0, 2.0, 3.0], &[3]);
     let b0 = Tensor::from_f32(&[10.0, 20.0], &[2]);
@@ -600,7 +586,7 @@ fn buffer_donation_async_dispatch_prefetch_and_autocast() -> Result<()> {
         "expected tf.aliasing_output annotations in MLIR:\n{}",
         mlir
     );
-    // Keep an external clone of w0 alive to verify take_or_duplicate_buffer keeps clones safe.
+
     let w0_snapshot = w0.clone();
     let (w1, b1) = step_fn.call((w0, b0))?;
     assert_close(&w1.to_vec_f32()?, &[1.9, 2.8, 3.7], 1e-5);
@@ -610,7 +596,6 @@ fn buffer_donation_async_dispatch_prefetch_and_autocast() -> Result<()> {
     let no_donate = jit(|x: Tensor| &x + 1.0).donate(false);
     assert!(!no_donate.mlir(&w1)?.contains("tf.aliasing_output"));
 
-    // 2. Async dispatch + host Prefetcher overlapping batch preparation with execution
     let batches =
         (0..4usize).map(|i| HostTensor::from_f32(vec![(i + 1) as f32; 4], vec![4]).unwrap());
     let prefetcher = Prefetcher::new(batches, 2);
@@ -631,7 +616,6 @@ fn buffer_donation_async_dispatch_prefetch_and_autocast() -> Result<()> {
     }
     assert_close(&results, &[1.0, 4.0, 9.0, 16.0], 1e-5);
 
-    // 3. Autocast policy (bf16 matmuls & convs with f32 params, norms, and losses)
     #[module]
     struct AutoNet {
         c1: Conv2d,
@@ -688,7 +672,6 @@ fn blelloch_cumsum_einsum_and_nd_gather_scatter_vjp() -> Result<()> {
     init_cpu();
     manual_seed(77);
 
-    // 1. Log-depth Blelloch cumsum (odd length, long length, 2D axes, and exact VJP)
     let odd = Tensor::from_f32(&(1..=37).map(|i| i as f32).collect::<Vec<_>>(), &[37]);
     let expected_odd: Vec<f32> = (1..=37).map(|i| (i * (i + 1) / 2) as f32).collect();
     assert_close(&odd.cumsum().to_vec_f32()?, &expected_odd, 1e-3);
@@ -709,13 +692,12 @@ fn blelloch_cumsum_einsum_and_nd_gather_scatter_vjp() -> Result<()> {
         &[1.0, 3.0, 6.0, 4.0, 9.0, 15.0],
         1e-5,
     );
-    // Gradient of sum(cumsum(x) * w) is reverse suffix sum of w.
+
     let w = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5]);
     let x = Tensor::from_f32(&[0.5, -1.0, 2.0, 3.0, 1.5], &[5]);
     let dx = grad(|t| (&t.cumsum() * &w).sum(), &x);
     assert_close(&dx.to_vec_f32()?, &[15.0, 14.0, 12.0, 9.0, 5.0], 1e-5);
 
-    // 2. Einsum (matmul, batched attention, outer, diagonal, trace, ellipsis, 3-op, VJP)
     let a = Tensor::randn(&[2, 3]);
     let b = Tensor::randn(&[3, 4]);
     let c = Tensor::randn(&[4, 2]);
@@ -751,7 +733,6 @@ fn blelloch_cumsum_einsum_and_nd_gather_scatter_vjp() -> Result<()> {
     let da_ref = grad(|t| t.matmul(&b).sum(), &a);
     assert_close(&da.to_vec_f32()?, &da_ref.to_vec_f32()?, 1e-4);
 
-    // 3. General N-D gather, scatter_add, and windowed dynamic_slice VJPs
     let src = Tensor::from_f32(
         &[
             1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
@@ -765,14 +746,14 @@ fn blelloch_cumsum_einsum_and_nd_gather_scatter_vjp() -> Result<()> {
         &[3.0, 1.0, 5.0, 5.0, 7.0, 9.0, 12.0, 11.0],
         1e-5,
     );
-    // Gradient through N-D gather (including duplicate index 1 on row [0, 1])
+
     let dsrc = grad(|t| t.gather(2, &idx).sum(), &src);
     assert_close(
         &dsrc.to_vec_f32()?,
         &[1.0, 0.0, 1.0, 0.0, 2.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0],
         1e-5,
     );
-    // Higher-order gradient through gather -> scatter -> gather!
+
     let d2src = grad(|t| (&t * &t).gather(2, &idx).sum(), &src);
     let d2_ref: Vec<f32> = src
         .to_vec_f32()?
@@ -782,7 +763,6 @@ fn blelloch_cumsum_einsum_and_nd_gather_scatter_vjp() -> Result<()> {
         .collect();
     assert_close(&d2src.to_vec_f32()?, &d2_ref, 1e-4);
 
-    // N-D scatter_add VJP w.r.t. both base and updates
     let base = Tensor::zeros(&[2, 3]);
     let sidx = Tensor::from_i32(&[0, 2, 0, 1, 1, 2], &[2, 3]);
     let upd = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
@@ -804,7 +784,6 @@ fn blelloch_cumsum_einsum_and_nd_gather_scatter_vjp() -> Result<()> {
         1e-5,
     );
 
-    // Windowed Gather VJP (dynamic_slice with vector of starts)
     let seq = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5]);
     let starts = Tensor::from_i32(&[0, 2], &[2]);
     let dseq = grad(|t| t.dynamic_slice(&starts, 3).sum(), &seq);
@@ -817,7 +796,6 @@ fn checkpointed_for_loop_vjp_and_scan() -> Result<()> {
     init_cpu();
     manual_seed(55);
 
-    // 1. Checkpointed for_loop VJP compiles to O(1) stablehlo.while (NO unrolling!)
     let grad_loop = jit(|(x, w): (Tensor, Tensor)| {
         grad(
             |(x0, p): (Tensor, Tensor)| {
@@ -840,7 +818,7 @@ fn checkpointed_for_loop_vjp_and_scan() -> Result<()> {
     let (dx, dw) = grad_loop.call((x0.clone(), w.clone()))?;
     let dx_v = dx.to_vec_f32()?;
     let dw_v = dw.to_vec_f32()?;
-    // Finite-difference reference check
+
     let eps = 1e-3f32;
     let eval_f = |xv: &[f32], wv: &[f32]| -> Result<f32> {
         let xt = Tensor::from_f32(xv, &[3]);
@@ -875,7 +853,6 @@ fn checkpointed_for_loop_vjp_and_scan() -> Result<()> {
         );
     }
 
-    // 2. scan over a sequence [T=6, D=2] with RNN-style recurrence + gradients w.r.t. xs, init, and weight
     let xs = Tensor::from_f32(
         &[
             0.1, 0.2, -0.3, 0.4, 0.5, -0.1, 0.2, 0.3, -0.4, 0.1, 0.6, -0.2,
@@ -906,7 +883,6 @@ fn checkpointed_for_loop_vjp_and_scan() -> Result<()> {
     assert_eq!(dh0.shape(), vec![2]);
     assert_eq!(dwh.shape(), vec![2, 2]);
 
-    // Check dwh[0] against finite difference
     let mut wh_p = wh.to_vec_f32()?;
     let mut wh_m = wh_p.clone();
     wh_p[0] += eps;
@@ -936,7 +912,6 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
 
     let eps = 1e-3f32;
 
-    // 1. Conv1d (standard + grouped + depthwise) forward & VJP finite-diff check
     let x1 = Tensor::randn(&[2, 7, 4]);
     let c1_dw = Conv1d::depthwise(4, 3).stride(2);
     let y1 = c1_dw.forward(&x1);
@@ -960,7 +935,6 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
     assert!((dk1.to_vec_f32()?[0] - num_dk1).abs() < 1e-3);
     assert_eq!(dx1.shape(), x1.shape());
 
-    // 2. Grouped Conv2d (groups = 2) forward & VJP finite-diff check (both dx and dk)
     let x2 = Tensor::randn(&[2, 5, 5, 4]);
     let c2_g = Conv2d::grouped(4, 6, 3, 2).stride(2);
     let y2 = c2_g.forward(&x2);
@@ -1039,7 +1013,6 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
         num_dk2
     );
 
-    // 3. Conv3d (grouped = 2) forward & VJP finite-diff check
     let x3 = Tensor::randn(&[1, 4, 4, 4, 4]);
     let c3 = Conv3d::grouped(4, 4, 3, 2);
     let y3 = c3.forward(&x3);
@@ -1077,12 +1050,11 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
         / (2.0 * eps);
     assert!((dk3.to_vec_f32()?[0] - num_dk3).abs() < 1e-3);
 
-    // 4. BatchNorm2d functional running-stat updates, eval mode, and gradients
     let mut bn = BatchNorm2d::new(3).momentum(0.5);
     let bx = Tensor::randn(&[4, 4, 4, 3]) * 2.0 + 3.0;
     let (by, stats) = bn.forward_train(&bx);
     assert_eq!(by.shape(), vec![4, 4, 4, 3]);
-    // Normalized training output has ~0 mean and ~1 variance per channel
+
     let ch_mean = by.mean_axes(&[0, 1, 2]).to_vec_f32()?;
     let ch_var = (&by * &by).mean_axes(&[0, 1, 2]).to_vec_f32()?;
     for c in 0..3 {
@@ -1102,7 +1074,6 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
         rm
     );
 
-    // Gradients flow into weight/bias/x while running stats stay zero-grad
     let bn_grads = grad(|b: BatchNorm2d| b.forward(&bx, true).powf(2.0).sum(), &bn);
     assert_close(&bn_grads.running_mean.to_vec_f32()?, &[0.0, 0.0, 0.0], 1e-6);
     assert_close(&bn_grads.running_var.to_vec_f32()?, &[0.0, 0.0, 0.0], 1e-6);
@@ -1117,7 +1088,6 @@ fn conv1d_conv3d_grouped_depthwise_and_batchnorm2d() -> Result<()> {
 fn activations_and_losses() -> Result<()> {
     init_cpu();
 
-    // Activations including 0.0 and large magnitudes (NaN-free forward & backward)
     let x = Tensor::from_f32(&[-50.0, -2.0, 0.0, 2.0, 50.0], &[5]);
 
     let sp = nn::softplus(&x);
@@ -1164,12 +1134,10 @@ fn activations_and_losses() -> Result<()> {
     ];
     assert_close(&sg, &expected_sg, 1e-5);
 
-    // log_softmax vs log(softmax)
     let logits2d = Tensor::from_f32(&[1.0, 2.0, 3.0, -1.0, 0.0, 1.0], &[2, 3]);
     let lsm = nn::log_softmax(&logits2d);
     assert_close(&lsm.exp().sum_axis(1).to_vec_f32()?, &[1.0, 1.0], 1e-5);
 
-    // Losses: BCE, L1, Smooth L1, Huber, KL div, cosine similarity
     let bce_logits = Tensor::from_f32(&[-20.0, 0.0, 20.0], &[3]);
     let bce_targets = Tensor::from_f32(&[0.0, 1.0, 1.0], &[3]);
     let bce = nn::bce_with_logits(&bce_logits, &bce_targets).item()?;
@@ -1207,7 +1175,6 @@ fn activations_and_losses() -> Result<()> {
         1e-5,
     );
 
-    // cross_entropy_with_options: ignore_index + label_smoothing + gradient
     let ce_logits = Tensor::from_f32(&[2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 10.0, -10.0, -10.0], &[3, 3]);
     let ce_targets = Tensor::from_i32(&[0, 1, -100], &[3]);
     let ce_ign = nn::cross_entropy_with_options(&ce_logits, &ce_targets, 0.0, Some(-100)).item()?;
@@ -1226,7 +1193,7 @@ fn activations_and_losses() -> Result<()> {
         &ce_logits,
     )
     .to_vec_f32()?;
-    // Ignored row (index 2) must receive zero gradient.
+
     assert_close(&dce[6..9], &[0.0, 0.0, 0.0], 1e-6);
     Ok(())
 }
@@ -1235,7 +1202,6 @@ fn activations_and_losses() -> Result<()> {
 fn everyday_tensor_helpers() -> Result<()> {
     init_cpu();
 
-    // eye, triu, tril, diag
     let eye = Tensor::eye(3);
     assert_close(
         &eye.to_vec_f32()?,
@@ -1265,7 +1231,6 @@ fn everyday_tensor_helpers() -> Result<()> {
         1e-6,
     );
 
-    // chunk, split, repeat, roll, masked_fill
     let v = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5]);
     let chunks = v.chunk(2, 0);
     assert_eq!(chunks.len(), 2);
@@ -1298,14 +1263,12 @@ fn everyday_tensor_helpers() -> Result<()> {
     let mf = v.masked_fill(&v.gt_scalar(3.0), -1.0);
     assert_close(&mf.to_vec_f32()?, &[1.0, 2.0, 3.0, -1.0, -1.0], 1e-6);
 
-    // all, any
     let b = Tensor::from_f32(&[1.0, 2.0, 0.0, 4.0], &[2, 2]).gt_scalar(0.0);
     assert_eq!(b.all().to_vec_f32()?, vec![0.0]);
     assert_eq!(b.any().to_vec_f32()?, vec![1.0]);
     assert_eq!(b.all_axis(1).to_vec_f32()?, vec![1.0, 0.0]);
     assert_eq!(b.any_axis(1).to_vec_f32()?, vec![1.0, 1.0]);
 
-    // prod & cumprod (including VJP with zero element!)
     let p_in = Tensor::from_f32(&[2.0, 3.0, 4.0, 5.0], &[4]);
     assert!((p_in.prod().item()? - 120.0).abs() < 1e-4);
     assert_close(
@@ -1327,7 +1290,6 @@ fn everyday_tensor_helpers() -> Result<()> {
         1e-4,
     );
 
-    // is_nan, is_inf, is_finite
     let special = Tensor::from_f32(
         &[1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0],
         &[5],
@@ -1352,7 +1314,6 @@ fn schedules_ema_rmsprop_and_muon() -> Result<()> {
     init_cpu();
     manual_seed(7);
 
-    // Schedules
     assert!((optim::linear_warmup(1.0, 0, 4) - 0.25).abs() < 1e-9);
     assert!((optim::linear_warmup(1.0, 3, 4) - 1.0).abs() < 1e-9);
     assert!((optim::linear_warmup(1.0, 10, 4) - 1.0).abs() < 1e-9);
@@ -1364,7 +1325,6 @@ fn schedules_ema_rmsprop_and_muon() -> Result<()> {
     let oc_end = optim::one_cycle(0.1, 100, 100, 0.3);
     assert!(oc_start < 0.01 && (oc_peak - 0.1).abs() < 1e-6 && oc_end < oc_start);
 
-    // EMA
     let mut w = Tensor::from_f32(&[0.0, 0.0], &[2]);
     let mut ema = Ema::new(&w, 0.9);
     w = Tensor::from_f32(&[10.0, 20.0], &[2]);
@@ -1373,7 +1333,6 @@ fn schedules_ema_rmsprop_and_muon() -> Result<()> {
     ema.copy_to(&mut w);
     assert_close(&w.to_vec_f32()?, &[1.0, 2.0], 1e-5);
 
-    // RMSprop converges on a solvable linear target inside jit
     let x = Tensor::randn(&[16, 4]);
     let true_w = Tensor::from_f32(&[1.0, -0.5, 0.25, 0.75, -1.0, 0.5, 0.5, -0.25], &[4, 2]);
     let y = x.matmul(&true_w);
@@ -1398,7 +1357,6 @@ fn schedules_ema_rmsprop_and_muon() -> Result<()> {
         loss1
     );
 
-    // Muon converges on Linear (2D w + 1D b) inside jit
     let mut lin2 = Linear::new(4, 2);
     let mut muon = Muon::new(&lin2, 0.05).weight_decay(0.01);
     let mloss0 = nn::mse(&lin2.forward(&x), &y).item()?;
@@ -1427,7 +1385,6 @@ fn initializers_and_sampling() -> Result<()> {
     init_cpu();
     manual_seed(99);
 
-    // Kaiming initializers
     let kn = kaiming_normal(&[64, 32]);
     assert_eq!(kn.shape(), vec![64, 32]);
     let expected_std = (2.0_f32 / 64.0).sqrt();
@@ -1443,14 +1400,12 @@ fn initializers_and_sampling() -> Result<()> {
     let limit = (6.0_f32 / (3.0 * 3.0 * 16.0)).sqrt();
     assert!(ku.abs().max().item()? <= limit + 1e-5);
 
-    // Bernoulli
     let bern = bernoulli(0.3, &[4000]);
     let bvals = bern.to_vec_f32()?;
     assert!(bvals.iter().all(|&v| v == 0.0 || v == 1.0));
     let mean = bern.mean().item()?;
     assert!((mean - 0.3).abs() < 0.04, "bernoulli mean {}", mean);
 
-    // Truncated normal strictly within [lo, hi] and near-zero mean
     let tn = truncated_normal(&[2000], -1.5, 1.5);
     let tvals = tn.to_vec_f32()?;
     assert!(
@@ -1461,7 +1416,6 @@ fn initializers_and_sampling() -> Result<()> {
     assert!(tn.mean().item()?.abs() < 0.1);
     assert!(tn.std().item()? > 0.5);
 
-    // sample_top_k: only top-2 indices (indices 2 and 4) can ever be drawn
     let logits = Tensor::from_f32(&[-10.0, -5.0, 4.0, -8.0, 5.0, -2.0], &[6]);
     let draw_topk = jit(|l: Tensor| l.sample_top_k(2, 1.0));
     for _ in 0..20 {
@@ -1473,7 +1427,6 @@ fn initializers_and_sampling() -> Result<()> {
         );
     }
 
-    // sample_top_p: with sharp logits, nucleus p=0.9 only includes index 4 (prob ~0.73) and index 2 (prob ~0.27)
     let draw_topp = jit(|l: Tensor| l.sample_top_p(0.9, 1.0));
     for _ in 0..20 {
         let idx = draw_topp.call(logits.clone())?.item()? as i32;
@@ -1502,7 +1455,6 @@ fn eval_shape_and_ravel_module() -> Result<()> {
     };
     let x = Tensor::zeros(&[5, 4]);
 
-    // eval_shape traces without compiling or allocating outputs
     let specs = eval_shape(&x, |inp| {
         let h = net.fc1.forward(&inp).gelu();
         (net.fc2.forward(&h), h)
@@ -1512,7 +1464,6 @@ fn eval_shape_and_ravel_module() -> Result<()> {
     assert_eq!(specs[0].dtype, Dtype::F32);
     assert_eq!(specs[1].shape, vec![5, 8]);
 
-    // ravel_module roundtrip & differentiability
     let (flat, unravel) = ravel_module(&net);
     assert_eq!(flat.shape(), vec![net.num_params()]);
     assert_eq!(unravel.len(), net.num_params());
@@ -1525,7 +1476,6 @@ fn eval_shape_and_ravel_module() -> Result<()> {
         .to_vec_f32()?;
     assert_close(&out_orig, &out_rest, 1e-6);
 
-    // Gradient wrt flat parameter vector matches structured module gradients
     let x_rand = Tensor::randn(&[3, 4]);
     let g_flat = grad(
         |theta: Tensor| {
@@ -1556,28 +1506,26 @@ fn rope_groupnorm_gqa_kvcache_and_dataloader() -> Result<()> {
     init_cpu();
     manual_seed(42);
 
-    // 1. GroupNorm (channels-last NHWC)
     let gn = GroupNorm::new(2, 6);
     let gx = Tensor::randn(&[2, 4, 4, 6]) * 3.0 + 5.0;
     let gy = gn.forward(&gx);
     assert_eq!(gy.shape(), vec![2, 4, 4, 6]);
-    // Each group has ~0 mean and ~1 variance per sample
+
     let grouped = gy.reshape(&[2, 16, 2, 3]);
     let gmean = grouped.mean_axes(&[1, 3]).to_vec_f32()?;
     let gvar = (&grouped * &grouped).mean_axes(&[1, 3]).to_vec_f32()?;
     assert!(gmean.iter().all(|v| v.abs() < 1e-4));
     assert!(gvar.iter().all(|v| (v - 1.0).abs() < 1e-3));
 
-    // 2. RoPE norm preservation & offset consistency
     let rope = RoPE::new(8, 16);
     let q = Tensor::randn(&[2, 4, 6, 8]);
     let q_rot = rope.apply(&q, 0);
     assert_eq!(q_rot.shape(), vec![2, 4, 6, 8]);
-    // Rotation preserves L2 norm of every vector
+
     let norm_before = (&q * &q).sum_axis(3).to_vec_f32()?;
     let norm_after = (&q_rot * &q_rot).sum_axis(3).to_vec_f32()?;
     assert_close(&norm_before, &norm_after, 1e-4);
-    // Offset slice matches full-sequence slice
+
     let q_tail = rope.apply(&q.slice_axis(2, 3, 6), 3);
     assert_close(
         &q_rot.slice_axis(2, 3, 6).to_vec_f32()?,
@@ -1585,7 +1533,6 @@ fn rope_groupnorm_gqa_kvcache_and_dataloader() -> Result<()> {
         1e-5,
     );
 
-    // 3. MultiheadAttention (GQA: 4 Q heads, 2 KV heads, head_dim = 4) with RoPE + KvCache parity!
     let mha = MultiheadAttention::gqa(16, 4, 2);
     let mha_rope = RoPE::new(4, 16);
     let seq = Tensor::randn(&[2, 5, 16]);
@@ -1593,7 +1540,6 @@ fn rope_groupnorm_gqa_kvcache_and_dataloader() -> Result<()> {
     let full_out = mha.forward_with_rope(&seq, &mha_rope, 0, Some(&causal));
     assert_eq!(full_out.shape(), vec![2, 5, 16]);
 
-    // Prefill 3 tokens, then decode 2 tokens one-by-one using KvCache -> must match full causal pass!
     let mut cache = KvCache::new(2, 2, 16, 4);
     let prefill = seq.slice_axis(1, 0, 3);
     let prefill_mask = nn::causal_mask(3);
@@ -1607,7 +1553,6 @@ fn rope_groupnorm_gqa_kvcache_and_dataloader() -> Result<()> {
     assert_eq!(cache.len, 5);
     assert_close(&full_out.to_vec_f32()?, &cached_out.to_vec_f32()?, 1e-4);
 
-    // 4. Dataset + DataLoader with deterministic per-epoch shuffling and drop_last
     let data = std::sync::Arc::new((0usize..10).collect::<Vec<_>>());
     let loader = DataLoader::new(data, 3, |batch: Vec<usize>| batch)
         .shuffle(true)
@@ -1638,10 +1583,8 @@ fn special_math_erf_expm1_log1p_atan2() -> Result<()> {
         .collect();
     assert_close(&derf, &expected_derf, 1e-5);
 
-    // Exact GELU via erf agrees closely with approximate GELU
     assert_close(&x.gelu_exact().to_vec_f32()?, &x.gelu().to_vec_f32()?, 1e-3);
 
-    // expm1 & log1p accuracy on small inputs + gradients
     let small = Tensor::from_f32(&[-0.5, 1e-6, 0.5], &[3]);
     let em1 = small.expm1().to_vec_f32()?;
     assert!((em1[1] - 1e-6).abs() < 1e-11);
@@ -1653,7 +1596,6 @@ fn special_math_erf_expm1_log1p_atan2() -> Result<()> {
     let dl1p = grad(|t: Tensor| t.log1p().sum(), &small).to_vec_f32()?;
     assert_close(&dl1p, &[2.0, 1.0, 1.0 / 1.5], 1e-5);
 
-    // atan2 forward and VJP
     let y = Tensor::from_f32(&[1.0, 1.0, -1.0], &[3]);
     let xv = Tensor::from_f32(&[1.0, -1.0, 1.0], &[3]);
     let ang = y.atan2(&xv).to_vec_f32()?;
@@ -1669,7 +1611,6 @@ fn special_math_erf_expm1_log1p_atan2() -> Result<()> {
 fn top_k_values_indices_vjp_and_vmap() -> Result<()> {
     init_cpu();
 
-    // 1D top_k + VJP
     let x1 = Tensor::from_f32(&[3.0, 1.0, 9.0, 5.0, 2.0], &[5]);
     let (vals1, idx1) = x1.top_k(2);
     assert_close(&vals1.to_vec_f32()?, &[9.0, 5.0], 1e-6);
@@ -1683,7 +1624,6 @@ fn top_k_values_indices_vjp_and_vmap() -> Result<()> {
     );
     assert_close(&g1.to_vec_f32()?, &[0.0, 0.0, 10.0, 2.0, 0.0], 1e-6);
 
-    // 2D batched top_k + VJP (MoE-style routing across batch)
     let x2 = Tensor::from_f32(&[1.0, 4.0, 2.0, 3.0, 8.0, 5.0, 9.0, 6.0], &[2, 4]);
     let (vals2, idx2) = x2.top_k(2);
     assert_close(&vals2.to_vec_f32()?, &[4.0, 3.0, 9.0, 8.0], 1e-6);
@@ -1702,13 +1642,11 @@ fn top_k_values_indices_vjp_and_vmap() -> Result<()> {
         1e-6,
     );
 
-    // top_k_axis along axis 0
     let (v0, i0) = x2.top_k_axis(1, 0);
     assert_eq!(v0.shape(), vec![1, 4]);
     assert_close(&v0.to_vec_f32()?, &[8.0, 5.0, 9.0, 6.0], 1e-6);
     assert_eq!(i0.to_vec_f32()?, vec![1.0, 1.0, 1.0, 1.0]);
 
-    // vmap(top_k)
     let (vv, vi) = vmap(|row: Tensor| row.top_k(2), &x2);
     assert_close(&vv.to_vec_f32()?, &[4.0, 3.0, 9.0, 8.0], 1e-6);
     assert_eq!(vi.to_vec_f32()?, vec![1.0, 3.0, 2.0, 0.0]);
@@ -1719,7 +1657,6 @@ fn top_k_values_indices_vjp_and_vmap() -> Result<()> {
 fn int8_and_uint8_dtypes_and_quantized_matmul() -> Result<()> {
     init_cpu();
 
-    // Direct I8 and U8 host <-> device roundtrips
     let a = Tensor::from_i8(&[-128, -5, 0, 12, 127], &[5]);
     assert_eq!(a.dtype(), Dtype::I8);
     assert_eq!(a.to_host()?.as_i8()?, &[-128, -5, 0, 12, 127]);
@@ -1733,18 +1670,15 @@ fn int8_and_uint8_dtypes_and_quantized_matmul() -> Result<()> {
         1e-5,
     );
 
-    // INT8 quantized matmul accumulating in I32
     let qa = Tensor::from_i8(&[1, 2, -3, 4], &[2, 2]);
     let qb = Tensor::from_i8(&[5, -1, 2, 3], &[2, 2]);
     let acc = qa.matmul_in(&qb, Dtype::I32);
     assert_eq!(acc.dtype(), Dtype::I32);
     assert_eq!(acc.to_host()?.as_i32()?, &[9, 5, -7, 15]);
 
-    // Roundtrip cast F32 -> I8 -> F32
     let f = Tensor::from_f32(&[-10.0, 3.0, 42.0], &[3]);
     assert_eq!(f.to_i8().to_host()?.as_i8()?, &[-10, 3, 42]);
 
-    // .safetensors and .npy roundtrip with I8 / U8
     let tmp = std::env::temp_dir().join(format!("jacobi_i8_u8_{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
     let st_path = tmp.join("q.safetensors");
@@ -1773,7 +1707,6 @@ fn transposed_convs_and_extra_pooling() -> Result<()> {
     manual_seed(77);
     let eps = 1e-3f32;
 
-    // 1. ConvTranspose1d forward + VJP finite-diff check (stride=2, pad=1, output_pad=1)
     let x1 = Tensor::randn(&[2, 4, 3]);
     let ct1 = ConvTranspose1d::new(3, 5, 3)
         .stride(2)
@@ -1820,7 +1753,6 @@ fn transposed_convs_and_extra_pooling() -> Result<()> {
         / (2.0 * eps);
     assert!((dk1.to_vec_f32()?[2] - num_dk1).abs() < 1e-3);
 
-    // 2. ConvTranspose2d forward + VJP finite-diff check (stride=2, pad=1, output_pad=1 -> exact 2x upsample)
     let x2 = Tensor::randn(&[1, 3, 3, 2]);
     let ct2 = ConvTranspose2d::new(2, 4, 3)
         .stride(2)
@@ -1866,7 +1798,6 @@ fn transposed_convs_and_extra_pooling() -> Result<()> {
     assert!((dk2.to_vec_f32()?[0] - num_dk2).abs() < 1e-3);
     assert_eq!(dx2.shape(), x2.shape());
 
-    // 3. max_pool1d & avg_pool1d + gradients
     let seq = Tensor::from_f32(&[1.0, 4.0, 2.0, 8.0, 3.0, 5.0], &[1, 6, 1]);
     assert_close(
         &seq.max_pool1d(2, 2, (0, 0)).to_vec_f32()?,
@@ -1881,7 +1812,6 @@ fn transposed_convs_and_extra_pooling() -> Result<()> {
     let g_avg = grad(|t: Tensor| t.avg_pool1d(2, 2, (0, 0)).sum(), &seq).to_vec_f32()?;
     assert_close(&g_avg, &[0.5; 6], 1e-6);
 
-    // 4. adaptive_avg_pool2d (global 1x1, divisible 2x2, and non-divisible 5x5 -> 3x3)
     let img4 = Tensor::randn(&[2, 4, 4, 3]);
     let gap = img4.adaptive_avg_pool2d(1, 1);
     assert_eq!(gap.shape(), vec![2, 1, 1, 3]);
@@ -1896,9 +1826,8 @@ fn transposed_convs_and_extra_pooling() -> Result<()> {
     );
     let adap3 = img5.adaptive_avg_pool2d(3, 3);
     assert_eq!(adap3.shape(), vec![1, 3, 3, 1]);
-    assert!((adap3.to_vec_f32()?[0] - 4.0).abs() < 1e-5); // mean([1,2,6,7]) = 4.0
+    assert!((adap3.to_vec_f32()?[0] - 4.0).abs() < 1e-5);
 
-    // 5. upsample_nearest + gradient
     let small = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 2, 2, 1]);
     let up = small.upsample_nearest(4, 4);
     assert_eq!(up.shape(), vec![1, 4, 4, 1]);
@@ -1919,18 +1848,17 @@ fn linalg_cholesky_triangular_solve_solve_and_fft() -> Result<()> {
     init_cpu();
     let eps = 1e-3f32;
 
-    // 1. Cholesky forward (L @ L^T = A) + VJP finite-diff check on 3x3 SPD matrix
     let a = Tensor::from_f32(&[4.0, 1.0, 0.5, 1.0, 3.0, 0.2, 0.5, 0.2, 2.0], &[3, 3]);
     let l = a.cholesky();
     let recon = l.matmul(&l.transpose());
     assert_close(&recon.to_vec_f32()?, &a.to_vec_f32()?, 1e-5);
-    // Strict upper triangle must be zero
+
     assert_close(&l.triu(1).to_vec_f32()?, &[0.0; 9], 1e-6);
 
     let w_chol = Tensor::from_f32(&[1.0, 0.0, 0.0, 2.0, 3.0, 0.0, -1.0, 0.5, 4.0], &[3, 3]);
     let da = grad(|m: Tensor| (m.cholesky() * &w_chol).sum(), &a).to_vec_f32()?;
     let a_vals = a.to_vec_f32()?;
-    // Finite-difference check along symmetric perturbation (i=0, j=1 and i=1, j=0) and diagonal (i=0, j=0)
+
     let mut ap = a_vals.clone();
     let mut am = a_vals.clone();
     ap[0] += eps;
@@ -1969,7 +1897,6 @@ fn linalg_cholesky_triangular_solve_solve_and_fft() -> Result<()> {
         num_sym01
     );
 
-    // 2. triangular_solve + cholesky_solve + VJP finite-diff check
     let b = Tensor::from_f32(&[1.0, 2.0, 3.0], &[3]);
     let x_tri = l.triangular_solve(&b, true, false);
     assert_close(&l.matmul(&x_tri).to_vec_f32()?, &b.to_vec_f32()?, 1e-5);
@@ -1997,7 +1924,6 @@ fn linalg_cholesky_triangular_solve_solve_and_fft() -> Result<()> {
     assert!((db_ts.to_vec_f32()?[1] - num_db1).abs() < 1e-3);
     assert_close(&dl_ts.triu(1).to_vec_f32()?, &[0.0; 9], 1e-6);
 
-    // 3. General solve on non-symmetric indefinite matrix + VJP
     let a_gen = Tensor::from_f32(&[0.0, 2.0, 1.0, 3.0, -1.0, 2.0, 1.0, 1.0, -3.0], &[3, 3]);
     let b_gen = Tensor::from_f32(&[5.0, 1.0, -2.0], &[3]);
     let x_gen = a_gen.solve(&b_gen);
@@ -2010,11 +1936,10 @@ fn linalg_cholesky_triangular_solve_solve_and_fft() -> Result<()> {
         |(ai, bi): (Tensor, Tensor)| ai.solve(&bi).sum(),
         &(a_gen.clone(), b_gen.clone()),
     );
-    // d/db sum(A^-1 b) = A^-T 1
+
     let expected_db = a_gen.transpose().solve(&Tensor::ones(&[3]));
     assert_close(&db_gen.to_vec_f32()?, &expected_db.to_vec_f32()?, 1e-4);
 
-    // 4. FFT / IFFT roundtrip & VJP finite-diff check
     let sig_re = Tensor::from_f32(&[1.0, -2.0, 3.5, 0.5, -1.0, 2.0], &[6]);
     let sig_im = Tensor::from_f32(&[0.5, 1.0, -0.5, 2.0, -1.5, 0.25], &[6]);
     let (f_re, f_im) = Tensor::fft(&sig_re, &sig_im);
@@ -2045,7 +1970,6 @@ fn linalg_cholesky_triangular_solve_solve_and_fft() -> Result<()> {
     assert!((df_re.to_vec_f32()?[2] - num_df_re2).abs() < 1e-3);
     assert_eq!(df_im.shape(), vec![6]);
 
-    // 5. RFFT / IRFFT roundtrip & VJP for both even (N=6) and odd (N=5) lengths
     for &n in &[6usize, 5usize] {
         let xr = Tensor::from_f32(
             &(0..n).map(|i| (i as f32 * 0.7).sin()).collect::<Vec<_>>(),
@@ -2090,7 +2014,6 @@ fn linalg_cholesky_triangular_solve_solve_and_fft() -> Result<()> {
             num_dr1
         );
 
-        // IRFFT VJP finite-diff check
         let wg = Tensor::from_f32(
             &(0..n).map(|i| 0.5 - 0.2 * i as f32).collect::<Vec<_>>(),
             &[n],
@@ -2144,7 +2067,6 @@ fn activation_checkpointing_remat_nested_and_higher_order() -> Result<()> {
 
     let run_block = |b: &Block, h: Tensor| &h + b.l2.forward(&b.l1.forward(&h).gelu());
 
-    // 1. Checkpointed gradients match uncheckpointed gradients (including nested checkpointing!)
     let (v_ref, g_ref) = value_and_grad(
         |(m1, m2, xi): (Block, Block, Tensor)| {
             let h1 = run_block(&m1, xi);
@@ -2180,7 +2102,6 @@ fn activation_checkpointing_remat_nested_and_higher_order() -> Result<()> {
     );
     assert_close(&g_ref.2.to_vec_f32()?, &g_cp.2.to_vec_f32()?, 1e-5);
 
-    // 2. Verify emitted MLIR contains stablehlo.optimization_barrier (prevents XLA CSE merging!)
     let compiled = jit(|(m, xi): (Block, Tensor)| {
         grad(
             |(bm, bx): (Block, Tensor)| {
@@ -2197,13 +2118,12 @@ fn activation_checkpointing_remat_nested_and_higher_order() -> Result<()> {
         mlir
     );
 
-    // 3. Higher-order derivative through checkpoint
     let s = Tensor::scalar(2.5);
     let d2 = grad(
         |t: Tensor| grad(|u: Tensor| checkpoint(|z: Tensor| &z * &z * &z, &u), &t),
         &s,
     );
-    assert!((d2.item()? - 15.0).abs() < 1e-4); // d^2/dx^2 (x^3) = 6x = 15.0
+    assert!((d2.item()? - 15.0).abs() < 1e-4);
     Ok(())
 }
 
@@ -2211,7 +2131,6 @@ fn activation_checkpointing_remat_nested_and_higher_order() -> Result<()> {
 fn custom_vjp_ste_residuals_higher_order_and_while_loop() -> Result<()> {
     init_cpu();
 
-    // 1. Straight-through estimator (STE) for round()
     let ste_round = |x: &Tensor| custom_vjp(x, |t| (t.round(), ()), |(), g| g);
     let x = Tensor::from_f32(&[1.2, 2.7, -0.6], &[3]);
     assert_close(&ste_round(&x).to_vec_f32()?, &[1.0, 3.0, -1.0], 1e-6);
@@ -2221,7 +2140,6 @@ fn custom_vjp_ste_residuals_higher_order_and_while_loop() -> Result<()> {
     );
     assert_close(&g_ste.to_vec_f32()?, &[2.0, 3.0, 4.0], 1e-6);
 
-    // 2. Multi-input custom VJP with saved residuals (e.g. BF16 forward, custom F32 backward) + higher-order grad
     let custom_mul = |(a, b): &(Tensor, Tensor)| {
         custom_vjp(
             &(a.clone(), b.clone()),
@@ -2238,7 +2156,6 @@ fn custom_vjp_ste_residuals_higher_order_and_while_loop() -> Result<()> {
     assert_close(&da.to_vec_f32()?, &[8.0, 10.0], 1e-5);
     assert_close(&db.to_vec_f32()?, &[6.0, 9.0], 1e-5);
 
-    // Second-order derivative through custom_vjp!
     let s = Tensor::scalar(3.0);
     let d2 = grad(
         |t: Tensor| {
@@ -2251,7 +2168,6 @@ fn custom_vjp_ste_residuals_higher_order_and_while_loop() -> Result<()> {
     );
     assert!((d2.item()? - 5.0).abs() < 1e-5);
 
-    // 3. Uncheckpointed while_loop inside custom_vjp forward + backward (like Cactux spelled())
     let x_w = Tensor::scalar(2.0);
     let g_loop = grad(
         |t: Tensor| {
@@ -2286,7 +2202,6 @@ fn custom_vjp_ste_residuals_higher_order_and_while_loop() -> Result<()> {
 fn compiled_cond_and_switch_with_vjp_and_vmap() -> Result<()> {
     init_cpu();
 
-    // 1. cond forward + VJP with separate branch parameters (like MoE / layer skipping)
     let w_true = Tensor::from_f32(&[3.0, 4.0], &[2]);
     let w_false = Tensor::from_f32(&[5.0, 6.0], &[2]);
     let x = Tensor::from_f32(&[1.0, 2.0], &[2]);
@@ -2306,7 +2221,6 @@ fn compiled_cond_and_switch_with_vjp_and_vmap() -> Result<()> {
         )
     });
 
-    // True branch taken: out = 1*3 + 2*4 = 11, dx = [3, 4], dwt = [1, 2], dwf = [0, 0]
     let (v_t, (dx_t, dwt_t, dwf_t)) = run.call((
         Tensor::scalar(1.0),
         x.clone(),
@@ -2318,7 +2232,6 @@ fn compiled_cond_and_switch_with_vjp_and_vmap() -> Result<()> {
     assert_close(&dwt_t.to_vec_f32()?, &[1.0, 2.0], 1e-5);
     assert_close(&dwf_t.to_vec_f32()?, &[0.0, 0.0], 1e-6);
 
-    // False branch taken: out = 2*(1*5 + 2*6) = 34, dx = [10, 12], dwt = [0, 0], dwf = [2, 4]
     let (v_f, (dx_f, dwt_f, dwf_f)) = run.call((
         Tensor::scalar(-1.0),
         x.clone(),
@@ -2330,7 +2243,6 @@ fn compiled_cond_and_switch_with_vjp_and_vmap() -> Result<()> {
     assert_close(&dwt_f.to_vec_f32()?, &[0.0, 0.0], 1e-6);
     assert_close(&dwf_f.to_vec_f32()?, &[2.0, 4.0], 1e-5);
 
-    // Verify stablehlo.if in MLIR
     let mlir = run.mlir(&(Tensor::scalar(1.0), x.clone(), w_true, w_false))?;
     assert!(
         mlir.contains("stablehlo.if"),
@@ -2338,7 +2250,6 @@ fn compiled_cond_and_switch_with_vjp_and_vmap() -> Result<()> {
         mlir
     );
 
-    // 2. 3-way switch (stablehlo.case) forward + VJP
     let sw = jit(|(idx, xi): (Tensor, Tensor)| {
         value_and_grad(
             |t: Tensor| {
@@ -2361,7 +2272,6 @@ fn compiled_cond_and_switch_with_vjp_and_vmap() -> Result<()> {
     assert!((v2.item()? - 50.0).abs() < 1e-5);
     assert_close(&g2.to_vec_f32()?, &[10.0, 10.0], 1e-5);
 
-    // 3. vmap(cond) with per-element predicate automatically lowers to select
     let xs = Tensor::from_f32(&[-2.0, 3.0, -4.0, 5.0], &[4]);
     let vmapped = vmap(
         |elem: Tensor| cond(&elem.gt_scalar(0.0), &elem, |u| &u * 2.0, |u| -&u),
@@ -2375,7 +2285,6 @@ fn compiled_cond_and_switch_with_vjp_and_vmap() -> Result<()> {
 fn forward_mode_jvp_jacfwd_and_hvp() -> Result<()> {
     init_cpu();
 
-    // 1. jvp on nonlinear function f(x) = [x0^2 + sin(x1), x0 * exp(x1)]
     let x = Tensor::from_f32(&[2.0, 0.5], &[2]);
     let v = Tensor::from_f32(&[1.0, -3.0], &[2]);
     let f_vec = |t: Tensor| {
@@ -2394,7 +2303,6 @@ fn forward_mode_jvp_jacfwd_and_hvp() -> Result<()> {
     assert_close(&y.to_vec_f32()?, &expected_y, 1e-5);
     assert_close(&dy.to_vec_f32()?, &expected_dy, 1e-5);
 
-    // 2. jacfwd agrees with reverse-mode jacobian on tall function R^2 -> R^4
     let f_tall = |t: Tensor| {
         let a = t.index(0);
         let b = t.index(1);
@@ -2409,8 +2317,6 @@ fn forward_mode_jvp_jacfwd_and_hvp() -> Result<()> {
     assert_eq!(jf.shape(), vec![4, 2]);
     assert_close(&jf.to_vec_f32()?, &jr.to_vec_f32()?, 1e-4);
 
-    // 3. hvp (forward-over-reverse) matches analytical Hessian * v on f(x) = x0^3 + 2*x0*x1^2 + x1^4
-    // H = [[6*x0, 4*x1], [4*x1, 4*x0 + 12*x1^2]]
     let xh = Tensor::from_f32(&[2.0, 3.0], &[2]);
     let vh = Tensor::from_f32(&[1.0, -2.0], &[2]);
     let hv = hvp(
@@ -2422,11 +2328,9 @@ fn forward_mode_jvp_jacfwd_and_hvp() -> Result<()> {
         &xh,
         &vh,
     );
-    // H(2, 3) = [[12, 12], [12, 8 + 108]] = [[12, 12], [12, 116]]
-    // H @ [1, -2] = [12 - 24, 12 - 232] = [-12, -220]
+
     assert_close(&hv.to_vec_f32()?, &[-12.0, -220.0], 1e-3);
 
-    // 4. hvp works on a multi-leaf #[module] struct (Linear) inside jit!
     manual_seed(3);
     let lin = Linear::new(3, 2);
     let tan_lin = Linear {
@@ -2440,8 +2344,7 @@ fn forward_mode_jvp_jacfwd_and_hvp() -> Result<()> {
     });
     let h_lin = jit_hvp.call((lin, tan_lin.clone()))?;
     assert_eq!(h_lin.w.shape(), vec![3, 2]);
-    // For L(W, b) = sum((X W + b)^2), dY = X v_W + v_b, so:
-    // H_W = 2 X^T dY, H_b = 2 sum_axis(dY, 0).
+
     let dy_ref = bx_ref.matmul(&tan_lin.w) + &tan_lin.b;
     let exp_hw = bx_ref.transpose().matmul(&dy_ref) * 2.0;
     let exp_hb = dy_ref.sum_axis(0) * 2.0;
@@ -2454,7 +2357,6 @@ fn forward_mode_jvp_jacfwd_and_hvp() -> Result<()> {
 fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
     init_cpu();
 
-    // 1. Boolean logical ops on I1
     let a = Tensor::from_bool(&[true, true, false, false], &[4]);
     let b = Tensor::from_bool(&[true, false, true, false], &[4]);
     assert_close(
@@ -2478,7 +2380,6 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
         0.0,
     );
 
-    // 2. sort_axis, argsort_axis, argmax_axis, argmin_axis on 2D tensors
     let m = Tensor::from_f32(&[3.0, 1.0, 2.0, 10.0, 5.0, 20.0], &[2, 3]);
     assert_close(
         &m.sort_axis(1).to_vec_f32()?,
@@ -2503,7 +2404,6 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
         0.0,
     );
 
-    // 3. scatter_set forward + VJP (overwritten base elements get 0 grad)
     let base = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
     let sidx = Tensor::from_i32(&[2, 0], &[2, 1]);
     let supd = Tensor::from_f32(&[10.0, 20.0], &[2, 1]);
@@ -2521,7 +2421,6 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
     assert_close(&dbase.to_vec_f32()?, &[1.0, 2.0, 0.0, 0.0, 5.0, 6.0], 1e-5);
     assert_close(&dupd.to_vec_f32()?, &[3.0, 4.0], 1e-5);
 
-    // 4. segment_sum (2D data + VJP + vmap)
     let seg_data = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[4, 2]);
     let seg_ids = Tensor::from_i32(&[0, 2, 0, -1], &[4]);
     let seg_out = seg_data.segment_sum(&seg_ids, 3);
@@ -2542,7 +2441,6 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
         1e-5,
     );
 
-    // 5. repeat_interleave
     let r_in = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
     assert_close(
         &r_in.repeat_interleave(2, 1).to_vec_f32()?,
@@ -2555,7 +2453,6 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
         1e-6,
     );
 
-    // 6. cumlogsumexp forward + VJP + -inf safety
     let cl_in = Tensor::from_f32(&[0.0, 0.0, 1.0, 2.0, -1.0], &[5]);
     let cl_out = cl_in.cumlogsumexp();
     let mut running = f32::NEG_INFINITY;
@@ -2573,7 +2470,6 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
     assert!(neginf_out[1].is_infinite() && neginf_out[1].is_sign_negative());
     assert!((neginf_out[2] - 2.0).abs() < 1e-5);
 
-    // 7. searchsorted (left and right, out-of-range and duplicates)
     let sorted = Tensor::from_f32(&[1.0, 2.0, 2.0, 4.0], &[4]);
     let queries = Tensor::from_f32(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], &[2, 3]);
     let left_idx = sorted.searchsorted(&queries, false);
@@ -2590,7 +2486,6 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
         0.0,
     );
 
-    // 8. Fixed-size unique inside jit
     let u_fn = jit(|x: Tensor| x.unique(4, -1.0));
     let u_out = u_fn.call(Tensor::from_i32(&[3, 1, 2, 1, 3], &[5]))?;
     assert_close(&u_out.to_f32().to_vec_f32()?, &[1.0, 2.0, 3.0, -1.0], 0.0);
@@ -2601,7 +2496,6 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
 fn precision_controls_einsum_in_adamw_mask_and_wsd() -> Result<()> {
     init_cpu();
 
-    // 1. einsum_in with BF16 -> F32 and I8 -> I32 accumulation
     let a = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).to_bf16();
     let b = Tensor::from_f32(&[5.0, 6.0, 7.0, 8.0], &[2, 2]).to_bf16();
     let c = einsum_in("ij,jk->ik", &[&a, &b], Dtype::F32);
@@ -2617,7 +2511,6 @@ fn precision_controls_einsum_in_adamw_mask_and_wsd() -> Result<()> {
         0.0,
     );
 
-    // 2. Precision::Highest emits precision = [HIGHEST, HIGHEST] on dot_general and conv (fwd + bwd)
     let f_dot = jit(|(x, w): (Tensor, Tensor)| {
         with_precision(Precision::Highest, || {
             value_and_grad(|p| x.matmul(&p).sum(), &w)
@@ -2652,7 +2545,6 @@ fn precision_controls_einsum_in_adamw_mask_and_wsd() -> Result<()> {
     assert!((cv.item()? - 32.0).abs() < 1e-4);
     assert_close(&ck.to_vec_f32()?, &[4.0; 8], 1e-4);
 
-    // 3. AdamW per-parameter weight decay mask (no_decay_1d skips bias while decaying w)
     let mut lin = Linear {
         w: Tensor::ones(&[2, 2]),
         b: Tensor::ones(&[2]),
@@ -2665,11 +2557,10 @@ fn precision_controls_einsum_in_adamw_mask_and_wsd() -> Result<()> {
     });
     (lin, opt) = step.call((lin, opt, zero_grads))?;
     let _ = opt;
-    // With zero grads, w decays by lr * wd = 0.05 -> 0.95, while 1D bias b stays 1.0.
+
     assert_close(&lin.w.to_vec_f32()?, &[0.95; 4], 1e-5);
     assert_close(&lin.b.to_vec_f32()?, &[1.0, 1.0], 1e-5);
 
-    // 4. optim::wsd_schedule (warmup -> stable -> linear decay)
     assert!((optim::wsd_schedule(1.0, 0, 4, 20, 4, 0.1) - 0.25).abs() < 1e-9);
     assert!((optim::wsd_schedule(1.0, 3, 4, 20, 4, 0.1) - 1.0).abs() < 1e-9);
     assert!((optim::wsd_schedule(1.0, 10, 4, 20, 4, 0.1) - 1.0).abs() < 1e-9);
@@ -2724,7 +2615,6 @@ fn dynamic_kv_cache_fixed_shape_jit_donation_and_gqa() -> Result<()> {
 fn ffi_custom_call_and_flash_attention() {
     let eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
 
-    // 1) Verify real XLA FFI custom kernel registration and zero-copy execution via PJRT_FFI_Extension.
     unsafe extern "C" fn scale_plus_one_f32(
         frame: *mut jacobi::XlaFfiCallFrame,
     ) -> *mut std::ffi::c_void {
@@ -2752,7 +2642,6 @@ fn ffi_custom_call_and_flash_attention() {
         register_ffi_handler("jacobi_test_scale_plus_one", scale_plus_one_f32)
             .expect("register_ffi_handler");
 
-        // Forward + custom backward via ffi_call_with_vjp inside jit + value_and_grad!
         let f = jit(|x: Tensor| {
             let (loss, g) = value_and_grad(
                 |v: Tensor| {
@@ -2784,12 +2673,11 @@ fn ffi_custom_call_and_flash_attention() {
 
         let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[4]);
         let (loss, g) = f.call(x).expect("ffi execution");
-        // sum(3*x + 1) = (4 + 7 + 10 + 13) = 34.0; grad = [3, 3, 3, 3]
+
         assert!((loss.item_f32().unwrap() - 34.0).abs() < 1e-4);
         assert_eq!(g.to_vec_f32().unwrap(), vec![3.0, 3.0, 3.0, 3.0]);
     }
 
-    // 2) Verify __cudnn$fmha MLIR emission.
     let fmha_jit = jit(|(q, k, v): (Tensor, Tensor, Tensor)| {
         nn::cudnn_fmha_custom_call(&q, &k, &v, true, 0.25)
     });
@@ -2800,7 +2688,6 @@ fn ffi_custom_call_and_flash_attention() {
             Tensor::spec(&[1, 2, 4, 16], Dtype::F16),
         ))
         .unwrap_or_else(|e| {
-            // CPU backend won't have a __cudnn$fmha kernel at compile time; verify MLIR via trace_export_mlir!
             assert!(
                 e.to_string().contains("__cudnn$fmha") || e.to_string().contains("CustomCall"),
                 "unexpected error: {e}"
@@ -2818,7 +2705,6 @@ fn ffi_custom_call_and_flash_attention() {
         });
     assert!(fmha_mlir.contains("__cudnn$fmha"), "{fmha_mlir}");
 
-    // 3) Verify nn::flash_attention (causal + GQA) and nn::flash_attention_varlen numerical parity + VJP.
     manual_seed(77);
     let q = Tensor::randn(&[2, 4, 5, 8]);
     let k = Tensor::randn(&[2, 2, 5, 8]);
@@ -2838,7 +2724,6 @@ fn ffi_custom_call_and_flash_attention() {
         );
     }
 
-    // Variable-length attention: batch 0 has valid len 3, batch 1 has valid len 5.
     let q_lens = Tensor::from_i32(&[3, 5], &[2]);
     let kv_lens = Tensor::from_i32(&[3, 5], &[2]);
     let (vl_out, vl_grad) = eval(|| {
@@ -2853,7 +2738,7 @@ fn ffi_custom_call_and_flash_attention() {
     })
     .expect("varlen flash_attention");
     let vl_vals = vl_out.to_vec_f32().unwrap();
-    // Padded query positions (pos 3 and 4 of batch 0) must be exact 0.0!
+
     for h in 0..4 {
         for pos in 3..5 {
             for d in 0..8 {
@@ -2872,7 +2757,6 @@ fn ffi_custom_call_and_flash_attention() {
 fn debugging_nans_print_and_memory_stats() {
     let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
 
-    // 1) debug_nans catches NaN and Inf inside jit, eval, and eager ops, and passes finite outputs.
     assert!(!debug_nans_enabled());
     let div_jit = jit(|(a, b): (Tensor, Tensor)| &a / &b);
     let ok = with_debug_nans(true, || {
@@ -2901,14 +2785,12 @@ fn debugging_nans_print_and_memory_stats() {
     .expect_err("Inf must trigger debug_nans error");
     assert!(inf_err.to_string().contains("Inf"), "{inf_err}");
 
-    // Eager NaN detection
     let eager_nan = with_debug_nans(true, || {
         let z = Tensor::from_f32(&[0.0], &[1]);
         (&z / &z).check()
     });
     assert!(eager_nan.is_err());
 
-    // 2) debug_print works eagerly, inside jit, AND inside grad without breaking autodiff.
     let (res, lines) = with_debug_print_capture(|| {
         let eager_t = Tensor::from_f32(&[10.0, 20.0], &[2]);
         debug_print("eager_val", &eager_t);
@@ -2935,7 +2817,6 @@ fn debugging_nans_print_and_memory_stats() {
     assert!(lines[1].contains("squared") && lines[1].contains("4.0") && lines[1].contains("9.0"));
     assert!(lines[2].contains("grad_val") && lines[2].contains("4.0") && lines[2].contains("6.0"));
 
-    // 3) PJRT_Device_MemoryStats returns either valid MemoryStats or a clean UNIMPLEMENTED error on CPU.
     match memory_stats() {
         Ok(st) => {
             assert_eq!(st.device_index, 0);
@@ -2959,7 +2840,6 @@ fn debugging_nans_print_and_memory_stats() {
 fn rich_error_traces_pinpoint_caller_location() {
     let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
 
-    // Eager matmul mismatch reports the exact user call site (file + line)
     let a = Tensor::zeros(&[2, 3]);
     let b = Tensor::zeros(&[4, 5]);
     let err = a.matmul(&b).check().expect_err("matmul mismatch");
@@ -2969,7 +2849,6 @@ fn rich_error_traces_pinpoint_caller_location() {
         "missing file trace: {msg}"
     );
 
-    // Inside jit, operator + shape mismatch also preserves the exact call site
     let bad = jit(|(x, y): (Tensor, Tensor)| &x + &y);
     let jerr = bad
         .call((Tensor::zeros(&[2, 3]), Tensor::zeros(&[2, 4])))
@@ -2980,7 +2859,6 @@ fn rich_error_traces_pinpoint_caller_location() {
         "missing jit file trace: {jmsg}"
     );
 
-    // Reshape mismatch points directly to caller line
     let rerr = a.reshape(&[5, 5]).check().expect_err("reshape mismatch");
     assert!(rerr.to_string().contains("tests/framework.rs:"));
 }
@@ -2993,7 +2871,6 @@ fn lazy_eager_fusion_batches_ops_into_one_xla_call() {
     let a = Tensor::from_f32(&[1.0, -2.0, 3.0, 4.0], &[2, 2]);
     let b = Tensor::from_f32(&[0.5, 1.5, -1.0, 2.0], &[2, 2]);
 
-    // A multi-op eager chain with shared intermediates flushes in ONE fused XLA call!
     let before = jacobi::lazy_flush_count();
     let h = (&a * 2.0 + &b).relu();
     let y = (&h * &a).sin().sum();
@@ -3010,19 +2887,16 @@ fn lazy_eager_fusion_batches_ops_into_one_xla_call() {
         before + 1,
         "entire eager chain should flush in exactly 1 XLA execution"
     );
-    // z was realized in the same fused flush, so reading it causes ZERO extra XLA calls!
+
     let zv = z.item_f32().expect("z item");
     assert_eq!(jacobi::lazy_flush_count(), before + 1);
 
-    // Verify exact math against manual values:
-    // a*2+b = [2.5, -2.5, 5.0, 10.0], relu = [2.5, 0.0, 5.0, 10.0]
     let expected_z = (2.5 + 0.0 + 5.0 + 10.0) / 4.0;
     let expected_y =
         (2.5f32 * 1.0).sin() + 0.0f32.sin() + (5.0f32 * 3.0).sin() + (10.0f32 * 4.0).sin();
     assert!((zv - expected_z).abs() < 1e-5, "{zv} vs {expected_z}");
     assert!((yv - expected_y).abs() < 1e-4, "{yv} vs {expected_y}");
 
-    // Passing a pending lazy tensor directly into jit auto-materializes cleanly.
     let pending = &a + &b;
     let f = jit(|t: Tensor| (&t * 3.0).sum());
     let out = f.call(pending).expect("jit on lazy tensor");
@@ -3035,7 +2909,6 @@ fn sequential_layer_and_residual_training() {
     let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
     manual_seed(123);
 
-    // Build a PyTorch/Flax-style Sequential MLP with a nested residual block and activations
     let mut net = Sequential::new()
         .add(Linear::new(4, 16))
         .add_fn(|x| x.gelu())
@@ -3081,7 +2954,6 @@ fn sequential_layer_and_residual_training() {
         "Sequential loss did not decrease: {first_loss} -> {last_loss}"
     );
 
-    // Verify safetensors save/load round-trip on Sequential
     let tmp = std::env::temp_dir().join(format!("jacobi_seq_{}.safetensors", std::process::id()));
     net.save(&tmp).expect("save sequential");
     let reloaded = net.zeros_like().load(&tmp).expect("load sequential");
@@ -3098,7 +2970,6 @@ fn sequential_layer_and_residual_training() {
 fn max_min_tie_gradients_vjp_and_jvp() -> Result<()> {
     init_cpu();
 
-    // Reduce max/min split gradients equally across tied extrema (matching JAX/PyTorch)
     let x = Tensor::from_f32(&[2.0, 2.0, 1.0], &[3]);
     let g_max = grad(|t: Tensor| t.max(), &x).to_vec_f32()?;
     assert_close(&g_max, &[0.5, 0.5, 0.0], 1e-6);
@@ -3111,7 +2982,6 @@ fn max_min_tie_gradients_vjp_and_jvp() -> Result<()> {
     let g_min = grad(|t: Tensor| t.min(), &xmin).to_vec_f32()?;
     assert_close(&g_min, &[0.5, 0.0, 0.5], 1e-6);
 
-    // Elementwise maximum/minimum split ties symmetrically 0.5 / 0.5
     let a = Tensor::from_f32(&[2.0, 3.0, 1.0], &[3]);
     let b = Tensor::from_f32(&[2.0, 1.0, 4.0], &[3]);
     let (da_max, db_max) = grad(
@@ -3128,7 +2998,6 @@ fn max_min_tie_gradients_vjp_and_jvp() -> Result<()> {
     assert_close(&da_min.to_vec_f32()?, &[0.5, 0.0, 1.0], 1e-6);
     assert_close(&db_min.to_vec_f32()?, &[0.5, 1.0, 0.0], 1e-6);
 
-    // JVP matches the exact same tie-splitting adjoint
     let tx = Tensor::from_f32(&[1.0, 0.0, 7.0], &[3]);
     let (y_rmax, dy_rmax) = jvp(|t: Tensor| t.max(), &x, &tx);
     assert!((y_rmax.item_f32()? - 2.0).abs() < 1e-6);
@@ -3166,7 +3035,6 @@ fn jit_cache_key_respects_precision_autocast_and_engine() -> Result<()> {
         "BF16 autocast must not reuse f32 cache entry: {mlir_bf16}"
     );
 
-    // Switching Engine instances must compile/run on the new engine, not reuse old engine's entry.
     let e1 = jacobi::Engine::with_config(
         jacobi::EngineConfig::default()
             .backend(Backend::Cpu)
@@ -3198,7 +3066,6 @@ fn jit_cache_key_respects_precision_autocast_and_engine() -> Result<()> {
 
 #[test]
 fn bounded_exec_cache_and_disk_cache_eviction() -> Result<()> {
-    // 1. Bounded in-memory LRU cache evicts least-recently-used executables.
     let eng = jacobi::Engine::with_config(
         jacobi::EngineConfig::default()
             .backend(Backend::Cpu)
@@ -3218,21 +3085,18 @@ fn bounded_exec_cache_and_disk_cache_eviction() -> Result<()> {
     assert_eq!(eng.exec_cache_len(), 3);
     assert_eq!(eng.compile_count(), 3);
 
-    // Touch mlirs[0] so mlirs[1] becomes the LRU entry, then insert mlirs[3].
     eng.compile(&mlirs[0])?;
     assert_eq!(eng.compile_count(), 3, "cache hit must not recompile");
     eng.compile(&mlirs[3])?;
     assert_eq!(eng.exec_cache_len(), 3, "cache must stay bounded at 3");
     assert_eq!(eng.compile_count(), 4);
 
-    // mlirs[0] must still be cached; mlirs[1] was evicted so recompiles.
     eng.compile(&mlirs[0])?;
     assert_eq!(eng.compile_count(), 4, "MRU entry must remain cached");
     eng.compile(&mlirs[1])?;
     assert_eq!(eng.compile_count(), 5, "evicted LRU entry must recompile");
     assert_eq!(eng.exec_cache_len(), 3);
 
-    // 2. Bounded disk cache evicts oldest .exec/.mlir pairs when exceeding cap.
     let tmp_dir =
         std::env::temp_dir().join(format!("jacobi_disk_cache_evict_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3263,16 +3127,13 @@ fn bounded_exec_cache_and_disk_cache_eviction() -> Result<()> {
 fn rng_state_preserved_across_failed_execution() -> Result<()> {
     init_cpu();
 
-    // Baseline sequence with seed 777
     manual_seed(777);
     let r0_ref = Tensor::rand(&[4]).to_vec_f32()?;
     let r1_ref = Tensor::rand(&[4]).to_vec_f32()?;
 
-    // Seed 0 reference (to prove we did NOT accidentally reset to [0, 0])
     manual_seed(0);
     let zero_draw = Tensor::rand(&[4]).to_vec_f32()?;
 
-    // Repeat with a failing traced/eager op in between r0 and r1
     manual_seed(777);
     let r0 = Tensor::rand(&[4]).to_vec_f32()?;
     assert_close(&r0, &r0_ref, 1e-7);
@@ -3291,8 +3152,6 @@ fn rng_state_preserved_across_failed_execution() -> Result<()> {
 
 #[test]
 fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()> {
-    // 1. Varying Rust f64 scalars (e.g. learning rate schedule) must NOT recompile on every step
-    //    and must NOT write transient micro-graphs to the on-disk cache.
     let tmp_disk = std::env::temp_dir().join(format!("jacobi_lazy_no_disk_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_disk);
     let eng1 = jacobi::Engine::with_config(
@@ -3332,7 +3191,6 @@ fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()>
         "lazy-eager flushes must stay ephemeral and never write to disk cache"
     );
 
-    // 2. Exceeding the 128-node auto-flush cap in a loop that never reads intermediate values.
     sync();
     let flushes_before = jacobi::lazy_flush_count();
     let mut acc = Tensor::from_f32(&[1.0, 2.0], &[2]);
@@ -3345,7 +3203,6 @@ fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()>
     );
     assert_close(&acc.to_vec_f32()?, &[161.0, 162.0], 1e-4);
 
-    // 3. Rollback after a failing op leaves previously queued lazy tensors completely intact.
     sync();
     let base = Tensor::from_f32(&[2.0, 3.0, 4.0, 5.0], &[2, 2]);
     let good = &base * 3.0 + 1.0;
@@ -3353,7 +3210,6 @@ fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()>
     assert!(bad.check().is_err(), "bad matmul must report an error");
     assert_close(&good.to_vec_f32()?, &[7.0, 10.0, 13.0, 16.0], 1e-5);
 
-    // 4. Lazy eager RNG is reproducible and survives a rolled-back error cleanly.
     manual_seed(99);
     let r_a = Tensor::rand(&[4]) * 2.0;
     let r_err = r_a.matmul(&Tensor::zeros(&[7, 7]));
@@ -3368,7 +3224,6 @@ fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()>
     assert_close(&a_vals, &r_a_ref, 1e-6);
     assert_close(&b_vals, &r_b_ref, 1e-6);
 
-    // 5. Switching engines flushes pending lazy tensors on the previous engine cleanly.
     let eng2 = jacobi::Engine::with_config(
         jacobi::EngineConfig::default()
             .backend(Backend::Cpu)
@@ -3394,7 +3249,6 @@ fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()>
 fn nd_take_one_hot_and_nested_for_loop_vjp() -> Result<()> {
     init_cpu();
 
-    // 1. N-D `take` (2D [B, T] indices into [V, H] table) + VJP gradient
     let table = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[4, 2]);
     let idx_2d = Tensor::from_i32(&[0, 2, 3, 2, 1, 0], &[2, 3]);
     let gathered = table.take(&idx_2d);
@@ -3411,22 +3265,17 @@ fn nd_take_one_hot_and_nested_for_loop_vjp() -> Result<()> {
         1e-6,
     );
 
-    // 2. N-D `one_hot` (2D [S, K] top-k indices -> [S, K, E])
     let top_idx = Tensor::from_i32(&[0, 3, 2, 1], &[2, 2]);
     let oh = top_idx.one_hot(4);
     assert_eq!(oh.shape(), vec![2, 2, 4]);
     assert_close(
         &oh.to_vec_f32()?,
         &[
-            1.0, 0.0, 0.0, 0.0, // (0, 0) -> 0
-            0.0, 0.0, 0.0, 1.0, // (0, 1) -> 3
-            0.0, 0.0, 1.0, 0.0, // (1, 0) -> 2
-            0.0, 1.0, 0.0, 0.0, // (1, 1) -> 1
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
         ],
         1e-6,
     );
 
-    // 3. Nested `for_loop` inside `for_loop` inside `grad` (looped-core transformer pattern)
     let w = Tensor::from_f32(&[1.1, 0.9, 1.2, 0.8], &[2, 2]);
     let x0 = Tensor::from_f32(&[1.0, -0.5], &[2]);
     let (y, dw) = value_and_grad(
@@ -3464,7 +3313,6 @@ fn efficient_grad_and_low_rank_adamw() -> Result<()> {
     init_cpu();
     manual_seed(11);
 
-    // 1. Exact recovery of a rank-4 matrix gradient using rank-8 efficient_grad.
     let u = randn(&[64, 4]);
     let v = randn(&[4, 96]);
     let target_g = u.matmul(&v);
@@ -3482,7 +3330,6 @@ fn efficient_grad_and_low_rank_adamw() -> Result<()> {
         "low-rank recovery relative error too large: {err}"
     );
 
-    // 2. Subspace accumulation preserves sum of two gradients in low-rank form.
     let eg2 = eg.add_in_subspace(&eg);
     let rec2 = eg2.to_dense(&w0);
     let doubled = &target_g * 2.0;
@@ -3490,7 +3337,6 @@ fn efficient_grad_and_low_rank_adamw() -> Result<()> {
         / doubled.powf(2.0).sum().sqrt().item()?;
     assert!(err2 < 1e-3, "subspace accumulation error too large: {err2}");
 
-    // 3. Full jit + for_loop training with EfficientAdamW (factorized + subspace variance).
     let x = Tensor::linspace(-std::f64::consts::PI, std::f64::consts::PI, 128).reshape(&[128, 1]);
     let y = x.sin();
     let model0 = (Linear::new(1, 64), Linear::new(64, 64), Linear::new(64, 1));
@@ -3539,7 +3385,6 @@ fn efficient_grad_and_low_rank_adamw() -> Result<()> {
         );
     }
 
-    // 4. Non-multiple-of-32 large GEMM parity (exercises SME2 edge tiles on Apple Silicon).
     let a = randn(&[131, 137]);
     let b = randn(&[137, 139]);
     let c = a.matmul(&b);
@@ -3557,7 +3402,6 @@ fn efficient_grad_and_low_rank_adamw() -> Result<()> {
 fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
     init_cpu();
 
-    // 1. Axis stats, norm_axis, log2, log10, logaddexp, full_like, rand_uniform, meshgrid
     let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 6.0, 8.0], &[2, 3]);
     assert_close(&x.var_axis(1).to_vec_f32()?, &[2.0 / 3.0, 8.0 / 3.0], 1e-5);
     assert_close(
@@ -3602,7 +3446,6 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
         1e-6,
     );
 
-    // 2. dot, outer, cross, kron, trace
     let a = Tensor::from_f32(&[1.0, 2.0, 3.0], &[3]);
     let b = Tensor::from_f32(&[4.0, 5.0, 6.0], &[3]);
     assert!((a.dot(&b).item()? - 32.0).abs() < 1e-5);
@@ -3633,7 +3476,6 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
             < 1e-5
     );
 
-    // 3. qr, inv, det (including negative determinant & differentiability)
     let m = Tensor::from_f32(&[1.0, 2.0, 3.0, 0.0, 1.0, 4.0, 5.0, 6.0, 0.0], &[3, 3]);
     let (q, r) = m.qr();
     assert_eq!(q.shape(), vec![3, 3]);
@@ -3650,20 +3492,18 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
         &Tensor::eye(3).to_vec_f32()?,
         1e-4,
     );
-    // det([[1,2,3],[0,1,4],[5,6,0]]) = 1*(0-24) - 2*(0-20) + 3*(0-5) = -24 + 40 - 15 = 1.0
+
     assert!((m.det().item()? - 1.0).abs() < 1e-4);
-    // Negative determinant: det([[0, 2], [3, 0]]) = -6.0
+
     let neg_m = Tensor::from_f32(&[0.0, 2.0, 3.0, 0.0], &[2, 2]);
     assert!((neg_m.det().item()? + 6.0).abs() < 1e-4);
 
-    // Tall QR (4 x 2)
     let tall = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 9.0], &[4, 2]);
     let (qt, rt) = tall.qr();
     assert_eq!(qt.shape(), vec![4, 2]);
     assert_eq!(rt.shape(), vec![2, 2]);
     assert_close(&qt.matmul(&rt).to_vec_f32()?, &tall.to_vec_f32()?, 1e-4);
 
-    // 4. eigh (symmetric eigendecomposition via cyclic Jacobi)
     let sym = Tensor::from_f32(&[4.0, 1.0, 1.0, 1.0, 3.0, 0.5, 1.0, 0.5, 2.0], &[3, 3]);
     let (w, v) = sym.eigh();
     let recon = v.matmul(&w.diag()).matmul(&v.transpose());
@@ -3671,7 +3511,6 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
     let wv = w.to_vec_f32()?;
     assert!(wv[0] <= wv[1] && wv[1] <= wv[2]);
 
-    // 5. svd (tall 4x2 and wide 2x4)
     let (ut, st, vtt) = tall.svd();
     assert_eq!(ut.shape(), vec![4, 2]);
     assert_eq!(st.shape(), vec![2]);
@@ -3692,7 +3531,6 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
         1e-4,
     );
 
-    // 6. Figure::bar SVG rendering
     let svg = jacobi::io::plot::Figure::new()
         .title("Bar test")
         .bar(
@@ -3703,7 +3541,6 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
         .render_svg()?;
     assert!(svg.contains("<rect") && svg.contains("counts"));
 
-    // 7. sign, trig/hyperbolic, allclose, pinv, matrix_rank, hessian, integer/bool host reads
     let sgn = Tensor::from_f32(&[-3.0, 0.0, 5.0], &[3]).sign();
     assert_close(&sgn.to_vec_f32()?, &[-1.0, 0.0, 1.0], 1e-6);
     let ang = Tensor::from_f32(&[-0.5, 0.0, 0.5], &[3]);
@@ -3740,13 +3577,11 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
     assert_eq!(Tensor::scalar_i32(7).item_i32()?, 7);
     assert_eq!(Tensor::scalar_i64(9).item_i64()?, 9);
 
-    // 8. Batched 2D sample_top_k / sample_top_p
     manual_seed(42);
     let batch_logits = Tensor::randn(&[5, 10]);
     assert_eq!(sample_top_k(&batch_logits, 3, 1.0).shape(), vec![5]);
     assert_eq!(sample_top_p(&batch_logits, 0.8, 1.0).shape(), vec![5]);
 
-    // 9. custom_vjp inside checkpointed scan inside grad (SNN surrogate-gradient BPTT)
     let xs = Tensor::ones(&[4, 2]);
     let w_snn = Tensor::from_f32(&[0.5, -0.3], &[2]);
     let g_snn = grad(

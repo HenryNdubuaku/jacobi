@@ -182,7 +182,6 @@ fn tensor_json(t: &HostTensor) -> String {
     rec(&t.to_vec_f64(), t.shape(), t.dtype() == Dtype::F32)
 }
 
-/// Pre-compiled StableHLO `.mlir` runner holding device-resident weights with zero per-call copies.
 pub struct MlirRunner {
     engine: Engine,
     executable: Rc<LoadedExecutable>,
@@ -192,7 +191,6 @@ pub struct MlirRunner {
 }
 
 impl MlirRunner {
-    /// Compile a standalone `.mlir` file (with baked weights) onto the active PJRT backend.
     pub fn load_standalone(mlir_path: impl AsRef<Path>) -> Result<Self> {
         let engine = crate::runtime::default_engine()?;
         let path_str = mlir_path.as_ref().to_string_lossy();
@@ -208,8 +206,6 @@ impl MlirRunner {
         })
     }
 
-    /// Compile a graph-only `.mlir` file (exported via [`crate::io::export::export_mlir_with_weights`])
-    /// and upload its `.safetensors` weights onto device memory once.
     pub fn load_with_weights(
         mlir_path: impl AsRef<Path>,
         safetensors_path: impl AsRef<Path>,
@@ -249,7 +245,6 @@ impl MlirRunner {
         })
     }
 
-    /// Run one inference pass on `feeds`, reusing GPU/CPU-resident weights with zero copies.
     pub fn run(&self, feeds: &[HostTensor]) -> Result<Vec<HostTensor>> {
         if feeds.len() != self.user_inputs.len() {
             return Err(Error::msg(format!(
@@ -327,8 +322,6 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) {
     );
 }
 
-/// Default bind host for [`serve_mlir`] and [`serve_mlir_with_weights`] (loopback only).
-/// Override via `JACOBI_SERVE_HOST` or by calling [`serve_mlir_on`] / [`serve_mlir_with_weights_on`].
 pub const DEFAULT_SERVE_HOST: &str = "127.0.0.1";
 
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -437,27 +430,17 @@ fn serve_runner(label: &str, runner: MlirRunner, host: &str, port: u16) -> Resul
     Ok(())
 }
 
-/// Serve a standalone `.mlir` StableHLO model over HTTP JSON (`GET /`, `GET /health`, `POST /predict`).
-///
-/// Binds to `127.0.0.1` by default (set `JACOBI_SERVE_HOST` or use [`serve_mlir_on`] to expose
-/// on another interface).
 pub fn serve_mlir(path: impl AsRef<Path>, port: u16) -> Result<()> {
     let host = default_serve_host();
     serve_mlir_on(path, &host, port)
 }
 
-/// Serve a standalone `.mlir` StableHLO model on an explicit bind `host` and `port`.
 pub fn serve_mlir_on(path: impl AsRef<Path>, host: &str, port: u16) -> Result<()> {
     let path_str = path.as_ref().to_string_lossy().into_owned();
     let runner = MlirRunner::load_standalone(path.as_ref())?;
     serve_runner(&path_str, runner, host, port)
 }
 
-/// Serve a graph-only `.mlir` model paired with binary `.safetensors` weights loaded once onto
-/// device memory (`GET /`, `GET /health`, `POST /predict`).
-///
-/// Binds to `127.0.0.1` by default (set `JACOBI_SERVE_HOST` or use [`serve_mlir_with_weights_on`]
-/// to expose on another interface).
 pub fn serve_mlir_with_weights(
     mlir_path: impl AsRef<Path>,
     safetensors_path: impl AsRef<Path>,
@@ -467,7 +450,6 @@ pub fn serve_mlir_with_weights(
     serve_mlir_with_weights_on(mlir_path, safetensors_path, &host, port)
 }
 
-/// Serve a graph-only `.mlir` model paired with `.safetensors` weights on an explicit bind `host` and `port`.
 pub fn serve_mlir_with_weights_on(
     mlir_path: impl AsRef<Path>,
     safetensors_path: impl AsRef<Path>,

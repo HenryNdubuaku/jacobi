@@ -1,9 +1,3 @@
-//! Experiment: `efficient_grad()` + `EfficientAdamW` (low-rank factorized gradients, mean, and
-//! variance) vs full-rank `grad()` + `AdamW` across a deep MLP and a 4-layer Transformer LM.
-//!
-//! Run with:
-//!   cargo run --release --example efficient_grad
-
 use std::time::Instant;
 
 use jacobi::nn::{Linear, RmsNorm};
@@ -169,7 +163,6 @@ fn run_mlp_experiment() -> Result<()> {
         "Method", "Grad MB", "Opt MB", "RAM Saved", "Final Loss", "Time"
     );
 
-    // 1. Baseline: full-rank grad + AdamW
     {
         manual_seed(42);
         let model = DeepMlp::new(hidden);
@@ -193,7 +186,6 @@ fn run_mlp_experiment() -> Result<()> {
         );
     }
 
-    // 2. Low-rank efficient_grad + EfficientAdamW across ranks & variance modes
     for &(rank, sub_var) in &[
         (128, false),
         (64, false),
@@ -250,7 +242,6 @@ fn run_transformer_experiment() -> Result<()> {
     let steps = 40;
     let lr = 2e-3;
 
-    // Synthetic structured sequence pattern (copy + modular arithmetic) so the LM actually learns!
     let mut tok_in = vec![0i32; batch * seq];
     let mut tok_tgt = vec![0i32; batch * seq];
     for b in 0..batch {
@@ -291,7 +282,6 @@ fn run_transformer_experiment() -> Result<()> {
         "Method", "Grad MB", "Opt MB", "RAM Saved", "Final Loss", "Time"
     );
 
-    // 1. Baseline full-rank AdamW
     {
         manual_seed(7);
         let model = MiniTransformer::new(vocab, d, d_ff, n_layers);
@@ -318,7 +308,6 @@ fn run_transformer_experiment() -> Result<()> {
         );
     }
 
-    // 2. Low-rank efficient_grad + EfficientAdamW
     for &(rank, sub_var) in &[
         (128, false),
         (64, false),

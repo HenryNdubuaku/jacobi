@@ -57,8 +57,6 @@ fn to_st_dtype(dt: Dtype) -> Result<StDtype> {
     }
 }
 
-/// Deserialize all tensors from raw `.safetensors` bytes (including memory-mapped slices)
-/// directly onto the active PJRT device without intermediate heap copies.
 pub fn load_bytes(bytes: &[u8]) -> Result<BTreeMap<String, Tensor>> {
     let st = SafeTensors::deserialize(bytes)
         .map_err(|e| Error::msg(format!("invalid safetensors file: {}", e)))?;
@@ -71,28 +69,22 @@ pub fn load_bytes(bytes: &[u8]) -> Result<BTreeMap<String, Tensor>> {
     Ok(out)
 }
 
-/// Read the `__metadata__` string map from raw `.safetensors` bytes without loading tensors.
 pub fn read_metadata_bytes(bytes: &[u8]) -> Result<HashMap<String, String>> {
     let (_, meta) = SafeTensors::read_metadata(bytes)
         .map_err(|e| Error::msg(format!("invalid safetensors header: {}", e)))?;
     Ok(meta.metadata().clone().unwrap_or_default())
 }
 
-/// Read the `__metadata__` string map from a `.safetensors` file without loading tensors.
 pub fn read_metadata(path: impl AsRef<Path>) -> Result<HashMap<String, String>> {
     let mapped = MmapFile::open(path.as_ref())?;
     read_metadata_bytes(&mapped)
 }
 
-/// Memory-map a `.safetensors` file and stream its tensors directly onto device memory
-/// (suitable for multi-GB checkpoints without duplicating the file on the Rust heap).
 pub fn load_map(path: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor>> {
     let mapped = MmapFile::open(path.as_ref())?;
     load_bytes(&mapped)
 }
 
-/// Load a sharded Hugging Face safetensors checkpoint from its `model.safetensors.index.json` file
-/// using memory-mapped shard loading.
 pub fn load_sharded(index_path: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor>> {
     let index_path = index_path.as_ref();
     let dir = index_path.parent().unwrap_or_else(|| Path::new("."));
@@ -117,7 +109,6 @@ pub fn load_sharded(index_path: impl AsRef<Path>) -> Result<BTreeMap<String, Ten
     Ok(out)
 }
 
-/// Load weights from a map of named tensors into any [`Module`] matching `template`'s field names.
 pub fn load_from_map<M: Module>(template: &M, map: &BTreeMap<String, Tensor>) -> Result<M> {
     let named = named_leaves(template);
     let mut loaded = Vec::with_capacity(named.len());
@@ -141,21 +132,15 @@ pub fn load_from_map<M: Module>(template: &M, map: &BTreeMap<String, Tensor>) ->
     unflatten(template, &loaded)
 }
 
-/// Load weights from a memory-mapped `.safetensors` file directly into any [`Module`] matching
-/// `template`'s field names.
 pub fn load_into<M: Module>(template: &M, path: impl AsRef<Path>) -> Result<M> {
     let map = load_map(path)?;
     load_from_map(template, &map)
 }
 
-/// Save any [`Module`] (preserving native `BF16`, `F16`, `FP8`, `I16`, `I8`, `F32`, etc. dtypes)
-/// to `.safetensors`.
 pub fn save<M: Module>(tree: &M, path: impl AsRef<Path>) -> Result<()> {
     save_impl(tree, None, path.as_ref())
 }
 
-/// Save any [`Module`] to `.safetensors` with a custom `__metadata__` header map
-/// (e.g. step count, model config JSON, or framework version).
 pub fn save_with_metadata<M: Module>(
     tree: &M,
     metadata: HashMap<String, String>,
@@ -196,12 +181,10 @@ fn save_impl<M: Module>(
     Ok(())
 }
 
-/// Save an arbitrary `BTreeMap<String, Tensor>` to `.safetensors` (preserving native dtypes).
 pub fn save_map(tensors: &BTreeMap<String, Tensor>, path: impl AsRef<Path>) -> Result<()> {
     save_map_with_metadata(tensors, None, path)
 }
 
-/// Save an arbitrary `BTreeMap<String, Tensor>` to `.safetensors` with optional `__metadata__`.
 pub fn save_map_with_metadata(
     tensors: &BTreeMap<String, Tensor>,
     metadata: Option<HashMap<String, String>>,
@@ -230,19 +213,11 @@ pub fn save_map_with_metadata(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Scoped lazy memory-mapped WeightLoader (Candle VarBuilder-style)
-// ---------------------------------------------------------------------------
-
 struct WeightSource {
     shards: Vec<MmapFile>,
     index: BTreeMap<String, usize>,
 }
 
-/// Lazy, memory-mapped scoped weight loader for single or sharded `.safetensors` checkpoints.
-///
-/// Mirrors Candle's `VarBuilder` prefix navigation (`.pp("model.layers").pp(0)`) while streaming
-/// only requested tensors directly onto the active PJRT device.
 #[derive(Clone)]
 pub struct WeightLoader {
     source: Rc<WeightSource>,
@@ -261,12 +236,10 @@ impl fmt::Debug for WeightLoader {
 }
 
 impl WeightLoader {
-    /// Open a single `.safetensors` file lazily via memory mapping.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_files(&[path.as_ref().to_path_buf()])
     }
 
-    /// Open a list of `.safetensors` shard files lazily via memory mapping.
     pub fn from_files(paths: &[PathBuf]) -> Result<Self> {
         let mut shards = Vec::with_capacity(paths.len());
         let mut index = BTreeMap::new();
@@ -291,7 +264,6 @@ impl WeightLoader {
         })
     }
 
-    /// Open a sharded Hugging Face checkpoint from `model.safetensors.index.json`.
     pub fn from_sharded(index_path: impl AsRef<Path>) -> Result<Self> {
         let index_path = index_path.as_ref();
         let dir = index_path.parent().unwrap_or_else(|| Path::new("."));
@@ -312,8 +284,6 @@ impl WeightLoader {
         Self::from_files(&paths)
     }
 
-    /// Open a Hugging Face / Candle checkpoint directory containing either `model.safetensors` or
-    /// `model.safetensors.index.json`.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         let single = dir.join("model.safetensors");
@@ -330,7 +300,6 @@ impl WeightLoader {
         )))
     }
 
-    /// Return a scoped sub-loader with `segment` appended to the key prefix (e.g. `.pp("layers").pp(0)`).
     pub fn pp(&self, segment: impl fmt::Display) -> Self {
         let seg = segment.to_string();
         let prefix = if self.prefix.is_empty() {
@@ -347,7 +316,6 @@ impl WeightLoader {
         }
     }
 
-    /// Cast all loaded floating-point tensors to `dtype` (e.g. `Dtype::BF16` or `Dtype::F32`).
     pub fn dtype(mut self, dtype: Dtype) -> Self {
         self.target_dtype = Some(dtype);
         self
@@ -363,12 +331,10 @@ impl WeightLoader {
         }
     }
 
-    /// Return whether a tensor exists under the current prefix.
     pub fn contains(&self, name: &str) -> bool {
         self.source.index.contains_key(&self.full_key(name))
     }
 
-    /// Return all tensor keys in the checkpoint (or under the current prefix).
     pub fn keys(&self) -> Vec<String> {
         if self.prefix.is_empty() {
             return self.source.index.keys().cloned().collect();
@@ -382,7 +348,6 @@ impl WeightLoader {
             .collect()
     }
 
-    /// Load a single tensor by relative key name directly onto the active PJRT device.
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
         let key = self.full_key(name);
         let &shard_idx = self.source.index.get(&key).ok_or_else(|| {
@@ -406,7 +371,6 @@ impl WeightLoader {
         Ok(t)
     }
 
-    /// Load a tensor if present, or `Ok(None)` if the key does not exist.
     pub fn tensor_or_none(&self, name: &str) -> Result<Option<Tensor>> {
         if self.contains(name) {
             Ok(Some(self.tensor(name)?))
@@ -415,8 +379,6 @@ impl WeightLoader {
         }
     }
 
-    /// Load a Hugging Face / PyTorch linear layer (`<name>.weight` in `[out, in]` transposed to
-    /// Jacobi's `[in, out]`, plus `<name>.bias` if present or zero bias `[out]`).
     pub fn linear(&self, name: &str) -> Result<Linear> {
         let sub = self.pp(name);
         let w_hf = sub.tensor("weight")?;
@@ -436,14 +398,12 @@ impl WeightLoader {
         Ok(Linear { w, b })
     }
 
-    /// Load a Hugging Face RMSNorm layer (`<name>.weight` -> `RmsNorm::gain`).
     pub fn rms_norm(&self, name: &str, eps: f64) -> Result<RmsNorm> {
         let sub = self.pp(name);
         let gain = sub.tensor("weight")?;
         Ok(RmsNorm { gain, eps })
     }
 
-    /// Load a Hugging Face LayerNorm layer (`<name>.weight` + optional `<name>.bias`).
     pub fn layer_norm(&self, name: &str, eps: f64) -> Result<LayerNorm> {
         let sub = self.pp(name);
         let gain = sub.tensor("weight")?;
@@ -454,7 +414,6 @@ impl WeightLoader {
         Ok(LayerNorm { gain, bias, eps })
     }
 
-    /// Load a Hugging Face Embedding table (`<name>.weight`).
     pub fn embedding(&self, name: &str) -> Result<Embedding> {
         let sub = self.pp(name);
         let w = sub.tensor("weight")?;
@@ -462,23 +421,14 @@ impl WeightLoader {
     }
 }
 
-/// Convenience helper opening a single `.safetensors` file as a lazy [`WeightLoader`].
 pub fn weights(path: impl AsRef<Path>) -> Result<WeightLoader> {
     WeightLoader::from_file(path)
 }
 
-/// Convenience helper opening a Hugging Face / Candle checkpoint directory as a [`WeightLoader`].
 pub fn weights_dir(dir: impl AsRef<Path>) -> Result<WeightLoader> {
     WeightLoader::from_dir(dir)
 }
 
-// ---------------------------------------------------------------------------
-// Candle / Hugging Face / vLLM Checkpoint Exporter
-// ---------------------------------------------------------------------------
-
-/// Exports trained or post-trained Jacobi layers into standard Hugging Face / PyTorch / Candle
-/// `.safetensors` format (transposing `Linear` weights to `[out, in]` and copying tokenizer and
-/// config files from the base Hugging Face repo when writing a model directory).
 #[derive(Default)]
 pub struct HfExporter {
     tensors: BTreeMap<String, Tensor>,
@@ -497,13 +447,11 @@ impl HfExporter {
         }
     }
 
-    /// Cast floating-point tensors to `dtype` (e.g. `Dtype::BF16` or `Dtype::F16`) on export.
     pub fn dtype(mut self, dtype: Dtype) -> Self {
         self.out_dtype = Some(dtype);
         self
     }
 
-    /// Attach a custom `__metadata__` entry to the exported `.safetensors` header.
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
@@ -516,14 +464,11 @@ impl HfExporter {
         }
     }
 
-    /// Insert a raw tensor under an exact Hugging Face key name.
     pub fn add_tensor(&mut self, key: impl Into<String>, tensor: &Tensor) -> &mut Self {
         self.tensors.insert(key.into(), self.prepare(tensor));
         self
     }
 
-    /// Insert a Jacobi [`Linear`] layer in PyTorch / Candle layout (`<prefix>.weight` transposed
-    /// to `[out, in]`, plus `<prefix>.bias` when `include_bias` is true).
     pub fn add_linear(
         &mut self,
         prefix: impl AsRef<str>,
@@ -538,7 +483,6 @@ impl HfExporter {
         self
     }
 
-    /// Merge a trained [`LoraLinear`] adapter into its base weights and export in HF / Candle layout.
     pub fn add_lora_merged(
         &mut self,
         prefix: impl AsRef<str>,
@@ -549,30 +493,24 @@ impl HfExporter {
         self.add_linear(prefix, &merged, include_bias)
     }
 
-    /// Insert an [`RmsNorm`] layer as `<prefix>.weight`.
     pub fn add_rms_norm(&mut self, prefix: impl AsRef<str>, norm: &RmsNorm) -> &mut Self {
         self.add_tensor(format!("{}.weight", prefix.as_ref()), &norm.gain)
     }
 
-    /// Insert a [`LayerNorm`] layer as `<prefix>.weight` and `<prefix>.bias`.
     pub fn add_layer_norm(&mut self, prefix: impl AsRef<str>, norm: &LayerNorm) -> &mut Self {
         let p = prefix.as_ref();
         self.add_tensor(format!("{}.weight", p), &norm.gain);
         self.add_tensor(format!("{}.bias", p), &norm.bias)
     }
 
-    /// Insert an [`Embedding`] table as `<prefix>.weight`.
     pub fn add_embedding(&mut self, prefix: impl AsRef<str>, embed: &Embedding) -> &mut Self {
         self.add_tensor(format!("{}.weight", prefix.as_ref()), &embed.w)
     }
 
-    /// Write all collected weights to a single `.safetensors` file.
     pub fn save_safetensors(&self, path: impl AsRef<Path>) -> Result<()> {
         save_map_with_metadata(&self.tensors, Some(self.metadata.clone()), path)
     }
 
-    /// Write a complete Candle / Hugging Face / vLLM model directory (`model.safetensors` plus
-    /// `config.json`, `tokenizer.json`, and related config files copied from `base_hf_repo` if set).
     pub fn save_dir(&self, out_dir: impl AsRef<Path>, base_hf_repo: Option<&str>) -> Result<()> {
         let out_dir = out_dir.as_ref();
         fs::create_dir_all(out_dir)?;

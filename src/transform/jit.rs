@@ -44,10 +44,6 @@ struct CompiledEntry<O> {
     debug_meta: Vec<(String, Dtype)>,
 }
 
-/// Handle to an asynchronously dispatched [`JitFn::call_async`] execution.
-///
-/// While the device executes in the background, the host thread can prepare or prefetch the next
-/// batch, then call [`PendingCall::wait`] to materialize the output [`Module`].
 pub struct PendingCall<O> {
     engine: Engine,
     _input_buffers: Vec<InputBuf>,
@@ -60,7 +56,6 @@ pub struct PendingCall<O> {
 }
 
 impl<O: Module> PendingCall<O> {
-    /// Non-blocking check for whether the device execution has finished.
     pub fn is_ready(&self) -> Result<bool> {
         match &self.event {
             Some(ev) => ev.is_ready(),
@@ -68,7 +63,6 @@ impl<O: Module> PendingCall<O> {
         }
     }
 
-    /// Block until device execution finishes and return the output [`Module`].
     pub fn wait(mut self) -> Result<O> {
         if let Some(ev) = self.event.take() {
             ev.wait()?;
@@ -102,10 +96,6 @@ impl<O: Module> PendingCall<O> {
     }
 }
 
-/// A JIT-compiled function backed by XLA/PJRT.
-///
-/// Traces and compiles once per unique input `(shape, dtype)` signature and caches
-/// the resulting `LoadedExecutable` in memory (and on disk).
 pub struct JitFn<I, O, F> {
     engine: Option<Engine>,
     func: F,
@@ -115,8 +105,6 @@ pub struct JitFn<I, O, F> {
     _marker: PhantomData<fn(I) -> O>,
 }
 
-/// Compile a Rust closure `I -> O` (for any [`Module`] input and output) into an XLA executable
-/// using the active default backend.
 pub fn jit<I, O, F>(func: F) -> JitFn<I, O, F>
 where
     I: Module,
@@ -133,10 +121,6 @@ where
     }
 }
 
-/// Compile a closure with automatic mixed precision (`Dtype::BF16` or `Dtype::F16`).
-///
-/// Parameters, reductions, norms, and losses stay in `f32` while matmuls and convolutions
-/// cast `f32` inputs to `dtype` with `f32` accumulation.
 pub fn jit_autocast<I, O, F>(dtype: Dtype, func: F) -> JitFn<I, O, F>
 where
     I: Module,
@@ -146,7 +130,6 @@ where
     jit(func).autocast(dtype)
 }
 
-/// Compile a closure onto an explicit [`Engine`] instance.
 pub fn jit_on<I, O, F>(engine: &Engine, func: F) -> JitFn<I, O, F>
 where
     I: Module,
@@ -169,15 +152,11 @@ where
     O: Module,
     F: Fn(I) -> O,
 {
-    /// Enable or disable PJRT buffer donation (`tf.aliasing_output`) for matching uniquely-owned
-    /// input/output buffers (enabled by default).
     pub fn donate(mut self, enabled: bool) -> Self {
         self.donate_buffers = enabled;
         self
     }
 
-    /// Enable an automatic mixed-precision policy (`Dtype::BF16` or `Dtype::F16`) for this compiled
-    /// function, keeping parameters and reductions in `f32` while lowering matmuls/convs to `dtype`.
     pub fn autocast(mut self, dtype: Dtype) -> Self {
         self.autocast_dtype = Some(dtype);
         self
@@ -276,8 +255,7 @@ where
         let mut donated = vec![false; in_leaves.len()];
         if self.donate_buffers && !engine.is_metal() {
             let mut used_out = vec![false; out_vals.len()];
-            // Alias matching user input params (never captured constants) to outputs of identical
-            // shape & dtype so weight/optimizer/KV-cache updates reuse device memory in-place.
+
             for (p_idx, &pid) in param_ids.iter().enumerate().take(in_leaves.len()) {
                 let pnode = &trace.graph.nodes[pid];
                 for o_idx in 0..user_out_count {
@@ -292,7 +270,7 @@ where
                     }
                 }
             }
-            // Hidden RNG state parameter is always uniquely owned and updated in-place.
+
             if let Some(r_idx) = rng_out_idx {
                 aliases.push((param_ids.len() - 1, r_idx));
             }
@@ -337,15 +315,13 @@ where
         Ok(key)
     }
 
-    /// Dispatch the compiled function asynchronously on device, returning a [`PendingCall`] so
-    /// host data loading or prefetching can overlap with device execution.
     pub fn call_async(&self, input: I) -> Result<PendingCall<O>> {
         let in_leaves_check = leaves(&input);
         let engine = self.resolve_engine(&in_leaves_check)?;
         let key = self.get_or_compile(&engine, &input)?;
         drop(in_leaves_check);
         let in_leaves = leaves(&input);
-        drop(input); // Drop input so uniquely-owned donated buffers move with zero copy.
+        drop(input);
 
         let cache = self.cache.borrow();
         let entry = cache.get(&key).unwrap();
@@ -386,17 +362,10 @@ where
         })
     }
 
-    /// Execute the compiled function on concrete [`Module`] inputs, keeping buffers on device.
     pub fn call(&self, input: I) -> Result<O> {
         self.call_async(input)?.wait()
     }
 
-    /// Ahead-of-time trace, compile, and cache the XLA executable for `example`'s shapes and dtypes
-    /// without executing it.
-    ///
-    /// Pass either concrete tensors or zero-allocation [`Tensor::spec`] placeholders. Subsequent
-    /// [`JitFn::call`] invocations with matching shapes and dtypes hit the compiled executable cache
-    /// with zero compilation latency.
     pub fn compile_for(&self, example: &I) -> Result<String> {
         let in_leaves = leaves(example);
         let engine = self.resolve_engine(&in_leaves)?;
@@ -404,13 +373,11 @@ where
         Ok(self.cache.borrow().get(&key).unwrap().mlir.clone())
     }
 
-    /// Return the StableHLO MLIR module generated for the given example input shapes/dtypes.
     pub fn mlir(&self, example: &I) -> Result<String> {
         self.compile_for(example)
     }
 }
 
-/// Trace, compile, and immediately run a computation on the active default backend.
 pub fn eval<O: Module>(f: impl FnOnce() -> O) -> Result<O> {
     let (out_template, mut trace) = with_new_trace(f);
     if let Some(err) = trace.error {
@@ -487,7 +454,6 @@ pub fn eval<O: Module>(f: impl FnOnce() -> O) -> Result<O> {
     unflatten(&out_template, &out_tensors)
 }
 
-/// Shape and dtype metadata for a single output tensor returned by [`eval_shape`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorSpec {
     pub name: String,
@@ -496,7 +462,6 @@ pub struct TensorSpec {
 }
 
 impl TensorSpec {
-    /// Construct a shape/dtype specification without allocating device memory.
     pub fn new(shape: &[usize], dtype: Dtype) -> Self {
         Self {
             name: String::new(),
@@ -505,7 +470,6 @@ impl TensorSpec {
         }
     }
 
-    /// Construct a named shape/dtype specification.
     pub fn named(name: impl Into<String>, shape: &[usize], dtype: Dtype) -> Self {
         Self {
             name: name.into(),
@@ -514,20 +478,15 @@ impl TensorSpec {
         }
     }
 
-    /// Convert this specification into a zero-allocation abstract [`Tensor`] usable with
-    /// [`JitFn::compile_for`] and [`eval_shape`].
     pub fn to_tensor(&self) -> Tensor {
         Tensor::spec(&self.shape, self.dtype)
     }
 
-    /// Total number of scalar elements in this tensor shape.
     pub fn numel(&self) -> usize {
         self.shape.iter().product::<usize>().max(1)
     }
 }
 
-/// Trace `f` symbolically to infer output shapes and dtypes without compiling MLIR
-/// or allocating PJRT device buffers (JAX-style `eval_shape`).
 pub fn eval_shape<I: Module, O: Module>(
     input: &I,
     f: impl FnOnce(I) -> O,

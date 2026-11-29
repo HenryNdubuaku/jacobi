@@ -4,10 +4,6 @@ use crate::error::{Error, Result};
 use crate::ir::graph::{Dtype, FftKind, Graph, OpKind, Val};
 
 impl Graph {
-    /// Forward-mode automatic differentiation (Jacobian-vector product).
-    ///
-    /// Propagates `tangents` attached to `inputs` forward through the SSA graph up to `outputs`,
-    /// returning one tangent `Val` per output (with matching shape and dtype).
     pub fn forward_jvp(
         &mut self,
         inputs: &[Val],

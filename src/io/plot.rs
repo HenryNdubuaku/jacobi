@@ -24,7 +24,6 @@ struct Series {
     y: Vec<f64>,
 }
 
-/// Minimalist matplotlib-style SVG figure builder.
 #[derive(Default)]
 pub struct Figure {
     title: Option<String>,
@@ -344,7 +343,6 @@ impl Figure {
         Ok(())
     }
 
-    /// Render this figure inline in Jupyter and VS Code notebooks via `evcxr_jupyter`.
     pub fn evcxr_display(&self) {
         match self.render_svg() {
             Ok(svg) => println!(

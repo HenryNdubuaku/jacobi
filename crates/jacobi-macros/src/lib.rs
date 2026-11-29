@@ -1,13 +1,5 @@
 use proc_macro::{Delimiter, TokenStream, TokenTree};
 
-/// Mark a struct as a differentiable Jacobi module.
-///
-/// Automatically adds `#[derive(Clone)]` (unless already derived) and implements
-/// `jacobi::Module` so the struct works seamlessly with `jit`, `grad`, `value_and_grad`,
-/// `vmap`, `for_loop`, optimizers, and `.safetensors` serialization.
-///
-/// Primitive config fields (`usize`, `f64`, `bool`, `String`, arrays/tuples of primitives)
-/// are passed through automatically without needing any attribute.
 #[proc_macro_attribute]
 pub fn module(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let impl_ts = match expand_module(item.clone()) {
@@ -25,7 +17,6 @@ pub fn module(_attr: TokenStream, item: TokenStream) -> TokenStream {
     out
 }
 
-/// Derive `jacobi::Module` directly (alternative to `#[module]`).
 #[proc_macro_derive(Module, attributes(module))]
 pub fn derive_module(input: TokenStream) -> TokenStream {
     match expand_module(input) {

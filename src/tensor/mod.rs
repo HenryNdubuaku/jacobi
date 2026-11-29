@@ -57,11 +57,6 @@ pub(crate) enum TensorInner {
     Error(Error),
 }
 
-/// Core multi-dimensional array type.
-///
-/// A `Tensor` is either a concrete device-resident PJRT buffer or a symbolic traced value
-/// inside a `jit`, `grad`, `vmap`, or loop scope. All math operations work identically in
-/// both modes.
 #[derive(Clone)]
 pub struct Tensor {
     pub(crate) inner: TensorInner,
@@ -100,8 +95,6 @@ impl fmt::Debug for Tensor {
 }
 
 impl Tensor {
-    /// Create a zero-allocation abstract shape/dtype placeholder for ahead-of-time compilation
-    /// ([`crate::JitFn::compile_for`]) or shape-only tracing ([`crate::eval_shape`]).
     pub fn spec(shape: &[usize], dtype: Dtype) -> Self {
         Self {
             inner: TensorInner::Abstract {
@@ -154,10 +147,6 @@ impl Tensor {
         }
     }
 
-    /// Force evaluation of any pending lazy eager operations producing this tensor.
-    ///
-    /// Reading data (`.item()`, `.to_host()`, `.to_vec_f32()`, `.save()`) flushes automatically,
-    /// so calling `.eval()` is optional and mainly useful for explicit benchmarking barriers.
     pub fn eval(&self) -> Result<()> {
         match &self.inner {
             TensorInner::Lazy(_) => {
@@ -177,13 +166,11 @@ impl Tensor {
         Ok(Rc::clone(&c.buffer))
     }
 
-    /// Return the addressable PJRT device index on which this concrete tensor currently resides.
     pub fn device_index(&self) -> Result<usize> {
         let c = self.materialize()?;
         c.buffer.device_index()
     }
 
-    /// Copy this concrete tensor onto addressable PJRT device `device_idx`.
     pub fn to_device(&self, device_idx: usize) -> Result<Tensor> {
         let c = self.materialize()?;
         let buf = c.engine.copy_to_device(&c.buffer, device_idx)?;
@@ -220,7 +207,7 @@ impl Tensor {
                 if &c.engine != engine {
                     return Err(Error::msg("tensor belongs to a different Engine instance"));
                 }
-                // Drop the slot reference if uniquely held so buffer donation still moves zero-copy.
+
                 let buffer_rc = c.buffer;
                 drop(h);
                 match Rc::try_unwrap(buffer_rc) {
@@ -234,10 +221,6 @@ impl Tensor {
             TensorInner::Error(e) => Err(e),
         }
     }
-
-    // ------------------------------------------------------------------
-    // Constructors (implicit default backend outside jit, fused IR inside jit)
-    // ------------------------------------------------------------------
 
     pub fn from_host(host: &HostTensor) -> Self {
         if is_tracing() {
@@ -262,8 +245,6 @@ impl Tensor {
         }
     }
 
-    /// Upload raw native-endian bytes directly onto the default backend with zero intermediate
-    /// heap copy (used by memory-mapped `.safetensors` and `.npy` loaders).
     pub fn from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Self> {
         let engine = crate::runtime::default_engine()?;
         let buffer = engine.upload_raw(bytes, shape, dtype)?;
@@ -358,7 +339,6 @@ impl Tensor {
         Self::from_host(&HostTensor::scalar_i64(value))
     }
 
-    /// Create a constant scalar tensor.
     pub fn constant(value: f64, dtype: Dtype) -> Self {
         trace_or_eager(None, |tr| {
             let val = tr.graph.constant(value, dtype);
@@ -374,32 +354,26 @@ impl Tensor {
         Self::full(shape, 1.0, Dtype::F32)
     }
 
-    /// Uniform `f32` random tensor in `[0, 1)`. Works eagerly and inside `jit`/`for_loop`/`vmap`.
     pub fn rand(shape: &[usize]) -> Self {
         crate::rng::rand(shape)
     }
 
-    /// Uniform `f32` random tensor in `[lo, hi)`. Works eagerly and inside `jit`/`for_loop`/`vmap`.
     pub fn rand_uniform(shape: &[usize], lo: f32, hi: f32) -> Self {
         crate::rng::rand_uniform(shape, lo, hi)
     }
 
-    /// Standard normal `N(0, 1)` `f32` random tensor. Works eagerly and inside `jit`/`for_loop`/`vmap`.
     pub fn randn(shape: &[usize]) -> Self {
         crate::rng::randn(shape)
     }
 
-    /// Uniform random `i32` integers in `[low, high)`. Works eagerly and inside `jit`/`for_loop`/`vmap`.
     pub fn randint(low: i64, high: i64, shape: &[usize]) -> Self {
         crate::rng::randint(low, high, shape)
     }
 
-    /// Random permutation of `0..n` as `i32` indices. Works eagerly and inside `jit`/`for_loop`/`vmap`.
     pub fn randperm(n: usize) -> Self {
         crate::rng::randperm(n)
     }
 
-    /// Bernoulli `f32` samples (`0.0` or `1.0`) with success probability `p`.
     pub fn bernoulli(p: f64, shape: &[usize]) -> Self {
         crate::rng::bernoulli(p, shape)
     }
@@ -478,7 +452,6 @@ impl Tensor {
         self.full_like(1.0)
     }
 
-    /// Create a tensor filled with `value`, matching `self`'s shape and dtype.
     pub fn full_like(&self, value: f64) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -499,8 +472,6 @@ impl Tensor {
         })
     }
 
-    /// 2D coordinate grids `(xx, yy)` from 1D vectors `x` (length `W`) and `y` (length `H`),
-    /// matching NumPy/JAX `meshgrid(x, y, indexing="xy")` with output shapes `[H, W]`.
     pub fn meshgrid(x: &Tensor, y: &Tensor) -> (Self, Self) {
         let xs = x.shape();
         let ys = y.shape();
@@ -518,11 +489,6 @@ impl Tensor {
         (xx, yy)
     }
 
-    // ------------------------------------------------------------------
-    // Metadata & Host Materialization
-    // ------------------------------------------------------------------
-
-    /// Logical shape of the tensor (inside `vmap`, this is the unmapped per-element shape).
     pub fn shape(&self) -> Vec<usize> {
         match &self.inner {
             TensorInner::Concrete(c) => c.shape.clone(),
@@ -596,28 +562,19 @@ impl Tensor {
         c.engine.download(&c.buffer)
     }
 
-    /// Download raw native-endian bytes preserving the exact device dtype (`BF16`, `F16`, `FP8`,
-    /// `I16`, `I8`, etc.) without upcasting to `f32`.
     pub fn to_raw_bytes(&self) -> Result<Vec<u8>> {
         let c = self.materialize()?;
         Ok(c.engine.download_raw(&c.buffer)?.2)
     }
 
-    /// Export this concrete tensor as a DLPack [`crate::io::dlpack::DlPackCapsule`]
-    /// (zero-copy when supported by the active PJRT backend).
     pub fn to_dlpack(&self) -> Result<crate::io::dlpack::DlPackCapsule> {
         crate::io::dlpack::to_dlpack(self)
     }
 
-    /// Import a [`crate::io::dlpack::DlPackCapsule`] into a Jacobi `Tensor`.
     pub fn from_dlpack(capsule: crate::io::dlpack::DlPackCapsule) -> Result<Self> {
         crate::io::dlpack::from_dlpack(capsule)
     }
 
-    /// Import a raw `DLManagedTensor*` from an external runtime (PyTorch, NumPy, JAX, C/C++).
-    ///
-    /// # Safety
-    /// `ptr` must be a valid, owned `DLManagedTensor*` following the DLPack specification.
     pub unsafe fn from_dlpack_ptr(ptr: *mut crate::io::dlpack::DLManagedTensor) -> Result<Self> {
         unsafe { crate::io::dlpack::from_dlpack_ptr(ptr) }
     }
@@ -630,7 +587,6 @@ impl Tensor {
         Ok(self.to_host()?.to_vec_f64())
     }
 
-    /// Download tensor elements as `Vec<i32>`.
     pub fn to_vec_i32(&self) -> Result<Vec<i32>> {
         Ok(self
             .to_host()?
@@ -640,7 +596,6 @@ impl Tensor {
             .collect())
     }
 
-    /// Download tensor elements as `Vec<i64>`.
     pub fn to_vec_i64(&self) -> Result<Vec<i64>> {
         Ok(self
             .to_host()?
@@ -650,29 +605,23 @@ impl Tensor {
             .collect())
     }
 
-    /// Extract a scalar `i32` value from a 1-element tensor.
     pub fn item_i32(&self) -> Result<i32> {
         Ok(self.item_f64()? as i32)
     }
 
-    /// Extract a scalar `i64` value from a 1-element tensor.
     pub fn item_i64(&self) -> Result<i64> {
         Ok(self.item_f64()? as i64)
     }
 
-    /// Extract a scalar `bool` value from a 1-element tensor.
     pub fn item_bool(&self) -> Result<bool> {
         Ok(self.item_f64()? != 0.0)
     }
 
-    /// Inspect this tensor's runtime values eagerly or inside `jit`/`grad`/`pmap`, returning
-    /// `self.clone()` for fluent chaining.
     pub fn debug_print(&self, label: &str) -> Self {
         crate::ir::trace::debug_print(label, self);
         self.clone()
     }
 
-    /// Stop gradients from flowing through this tensor (PyTorch-style `detach()`).
     pub fn detach(&self) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -693,17 +642,14 @@ impl Tensor {
         })
     }
 
-    /// Inverted dropout: zeros elements with probability `p` and rescales kept elements by `1 / (1 - p)`.
     pub fn dropout(&self, p: f64) -> Self {
         crate::rng::dropout(self, p)
     }
 
-    /// Sample a categorical index from a 1D logits vector via Gumbel-max.
     pub fn sample(&self) -> Self {
         crate::rng::sample(self)
     }
 
-    /// Sample a categorical index from a 1D logits vector with temperature scaling.
     pub fn sample_temperature(&self, temperature: f64) -> Self {
         if temperature <= 0.0 {
             return self.argmax();
@@ -711,17 +657,14 @@ impl Tensor {
         (self / temperature).sample()
     }
 
-    /// Top-k categorical sampling from a 1D logits vector with temperature scaling.
     pub fn sample_top_k(&self, k: usize, temperature: f64) -> Self {
         crate::rng::sample_top_k(self, k, temperature)
     }
 
-    /// Top-p (nucleus) categorical sampling from a 1D logits vector with temperature scaling.
     pub fn sample_top_p(&self, p: f64, temperature: f64) -> Self {
         crate::rng::sample_top_p(self, p, temperature)
     }
 
-    /// Gather `count` random contiguous windows of length `size` along axis 0.
     pub fn random_windows(&self, count: usize, size: usize) -> Self {
         let n = self.len();
         if size == 0 || size > n {
@@ -738,7 +681,6 @@ impl Tensor {
         self.shape().iter().product::<usize>().max(1)
     }
 
-    /// Extract a scalar `f32` value (PyTorch-style `.item()`).
     pub fn item(&self) -> Result<f32> {
         self.item_f32()
     }
@@ -750,10 +692,6 @@ impl Tensor {
     pub fn item_f64(&self) -> Result<f64> {
         self.to_host()?.item_f64()
     }
-
-    // ------------------------------------------------------------------
-    // Casts
-    // ------------------------------------------------------------------
 
     pub fn cast(&self, dtype: Dtype) -> Self {
         let eng = match find_engine(&[self]) {
@@ -813,10 +751,6 @@ impl Tensor {
         self.cast(Dtype::U32)
     }
 }
-
-// ------------------------------------------------------------------
-// Operator Overloading
-// ------------------------------------------------------------------
 
 macro_rules! impl_binop {
     ($trait:ident, $method:ident, $op:ident) => {
@@ -909,7 +843,6 @@ impl Neg for Tensor {
 }
 
 impl Tensor {
-    /// Render a compact HTML summary of this tensor in Jupyter and VS Code notebooks via `evcxr_jupyter`.
     pub fn evcxr_display(&self) {
         match self.to_host() {
             Ok(host) => {
@@ -934,7 +867,6 @@ impl Tensor {
     }
 }
 
-/// Helper to create a dense constant inside an active trace or upload on default backend.
 pub(crate) fn traced_or_concrete_from_f32(data: Vec<f32>, shape: Vec<usize>) -> Tensor {
     Tensor::from_f32(&data, &shape)
 }

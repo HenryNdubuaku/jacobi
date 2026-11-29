@@ -48,8 +48,6 @@ fn parse_rows(text: &str, path: &str) -> Result<Vec<Vec<String>>> {
     Ok(rows)
 }
 
-/// Load a CSV file into a map of column name -> 1D `f32` tensor.
-/// Non-numeric string columns are automatically factorized to category codes `0, 1, 2, ...`.
 pub fn load_csv(path: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor>> {
     let path_str = path.as_ref().to_string_lossy();
     let text = fs::read_to_string(path.as_ref())?;
@@ -99,7 +97,6 @@ pub fn load_csv(path: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor>> {
     Ok(out)
 }
 
-/// Save named 1D (or `[N, 1]`/`[1, N]`) column tensors to a CSV file.
 pub fn save_csv(columns: &[(&str, &Tensor)], path: impl AsRef<Path>) -> Result<()> {
     if columns.is_empty() {
         return Err(Error::msg("save_csv expects at least one column"));

@@ -5,7 +5,6 @@ use crate::ir::graph::Dtype;
 use crate::rng::{InitRng, with_default_rng};
 use crate::tensor::Tensor;
 
-/// Fully connected linear layer: `y = x @ w + b`.
 #[module]
 #[derive(Debug)]
 pub struct Linear {
@@ -30,14 +29,6 @@ impl Linear {
     }
 }
 
-/// Low-Rank Adaptation (LoRA) wrapper around a frozen [`Linear`] layer for parameter-efficient
-/// post-training (SFT, DPO, GRPO, RLHF).
-///
-/// Only the low-rank adapters `a` and `b` are exposed as trainable [`crate::Module`] leaves, so
-/// `grad`, `AdamW`, and `Muon` neither allocate optimizer state for `base_w`/`base_b` nor apply
-/// weight decay to frozen base weights. Call [`LoraLinear::merge`] after training to fold the
-/// adapter back into a plain [`Linear`] for zero-overhead inference or direct export to Candle
-/// and Hugging Face via [`crate::HfExporter`].
 #[derive(Debug, Clone)]
 pub struct LoraLinear {
     pub base_w: Tensor,
@@ -90,10 +81,6 @@ impl crate::module::Module for LoraLinear {
 }
 
 impl LoraLinear {
-    /// Wrap an existing [`Linear`] layer with a LoRA adapter of rank `rank` and scaling `alpha`.
-    ///
-    /// Initializes `a` with Kaiming uniform and `b` with zeros so the initial forward output is
-    /// identical to `base`.
     pub fn from_linear(base: Linear, rank: usize, alpha: f64) -> Self {
         let shape = base.w.shape();
         let (in_f, out_f) = (shape[0], shape[1]);
@@ -125,7 +112,6 @@ impl LoraLinear {
         base_out + delta
     }
 
-    /// Fold the trained LoRA adapter into the base weights, returning a plain [`Linear`].
     pub fn merge(&self) -> Linear {
         let delta_w = self.a.matmul(&self.b) * self.scale();
         let merged_w = if delta_w.dtype() != self.base_w.dtype() {
@@ -140,7 +126,6 @@ impl LoraLinear {
     }
 }
 
-/// Layer normalization over the last axis.
 #[module]
 #[derive(Debug)]
 pub struct LayerNorm {
@@ -168,7 +153,6 @@ impl LayerNorm {
     }
 }
 
-/// RMS normalization over the last axis.
 #[module]
 #[derive(Debug)]
 pub struct RmsNorm {
@@ -194,7 +178,6 @@ impl RmsNorm {
     }
 }
 
-/// Lookup table mapping integer token IDs to dense vectors.
 #[module]
 #[derive(Debug)]
 pub struct Embedding {
@@ -217,7 +200,6 @@ impl Embedding {
     }
 }
 
-/// Updated running mean and variance produced by [`BatchNorm2d::forward_train`].
 #[module]
 #[derive(Debug)]
 pub struct BatchNormStats {
@@ -225,10 +207,6 @@ pub struct BatchNormStats {
     pub running_var: Tensor,
 }
 
-/// 2D Batch Normalization (`NHWC` layout) with functional running-statistic updates.
-///
-/// Computes batch mean/variance over `[N, H, W]` in `f32` automatically when given low-precision
-/// inputs. Running stats are always detached so optimizer updates never corrupt them.
 #[module]
 #[derive(Debug)]
 pub struct BatchNorm2d {
@@ -262,7 +240,6 @@ impl BatchNorm2d {
         self
     }
 
-    /// Functional training forward pass returning `(normalized_output, updated_running_stats)`.
     pub fn forward_train(&self, x: &Tensor) -> (Tensor, BatchNormStats) {
         let orig_dtype = x.dtype();
         let x32 = if orig_dtype.is_low_precision() {
@@ -324,7 +301,6 @@ impl BatchNorm2d {
         )
     }
 
-    /// Inference forward pass using stored `running_mean` and `running_var`.
     pub fn forward_eval(&self, x: &Tensor) -> Tensor {
         let orig_dtype = x.dtype();
         let x32 = if orig_dtype.is_low_precision() {
@@ -360,13 +336,11 @@ impl BatchNorm2d {
         }
     }
 
-    /// Apply updated running statistics produced by [`Self::forward_train`].
     pub fn apply_stats(&mut self, stats: BatchNormStats) {
         self.running_mean = stats.running_mean;
         self.running_var = stats.running_var;
     }
 
-    /// Functional forward pass selecting batch stats (`training = true`) or running stats (`false`).
     pub fn forward(&self, x: &Tensor, training: bool) -> Tensor {
         if training {
             self.forward_train(x).0
@@ -375,8 +349,6 @@ impl BatchNorm2d {
         }
     }
 
-    /// Mutable convenience forward pass that updates `running_mean` and `running_var` in place
-    /// when `training == true`.
     pub fn forward_mut(&mut self, x: &Tensor, training: bool) -> Tensor {
         if training {
             let (out, stats) = self.forward_train(x);
@@ -388,7 +360,6 @@ impl BatchNorm2d {
     }
 }
 
-/// Inverted dropout layer (stateless config, uses implicit RNG).
 #[module]
 #[derive(Debug)]
 pub struct Dropout {
@@ -409,10 +380,6 @@ impl Dropout {
     }
 }
 
-/// Group Normalization (channels-last `[B, ..., C]` layout).
-///
-/// Splits the channel axis `C` into `num_groups` groups and normalizes each group over spatial
-/// dimensions and group channels in `f32` automatically when inputs are low-precision.
 #[module]
 #[derive(Debug)]
 pub struct GroupNorm {

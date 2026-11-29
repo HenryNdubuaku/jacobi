@@ -1,13 +1,9 @@
-//! Zero-dependency read-only memory-mapped file wrapper for multi-GB checkpoints
-//! (`.safetensors`, `.npy`) without loading the full file into heap memory.
-
 use std::fs::File;
 use std::ops::Deref;
 use std::path::Path;
 
 use crate::error::{Error, Result};
 
-/// Read-only memory-mapped file slice (`Deref<Target = [u8]>`).
 pub struct MmapFile {
     #[cfg(unix)]
     ptr: *const u8,
@@ -38,7 +34,6 @@ mod sys {
 }
 
 impl MmapFile {
-    /// Open `path` and map its full byte range read-only into virtual memory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         #[cfg(unix)]

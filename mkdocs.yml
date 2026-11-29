@@ -102,5 +102,9 @@ nav:
       - Pretrained Qwen2.5 (HF): examples/qwen.md
       - Hardware Benchmark: examples/benchmark.md
   - API Reference:
-      - api-reference/index.md
-      - Rustdoc: https://henryndubuaku.github.io/jacobi/api/jacobi/
+      - Overview: api-reference/index.md
+      - Tensors, Dtypes, and RNG: api-reference/tensor.md
+      - Transforms and Distributed: api-reference/transforms.md
+      - Modules and Neural Networks: api-reference/nn.md
+      - Optimizers and Schedules: api-reference/optim.md
+      - Runtime, FFI, Hub, and I/O: api-reference/runtime-and-io.md

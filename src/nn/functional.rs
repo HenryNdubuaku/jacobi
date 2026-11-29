@@ -1,0 +1,392 @@
+use crate::tensor::Tensor;
+use crate::transform::vmap;
+
+pub fn dropout(x: &Tensor, p: f64) -> Tensor {
+    crate::rng::dropout(x, p)
+}
+
+pub fn sample(logits: &Tensor) -> Tensor {
+    crate::rng::sample(logits)
+}
+
+pub fn sample_top_k(logits: &Tensor, k: usize, temperature: f64) -> Tensor {
+    crate::rng::sample_top_k(logits, k, temperature)
+}
+
+pub fn sample_top_p(logits: &Tensor, p: f64, temperature: f64) -> Tensor {
+    crate::rng::sample_top_p(logits, p, temperature)
+}
+
+pub fn relu(x: &Tensor) -> Tensor {
+    x.relu()
+}
+
+pub fn gelu(x: &Tensor) -> Tensor {
+    x.gelu()
+}
+
+pub fn gelu_exact(x: &Tensor) -> Tensor {
+    x.gelu_exact()
+}
+
+pub fn silu(x: &Tensor) -> Tensor {
+    x.silu()
+}
+
+pub fn sigmoid(x: &Tensor) -> Tensor {
+    x.sigmoid()
+}
+
+pub fn log_sigmoid(x: &Tensor) -> Tensor {
+    x.log_sigmoid()
+}
+
+pub fn leaky_relu(x: &Tensor, negative_slope: f64) -> Tensor {
+    x.leaky_relu(negative_slope)
+}
+
+pub fn elu(x: &Tensor, alpha: f64) -> Tensor {
+    x.elu(alpha)
+}
+
+pub fn softplus(x: &Tensor) -> Tensor {
+    x.softplus()
+}
+
+pub fn mish(x: &Tensor) -> Tensor {
+    x.mish()
+}
+
+pub fn swiglu(gate: &Tensor, up: &Tensor) -> Tensor {
+    gate.silu() * up
+}
+
+pub fn softmax(x: &Tensor) -> Tensor {
+    x.softmax()
+}
+
+pub fn log_softmax(x: &Tensor) -> Tensor {
+    x.log_softmax()
+}
+
+pub fn log_softmax_axis(x: &Tensor, axis: usize) -> Tensor {
+    x.log_softmax_axis(axis)
+}
+
+pub fn layer_norm(x: &Tensor, gain: &Tensor, bias: &Tensor, eps: f64) -> Tensor {
+    let orig_dtype = x.dtype();
+    let x32 = if orig_dtype.is_low_precision() {
+        x.to_f32()
+    } else {
+        x.clone()
+    };
+    let g32 = if gain.dtype().is_low_precision() {
+        gain.to_f32()
+    } else {
+        gain.clone()
+    };
+    let b32 = if bias.dtype().is_low_precision() {
+        bias.to_f32()
+    } else {
+        bias.clone()
+    };
+    let rank = x32.ndim();
+    let out = if rank <= 1 {
+        let mean = x32.mean();
+        let d = &x32 - &mean;
+        let var = (&d * &d).mean();
+        d * (var + eps).rsqrt() * g32 + b32
+    } else {
+        let last = rank - 1;
+        let mean = x32.mean_axis(last).unsqueeze(last);
+        let d = &x32 - &mean;
+        let var = (&d * &d).mean_axis(last).unsqueeze(last);
+        d * (var + eps).rsqrt() * g32 + b32
+    };
+    if orig_dtype.is_low_precision() {
+        out.to_dtype(orig_dtype)
+    } else {
+        out
+    }
+}
+
+pub fn rms_norm(x: &Tensor, gain: &Tensor, eps: f64) -> Tensor {
+    let rank = x.ndim();
+    if rank == 0 {
+        return x * gain;
+    }
+    let orig_dtype = x.dtype();
+    let x32 = if orig_dtype.is_low_precision() {
+        x.to_f32()
+    } else {
+        x.clone()
+    };
+    let g32 = if gain.dtype().is_low_precision() {
+        gain.to_f32()
+    } else {
+        gain.clone()
+    };
+    let last = rank - 1;
+    let ms = (&x32 * &x32).mean_axis(last).unsqueeze(last);
+    let out = x32 * (ms + eps).rsqrt() * g32;
+    if orig_dtype.is_low_precision() {
+        out.to_dtype(orig_dtype)
+    } else {
+        out
+    }
+}
+
+pub fn softcap(x: &Tensor, cap: f64) -> Tensor {
+    let orig_dtype = x.dtype();
+    let xf = if orig_dtype.is_low_precision() {
+        x.to_f32()
+    } else {
+        x.clone()
+    };
+    let out = (&xf / cap).tanh() * cap;
+    if orig_dtype.is_low_precision() {
+        out.cast(orig_dtype)
+    } else {
+        out
+    }
+}
+
+pub fn mse(pred: &Tensor, target: &Tensor) -> Tensor {
+    let d = pred - target;
+    (&d * &d).mean()
+}
+
+pub fn mse_loss(pred: &Tensor, target: &Tensor) -> Tensor {
+    mse(pred, target)
+}
+
+pub fn l1_loss(pred: &Tensor, target: &Tensor) -> Tensor {
+    (pred - target).abs().mean()
+}
+
+pub fn smooth_l1_loss(pred: &Tensor, target: &Tensor, beta: f64) -> Tensor {
+    if beta <= 0.0 {
+        return l1_loss(pred, target);
+    }
+    let d = pred - target;
+    let abs_d = d.abs();
+    let quad = (&d * &d) * (0.5 / beta);
+    let lin = &abs_d - (0.5 * beta);
+    Tensor::where_select(&abs_d.lt_scalar(beta), &quad, &lin).mean()
+}
+
+pub fn huber_loss(pred: &Tensor, target: &Tensor, delta: f64) -> Tensor {
+    let d = pred - target;
+    let abs_d = d.abs();
+    let quad = (&d * &d) * 0.5;
+    let lin = (&abs_d - (0.5 * delta)) * delta;
+    Tensor::where_select(&abs_d.lt_scalar(delta), &quad, &lin).mean()
+}
+
+pub fn bce_with_logits(logits: &Tensor, targets: &Tensor) -> Tensor {
+    let l = if logits.dtype().is_low_precision() {
+        logits.to_f32()
+    } else {
+        logits.clone()
+    };
+    let t = if targets.dtype() != l.dtype() {
+        targets.to_dtype(l.dtype())
+    } else {
+        targets.clone()
+    };
+    (l.softplus() - &l * &t).mean()
+}
+
+pub fn kl_div(log_probs: &Tensor, target_probs: &Tensor) -> Tensor {
+    let lp = if log_probs.dtype().is_low_precision() {
+        log_probs.to_f32()
+    } else {
+        log_probs.clone()
+    };
+    let tp = if target_probs.dtype() != lp.dtype() {
+        target_probs.to_dtype(lp.dtype())
+    } else {
+        target_probs.clone()
+    };
+    let safe_tp = tp.max_scalar(1e-12);
+    let positive = tp.gt_scalar(0.0);
+    let term = Tensor::where_select(&positive, &(&tp * &(safe_tp.log() - &lp)), &lp.zeros_like());
+    let rank = term.ndim();
+    if rank <= 1 {
+        term.sum()
+    } else {
+        term.sum_axis(rank - 1).mean()
+    }
+}
+
+pub fn cosine_similarity(a: &Tensor, b: &Tensor, axis: usize, eps: f64) -> Tensor {
+    let dot = (a * b).sum_axis(axis);
+    let na = (a * a).sum_axis(axis).max_scalar(eps * eps).sqrt();
+    let nb = (b * b).sum_axis(axis).max_scalar(eps * eps).sqrt();
+    dot / (na * nb)
+}
+
+pub fn cross_entropy(logits: &Tensor, target: &Tensor) -> Tensor {
+    let logits_owned;
+    let logits = if logits.dtype().is_low_precision() {
+        logits_owned = logits.to_f32();
+        &logits_owned
+    } else {
+        logits
+    };
+    if logits.ndim() == 1 {
+        return logits.logsumexp() - logits.take(target);
+    }
+    if logits.ndim() == 2 && target.ndim() == 1 {
+        return vmap(
+            |(l, t): (Tensor, Tensor)| l.logsumexp() - l.take(&t),
+            &(logits.clone(), target.clone()),
+        )
+        .mean();
+    }
+    let classes = *logits.shape().last().unwrap_or(&1);
+    let flat_n: usize = logits.shape()[..logits.ndim().saturating_sub(1)]
+        .iter()
+        .product();
+    let flat_logits = logits.reshape(&[flat_n, classes]);
+    let flat_targets = target.reshape(&[flat_n]);
+    vmap(
+        |(l, t): (Tensor, Tensor)| l.logsumexp() - l.take(&t),
+        &(flat_logits, flat_targets),
+    )
+    .mean()
+}
+
+pub fn cross_entropy_with_options(
+    logits: &Tensor,
+    target: &Tensor,
+    label_smoothing: f64,
+    ignore_index: Option<i64>,
+) -> Tensor {
+    let logits_owned;
+    let logits = if logits.dtype().is_low_precision() {
+        logits_owned = logits.to_f32();
+        &logits_owned
+    } else {
+        logits
+    };
+    let rank = logits.ndim();
+    if rank == 0 {
+        return Tensor::from_error(crate::error::Error::msg(
+            "cross_entropy_with_options requires logits rank >= 1",
+        ));
+    }
+    let classes = logits.shape()[rank - 1];
+    let (flat_logits, flat_targets) = if rank == 1 {
+        (logits.reshape(&[1, classes]), target.reshape(&[1]))
+    } else {
+        let flat_n: usize = logits.shape()[..rank - 1].iter().product();
+        (
+            logits.reshape(&[flat_n, classes]),
+            target.reshape(&[flat_n]),
+        )
+    };
+    let log_probs = flat_logits.log_softmax_axis(1);
+    let (safe_targets, valid_mask) = match ignore_index {
+        Some(ign) => {
+            let valid = flat_targets.ne_scalar(ign as f64);
+            let safe = Tensor::where_select(&valid, &flat_targets, &flat_targets.zeros_like());
+            (safe, Some(valid))
+        }
+        None => (flat_targets, None),
+    };
+    let nll = -log_probs.gather(1, &safe_targets.unsqueeze(1)).squeeze(1);
+    let per_sample = if label_smoothing > 0.0 {
+        let smooth = -log_probs.mean_axis(1);
+        nll * (1.0 - label_smoothing) + smooth * label_smoothing
+    } else {
+        nll
+    };
+    match valid_mask {
+        Some(valid) => {
+            let valid_f = valid.where_scalars(1.0, 0.0).to_dtype(per_sample.dtype());
+            let denom = valid_f.sum().max_scalar(1.0);
+            (per_sample * valid_f).sum() / denom
+        }
+        None => per_sample.mean(),
+    }
+}
+
+pub fn chunked_lm_head_loss(
+    hidden: &Tensor,
+    lm_head_w: &Tensor,
+    chunk_tokens: usize,
+    chunk_loss_fn: impl Fn(Tensor) -> Tensor,
+) -> Tensor {
+    let shape = hidden.shape();
+    let h = *shape.last().unwrap_or(&1);
+    let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+    let h_flat = hidden.reshape(&[total_tokens, h]);
+    if chunk_tokens == 0 || total_tokens <= chunk_tokens {
+        return chunk_loss_fn(h_flat.matmul(lm_head_w)).to_f32();
+    }
+    let n_chunks = total_tokens / chunk_tokens;
+    let rem = total_tokens % chunk_tokens;
+    let main_tokens = n_chunks * chunk_tokens;
+    let h_main = if rem == 0 {
+        h_flat.clone()
+    } else {
+        h_flat.slice_axis(0, 0, main_tokens)
+    };
+    let h_chunks = h_main.reshape(&[n_chunks, chunk_tokens, h]);
+    let main_sum = crate::transform::for_loop(n_chunks, Tensor::scalar(0.0), |c, acc| {
+        let hc = h_chunks.dynamic_slice(&c, 1).squeeze(0);
+        let logits_c = hc.matmul(lm_head_w);
+        acc + chunk_loss_fn(logits_c).to_f32()
+    });
+    if rem == 0 {
+        main_sum * (1.0 / n_chunks as f64)
+    } else {
+        let h_rem = h_flat.slice_axis(0, main_tokens, total_tokens);
+        let rem_loss = chunk_loss_fn(h_rem.matmul(lm_head_w)).to_f32();
+        (main_sum * (chunk_tokens as f64) + rem_loss * (rem as f64)) * (1.0 / total_tokens as f64)
+    }
+}
+
+pub fn chunked_cross_entropy(
+    hidden: &Tensor,
+    lm_head_w: &Tensor,
+    targets: &Tensor,
+    chunk_tokens: usize,
+) -> Tensor {
+    let shape = hidden.shape();
+    let h = *shape.last().unwrap_or(&1);
+    let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+    let h_flat = hidden.reshape(&[total_tokens, h]);
+    let t_flat = targets.reshape(&[total_tokens]);
+    if chunk_tokens == 0 || total_tokens <= chunk_tokens {
+        return cross_entropy(&h_flat.matmul(lm_head_w).to_f32(), &t_flat);
+    }
+    let n_chunks = total_tokens / chunk_tokens;
+    let rem = total_tokens % chunk_tokens;
+    let main_tokens = n_chunks * chunk_tokens;
+    let (h_main, t_main) = if rem == 0 {
+        (h_flat.clone(), t_flat.clone())
+    } else {
+        (
+            h_flat.slice_axis(0, 0, main_tokens),
+            t_flat.slice_axis(0, 0, main_tokens),
+        )
+    };
+    let h_chunks = h_main.reshape(&[n_chunks, chunk_tokens, h]);
+    let t_chunks = t_main.reshape(&[n_chunks, chunk_tokens]);
+    let main_sum = crate::transform::for_loop(n_chunks, Tensor::scalar(0.0), |c, acc| {
+        let hc = h_chunks.dynamic_slice(&c, 1).squeeze(0);
+        let tc = t_chunks.dynamic_slice(&c, 1).squeeze(0);
+        let logits_c = hc.matmul(lm_head_w).to_f32();
+        acc + cross_entropy(&logits_c, &tc)
+    });
+    if rem == 0 {
+        main_sum * (1.0 / n_chunks as f64)
+    } else {
+        let h_rem = h_flat.slice_axis(0, main_tokens, total_tokens);
+        let t_rem = t_flat.slice_axis(0, main_tokens, total_tokens);
+        let rem_loss = cross_entropy(&h_rem.matmul(lm_head_w).to_f32(), &t_rem);
+        (main_sum * (chunk_tokens as f64) + rem_loss * (rem as f64)) * (1.0 / total_tokens as f64)
+    }
+}

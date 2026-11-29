@@ -1,6 +1,3 @@
-//! Apple Silicon CPU multi-cluster `Accelerate` (`cblas_sgemm` + GCD `dispatch_apply_f`) XLA FFI
-//! handlers for large rank-2 `f32` matrix multiplications.
-
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod imp {
     use std::ffi::{c_int, c_long, c_void};

@@ -1,10 +1,3 @@
-//! DLPack C-ABI tensor interchange (`to_dlpack` / `from_dlpack`).
-//!
-//! Exports Jacobi [`Tensor`]s as standard `DLManagedTensor` structures (using zero-copy PJRT
-//! external buffer references when supported by the backend, falling back cleanly to owned
-//! native-endian host buffers otherwise) and imports external `DLManagedTensor` buffers from
-//! PyTorch, NumPy, JAX, CuPy, or C/C++ libraries.
-
 use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
@@ -14,7 +7,6 @@ use crate::error::{Error, Result};
 use crate::ir::graph::Dtype;
 use crate::tensor::Tensor;
 
-// Standard DLPack device type codes (dlpack.h).
 pub const K_DL_CPU: i32 = 1;
 pub const K_DL_CUDA: i32 = 2;
 pub const K_DL_CUDA_HOST: i32 = 3;
@@ -27,14 +19,12 @@ pub const K_DL_ROCM_HOST: i32 = 11;
 pub const K_DL_CUDA_MANAGED: i32 = 13;
 pub const K_DL_ONE_API: i32 = 14;
 
-// Standard DLPack dtype codes (dlpack.h).
 pub const K_DL_INT: u8 = 0;
 pub const K_DL_UINT: u8 = 1;
 pub const K_DL_FLOAT: u8 = 2;
 pub const K_DL_BFLOAT: u8 = 4;
 pub const K_DL_BOOL: u8 = 6;
 
-/// DLPack device descriptor (`DLDevice`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DLDevice {
@@ -42,7 +32,6 @@ pub struct DLDevice {
     pub device_id: i32,
 }
 
-/// DLPack scalar data type descriptor (`DLDataType`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DLDataType {
@@ -106,7 +95,6 @@ impl DLDataType {
     }
 }
 
-/// Core DLPack tensor header (`DLTensor`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DLTensor {
@@ -119,7 +107,6 @@ pub struct DLTensor {
     pub byte_offset: u64,
 }
 
-/// Managed DLPack tensor with ownership deleter (`DLManagedTensor`).
 #[repr(C)]
 pub struct DLManagedTensor {
     pub dl_tensor: DLTensor,
@@ -128,9 +115,8 @@ pub struct DLManagedTensor {
 }
 
 enum BackingStorage {
-    /// Zero-copy reference to a live PJRT device buffer with an active external reference count.
     PjrtExternal(Rc<Buffer>),
-    /// Owned contiguous native-endian host bytes (kept alive until `deleter` drops `DlPackOwner`).
+
     OwnedHost(#[allow(dead_code)] Vec<u8>),
 }
 
@@ -166,21 +152,11 @@ fn c_contiguous_strides(shape: &[usize]) -> Vec<i64> {
     strides
 }
 
-/// Safe RAII owner of a `DLManagedTensor*`.
-///
-/// Dropping a `DlPackCapsule` automatically invokes its DLPack `deleter`. Call [`Self::into_raw`]
-/// to transfer ownership to an external C/Python consumer (such as `torch.from_dlpack`), or pass
-/// it to [`from_dlpack`] to import back into a Jacobi [`Tensor`].
 pub struct DlPackCapsule {
     ptr: *mut DLManagedTensor,
 }
 
 impl DlPackCapsule {
-    /// Wrap a raw `DLManagedTensor*` produced by an external runtime.
-    ///
-    /// # Safety
-    /// `ptr` must be a valid non-null `DLManagedTensor` owned by the caller, whose `deleter`
-    /// may be invoked once when this capsule is dropped or consumed.
     pub unsafe fn from_raw(ptr: *mut DLManagedTensor) -> Result<Self> {
         if ptr.is_null() {
             return Err(Error::msg("DLManagedTensor pointer is null"));
@@ -188,13 +164,10 @@ impl DlPackCapsule {
         Ok(Self { ptr })
     }
 
-    /// Borrow the underlying raw `DLManagedTensor*` without transferring ownership.
     pub fn as_ptr(&self) -> *const DLManagedTensor {
         self.ptr
     }
 
-    /// Transfer ownership of the raw `DLManagedTensor*` to a foreign consumer (e.g. PyTorch).
-    /// After calling this, the consumer is responsible for invoking `deleter`.
     pub fn into_raw(mut self) -> *mut DLManagedTensor {
         let p = self.ptr;
         self.ptr = ptr::null_mut();
@@ -222,7 +195,6 @@ impl DlPackCapsule {
         s.iter().map(|&d| d as usize).collect()
     }
 
-    /// Consume this capsule and convert it into a Jacobi [`Tensor`].
     pub fn to_tensor(self) -> Result<Tensor> {
         from_dlpack(self)
     }
@@ -242,11 +214,6 @@ impl Drop for DlPackCapsule {
     }
 }
 
-/// Export a concrete Jacobi [`Tensor`] as a standard [`DlPackCapsule`] (`DLManagedTensor`).
-///
-/// Uses zero-copy PJRT external device memory pointers (`PJRT_Buffer_OpaqueDeviceMemoryDataPointer`)
-/// whenever supported by the backend (`kDLCPU`, `kDLCUDA`, `kDLROCM`, `kDLOneAPI`), and falls back
-/// seamlessly to an owned native-endian host `kDLCPU` buffer otherwise.
 pub fn to_dlpack(tensor: &Tensor) -> Result<DlPackCapsule> {
     let concrete = tensor
         .materialize()
@@ -281,7 +248,6 @@ pub fn to_dlpack(tensor: &Tensor) -> Result<DlPackCapsule> {
         _ => None,
     };
 
-    // Attempt true zero-copy export via PJRT external buffer reference.
     let (data_ptr, device, storage) = if let Some(dev_type) = dl_dev_type {
         if let Ok(raw_ptr) = concrete.buffer.acquire_external_data_ptr() {
             (
@@ -340,20 +306,12 @@ pub fn to_dlpack(tensor: &Tensor) -> Result<DlPackCapsule> {
     })
 }
 
-/// Import a [`DlPackCapsule`] into a Jacobi [`Tensor`], invoking the capsule's `deleter` once
-/// the data has been materialized on the active PJRT backend.
 pub fn from_dlpack(capsule: DlPackCapsule) -> Result<Tensor> {
     let raw = capsule.into_raw();
     unsafe { from_dlpack_ptr(raw) }
 }
 
-/// Import a raw `DLManagedTensor*` (for example from PyTorch, NumPy, or C/C++ FFI) into a Jacobi
-/// [`Tensor`]. Always calls the tensor's `deleter` before returning.
-///
-/// # Safety
-/// `ptr` must be a valid, owned `DLManagedTensor*` following the DLPack specification.
 pub unsafe fn from_dlpack_ptr(ptr: *mut DLManagedTensor) -> Result<Tensor> {
-    // Wrap in DlPackCapsule immediately so `deleter` is guaranteed to run even on early error.
     let capsule = unsafe { DlPackCapsule::from_raw(ptr)? };
     let dl = capsule.dl_tensor();
     let dtype = dl.dtype.to_dtype()?;
@@ -417,7 +375,6 @@ pub unsafe fn from_dlpack_ptr(ptr: *mut DLManagedTensor) -> Result<Tensor> {
         let bytes = unsafe { std::slice::from_raw_parts(base_ptr, numel * elem_size) };
         Tensor::from_raw_bytes(bytes, &shape, dtype)
     } else {
-        // Gather strided elements into a contiguous native-endian byte buffer.
         let strides = unsafe { std::slice::from_raw_parts(dl.strides, ndim) };
         let mut out = Vec::with_capacity(numel * elem_size);
         let mut coords = vec![0usize; ndim];
@@ -430,7 +387,6 @@ pub unsafe fn from_dlpack_ptr(ptr: *mut DLManagedTensor) -> Result<Tensor> {
             let chunk = unsafe { std::slice::from_raw_parts(src, elem_size) };
             out.extend_from_slice(chunk);
 
-            // Increment row-major multi-index.
             for d in (0..ndim).rev() {
                 coords[d] += 1;
                 if coords[d] < shape[d] {

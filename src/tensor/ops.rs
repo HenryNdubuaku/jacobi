@@ -4,10 +4,6 @@ use crate::ir::graph::{BVal, Dtype, OpKind, broadcast_shape, per_shape};
 use crate::ir::trace::{find_engine, trace_or_eager};
 
 impl Tensor {
-    // ------------------------------------------------------------------
-    // Elementwise & Scalar Ops
-    // ------------------------------------------------------------------
-
     #[track_caller]
     fn binop(&self, name: &str, other: &Tensor) -> Self {
         let eng = match find_engine(&[self, other]) {
@@ -95,7 +91,6 @@ impl Tensor {
 
     pub fn modulo(&self, other: &Tensor) -> Self {
         if !self.dtype().is_float() {
-            // Integer floor-modulo without emitting float-only `stablehlo.floor`.
             let q = self.div(other);
             let rem = self.sub(&q.mul(other));
             let rem_nz = rem.ne_scalar(0.0);
@@ -115,22 +110,22 @@ impl Tensor {
     pub fn exp(&self) -> Self {
         self.unary_op("exponential")
     }
-    /// Numerically accurate `exp(x) - 1` for small `x`.
+
     pub fn expm1(&self) -> Self {
         self.unary_op("exponential_minus_one")
     }
     pub fn log(&self) -> Self {
         self.unary_op("log")
     }
-    /// Numerically accurate `log(1 + x)` for small `x`.
+
     pub fn log1p(&self) -> Self {
         self.unary_op("log_plus_one")
     }
-    /// Gauss error function `erf(x)`.
+
     pub fn erf(&self) -> Self {
         self.unary_op("erf")
     }
-    /// Elementwise two-argument arctangent `atan2(self, other)` (i.e. `atan2(y, x)`).
+
     pub fn atan2(&self, other: &Tensor) -> Self {
         self.binop("atan2", other)
     }
@@ -158,39 +153,39 @@ impl Tensor {
     pub fn round(&self) -> Self {
         self.unary_op("round_nearest_even")
     }
-    /// Elementwise sign (`-1`, `0`, or `+1`).
+
     pub fn sign(&self) -> Self {
         self.unary_op("sign")
     }
-    /// Elementwise tangent `sin(x) / cos(x)`.
+
     pub fn tan(&self) -> Self {
         self.sin() / self.cos()
     }
-    /// Elementwise arcsine `asin(x)` for `x in [-1, 1]`.
+
     pub fn asin(&self) -> Self {
         let clamped = self.clamp(-1.0, 1.0);
         let denom = (1.0 - &clamped * &clamped).max_scalar(0.0).sqrt();
         clamped.atan2(&denom)
     }
-    /// Elementwise arccosine `acos(x)` for `x in [-1, 1]`.
+
     pub fn acos(&self) -> Self {
         let clamped = self.clamp(-1.0, 1.0);
         let numer = (1.0 - &clamped * &clamped).max_scalar(0.0).sqrt();
         numer.atan2(&clamped)
     }
-    /// Elementwise arctangent `atan(x)`.
+
     pub fn atan(&self) -> Self {
         self.atan2(&self.ones_like())
     }
-    /// Elementwise hyperbolic sine `(exp(x) - exp(-x)) / 2`.
+
     pub fn sinh(&self) -> Self {
         (self.exp() - (-self).exp()) * 0.5
     }
-    /// Elementwise hyperbolic cosine `(exp(x) + exp(-x)) / 2`.
+
     pub fn cosh(&self) -> Self {
         (self.exp() + (-self).exp()) * 0.5
     }
-    /// Return `true` if all elements satisfy `|self - other| <= atol + rtol * |other|`.
+
     pub fn allclose(&self, other: &Tensor, rtol: f64, atol: f64) -> crate::error::Result<bool> {
         let diff = (self - other).abs();
         let tol = other.abs() * rtol + atol;
@@ -208,19 +203,16 @@ impl Tensor {
     }
 
     pub fn gelu(&self) -> Self {
-        // Approximate GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
         let k = (2.0_f64 / std::f64::consts::PI).sqrt();
         let x3 = self * self * self;
         let inner = (self + x3 * 0.044715) * k;
         self * (inner.tanh() + 1.0) * 0.5
     }
 
-    /// Exact GELU using `erf`: `0.5 * x * (1 + erf(x / sqrt(2)))`.
     pub fn gelu_exact(&self) -> Self {
         self * ((self * std::f64::consts::FRAC_1_SQRT_2).erf() + 1.0) * 0.5
     }
 
-    /// Numerically stable softplus: `log(1 + exp(x))` with NaN-free gradients everywhere.
     pub fn softplus(&self) -> Self {
         let pos = self.ge_scalar(0.0);
         let zeros = self.zeros_like();
@@ -231,17 +223,14 @@ impl Tensor {
         Tensor::where_select(&pos, &pos_branch, &neg_branch)
     }
 
-    /// Numerically stable log-sigmoid: `log(sigmoid(x)) = -softplus(-x)`.
     pub fn log_sigmoid(&self) -> Self {
         -(-self).softplus()
     }
 
-    /// Leaky ReLU: `x` when `x >= 0`, else `negative_slope * x`.
     pub fn leaky_relu(&self, negative_slope: f64) -> Self {
         Tensor::where_select(&self.ge_scalar(0.0), self, &(self * negative_slope))
     }
 
-    /// Exponential Linear Unit (ELU): `x` when `x >= 0`, else `alpha * (exp(x) - 1)`.
     pub fn elu(&self, alpha: f64) -> Self {
         let pos = self.ge_scalar(0.0);
         let safe_neg = Tensor::where_select(&pos, &self.zeros_like(), self);
@@ -249,12 +238,10 @@ impl Tensor {
         Tensor::where_select(&pos, self, &neg_branch)
     }
 
-    /// Mish activation: `x * tanh(softplus(x))`.
     pub fn mish(&self) -> Self {
         self * &self.softplus().tanh()
     }
 
-    /// Elementwise IEEE 754 NaN test returning boolean (`I1`) tensor.
     pub fn is_nan(&self) -> Self {
         if !self.dtype().is_float() {
             return Tensor::full(&self.shape(), 0.0, Dtype::I1);
@@ -262,7 +249,6 @@ impl Tensor {
         self.ne_tensor(self)
     }
 
-    /// Elementwise infinity (`+inf` or `-inf`) test returning boolean (`I1`) tensor.
     pub fn is_inf(&self) -> Self {
         if !self.dtype().is_float() {
             return Tensor::full(&self.shape(), 0.0, Dtype::I1);
@@ -270,7 +256,6 @@ impl Tensor {
         self.abs().eq_scalar(f64::INFINITY)
     }
 
-    /// Elementwise finiteness test (neither NaN nor infinite) returning boolean (`I1`) tensor.
     pub fn is_finite(&self) -> Self {
         if !self.dtype().is_float() {
             return Tensor::full(&self.shape(), 1.0, Dtype::I1);
@@ -278,7 +263,6 @@ impl Tensor {
         self.abs().lt_scalar(f64::INFINITY)
     }
 
-    /// Replace elements where `mask` (`I1`) is `true` with scalar `value`.
     pub fn masked_fill(&self, mask: &Tensor, value: f64) -> Self {
         let fill = Tensor::constant(value, self.dtype());
         Tensor::where_select(mask, &fill, self)
@@ -292,29 +276,21 @@ impl Tensor {
         }
     }
 
-    /// Elementwise logical AND on boolean (`I1`) tensors (non-boolean inputs are compared `!= 0`).
     pub fn logical_and(&self, other: &Tensor) -> Self {
         self.as_bool().binop("and", &other.as_bool())
     }
 
-    /// Elementwise logical OR on boolean (`I1`) tensors (non-boolean inputs are compared `!= 0`).
     pub fn logical_or(&self, other: &Tensor) -> Self {
         self.as_bool().binop("or", &other.as_bool())
     }
 
-    /// Elementwise logical XOR on boolean (`I1`) tensors (non-boolean inputs are compared `!= 0`).
     pub fn logical_xor(&self, other: &Tensor) -> Self {
         self.as_bool().binop("xor", &other.as_bool())
     }
 
-    /// Elementwise logical NOT on boolean (`I1`) tensors (non-boolean inputs are compared `!= 0`).
     pub fn logical_not(&self) -> Self {
         self.as_bool().unary_op("not")
     }
-
-    // ------------------------------------------------------------------
-    // Comparisons & Conditional Select
-    // ------------------------------------------------------------------
 
     fn cmp_op(&self, dir: &str, other: &Tensor) -> Self {
         let eng = match find_engine(&[self, other]) {
@@ -462,10 +438,6 @@ impl Tensor {
         })
     }
 
-    // ------------------------------------------------------------------
-    // Reductions & Softmax
-    // ------------------------------------------------------------------
-
     fn reduce_op(&self, reducer: &str, init: f64, axes: Option<&[usize]>, mean: bool) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -541,17 +513,14 @@ impl Tensor {
         self.reduce_op("minimum", f64::INFINITY, Some(&[axis]), false)
     }
 
-    /// Product of all elements. Differentiable (including when zeros are present).
     pub fn prod(&self) -> Self {
         self.reduce_op("multiply", 1.0, None, false)
     }
 
-    /// Product of elements along `axis`.
     pub fn prod_axis(&self, axis: usize) -> Self {
         self.reduce_op("multiply", 1.0, Some(&[axis]), false)
     }
 
-    /// Product of elements across `axes`.
     pub fn prod_axes(&self, axes: &[usize]) -> Self {
         self.reduce_op("multiply", 1.0, Some(axes), false)
     }
@@ -564,22 +533,18 @@ impl Tensor {
         }
     }
 
-    /// Logical AND reduction over all elements (returns scalar `I1`).
     pub fn all(&self) -> Self {
         self.bool_reduce("and", 1.0, None)
     }
 
-    /// Logical AND reduction along `axis`.
     pub fn all_axis(&self, axis: usize) -> Self {
         self.bool_reduce("and", 1.0, Some(&[axis]))
     }
 
-    /// Logical OR reduction over all elements (returns scalar `I1`).
     pub fn any(&self) -> Self {
         self.bool_reduce("or", 0.0, None)
     }
 
-    /// Logical OR reduction along `axis`.
     pub fn any_axis(&self, axis: usize) -> Self {
         self.bool_reduce("or", 0.0, Some(&[axis]))
     }
@@ -589,7 +554,6 @@ impl Tensor {
         (&d * &d).mean()
     }
 
-    /// Population variance along `axis`.
     pub fn var_axis(&self, axis: usize) -> Self {
         let rank = self.ndim();
         if axis >= rank {
@@ -608,7 +572,6 @@ impl Tensor {
         self.var().sqrt()
     }
 
-    /// Population standard deviation along `axis`.
     pub fn std_axis(&self, axis: usize) -> Self {
         self.var_axis(axis).sqrt()
     }
@@ -617,28 +580,23 @@ impl Tensor {
         (self * self).sum().sqrt()
     }
 
-    /// L2 norm along `axis`.
     pub fn norm_axis(&self, axis: usize) -> Self {
         (self * self).sum_axis(axis).sqrt()
     }
 
-    /// Base-2 logarithm.
     pub fn log2(&self) -> Self {
         self.log() * std::f64::consts::LOG2_E
     }
 
-    /// Base-10 logarithm.
     pub fn log10(&self) -> Self {
         self.log() * std::f64::consts::LOG10_E
     }
 
-    /// Numerically stable `log(exp(self) + exp(other))`.
     pub fn logaddexp(&self, other: &Tensor) -> Self {
         let m = self.maximum(other);
         &m + &((self - &m).exp() + (other - &m).exp()).log()
     }
 
-    /// Inner product for 1D vectors (`[N] · [N] -> scalar`), or matrix multiply for 2D+ tensors.
     pub fn dot(&self, other: &Tensor) -> Self {
         if self.ndim() == 1 && other.ndim() == 1 {
             if self.shape() != other.shape() {
@@ -654,7 +612,6 @@ impl Tensor {
         }
     }
 
-    /// Outer product of two 1D vectors: `[M]` and `[N]` -> `[M, N]`.
     pub fn outer(&self, other: &Tensor) -> Self {
         let s1 = self.shape();
         let s2 = other.shape();
@@ -667,7 +624,6 @@ impl Tensor {
         self.reshape(&[s1[0], 1]) * other.reshape(&[1, s2[0]])
     }
 
-    /// 3D cross product along the last axis (`[..., 3] x [..., 3] -> [..., 3]`).
     pub fn cross(&self, other: &Tensor) -> Self {
         let s1 = self.shape();
         let s2 = other.shape();
@@ -690,7 +646,6 @@ impl Tensor {
         Self::concat(&[&c0, &c1, &c2], ax)
     }
 
-    /// Kronecker product for 1D (`[M] ⊗ [P] -> [M*P]`) or 2D (`[M, N] ⊗ [P, Q] -> [M*P, N*Q]`) tensors.
     pub fn kron(&self, other: &Tensor) -> Self {
         let s1 = self.shape();
         let s2 = other.shape();
@@ -708,7 +663,6 @@ impl Tensor {
         }
     }
 
-    /// Sum of diagonal entries of a 2D matrix `[M, N]`.
     pub fn trace(&self) -> Self {
         if self.ndim() != 2 {
             return Self::from_error(Error::msg(format!(
@@ -757,7 +711,6 @@ impl Tensor {
         })
     }
 
-    /// Softmax along the last axis.
     pub fn softmax(&self) -> Self {
         let rank = self.ndim();
         if rank == 0 {
@@ -799,7 +752,6 @@ impl Tensor {
         })
     }
 
-    /// Log-softmax along the last axis.
     pub fn log_softmax(&self) -> Self {
         let rank = self.ndim();
         if rank == 0 {
@@ -808,7 +760,6 @@ impl Tensor {
         self.log_softmax_axis(rank - 1)
     }
 
-    /// Log-softmax along `axis`.
     pub fn log_softmax_axis(&self, axis: usize) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -843,10 +794,6 @@ impl Tensor {
         })
     }
 
-    // ------------------------------------------------------------------
-    // Linear Algebra & Shape Manipulation
-    // ------------------------------------------------------------------
-
     #[track_caller]
     pub fn matmul(&self, other: &Tensor) -> Self {
         let eng = match find_engine(&[self, other]) {
@@ -860,8 +807,6 @@ impl Tensor {
         })
     }
 
-    /// Matrix multiplication with an explicit accumulation / output [`Dtype`]
-    /// (e.g. `bf16 x bf16 -> f32`, `f8E4M3FN x f8E4M3FN -> f32`, `f4E2M1FN x f4E2M1FN -> f32`).
     #[track_caller]
     pub fn matmul_in(&self, other: &Tensor, out_dtype: Dtype) -> Self {
         let eng = match find_engine(&[self, other]) {

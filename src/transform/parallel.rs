@@ -41,7 +41,7 @@ impl InputBuf {
 struct CompiledPmapEntry<O> {
     executable: Rc<LoadedExecutable>,
     mlir: String,
-    /// Captured outer buffers replicated once onto each device `0..num_devices`.
+
     captured_per_device: Vec<Vec<Rc<Buffer>>>,
     donated: Vec<bool>,
     out_template: O,
@@ -50,11 +50,6 @@ struct CompiledPmapEntry<O> {
     debug_meta: Vec<(String, Dtype)>,
 }
 
-/// Multi-device data-parallel compiled function created by [`pmap`] (or [`pmap_on`]).
-///
-/// Compiles a single StableHLO SPMD/replicated executable for `num_devices` addressable PJRT
-/// devices and dispatches it across all devices simultaneously with native PJRT collectives
-/// ([`psum`], [`pmean`], [`all_gather`], [`replica_id`]) and no external NCCL bindings.
 pub struct PmapFn<I, O, F> {
     engine: Option<Engine>,
     func: F,
@@ -65,12 +60,6 @@ pub struct PmapFn<I, O, F> {
     _marker: PhantomData<fn(I) -> O>,
 }
 
-/// Compile a Rust closure `I -> O` for multi-device data-parallel execution across addressable
-/// PJRT devices.
-///
-/// Inside `func`, collective primitives ([`psum`], [`pmean`], [`all_gather`], [`replica_id`])
-/// lower directly to StableHLO collectives (`stablehlo.all_reduce`, `stablehlo.all_gather`,
-/// `stablehlo.replica_id`) and compose with [`crate::grad`] / [`crate::value_and_grad`].
 pub fn pmap<I, O, F>(func: F) -> PmapFn<I, O, F>
 where
     I: Module,
@@ -88,7 +77,6 @@ where
     }
 }
 
-/// Compile a closure for multi-device execution on an explicit [`Engine`] instance.
 pub fn pmap_on<I, O, F>(engine: &Engine, func: F) -> PmapFn<I, O, F>
 where
     I: Module,
@@ -112,19 +100,16 @@ where
     O: Module,
     F: Fn(I) -> O,
 {
-    /// Restrict execution to the first `n` addressable devices (defaults to all addressable devices).
     pub fn num_devices(mut self, n: usize) -> Self {
         self.num_devices_override = Some(n.max(1));
         self
     }
 
-    /// Enable or disable PJRT buffer donation (`tf.aliasing_output`, enabled by default).
     pub fn donate(mut self, enabled: bool) -> Self {
         self.donate_buffers = enabled;
         self
     }
 
-    /// Enable mixed-precision autocast (`Dtype::BF16` or `Dtype::F16`) inside this `pmap`.
     pub fn autocast(mut self, dtype: Dtype) -> Self {
         self.autocast_dtype = Some(dtype);
         self
@@ -255,7 +240,6 @@ where
         );
         let executable = engine.compile_with_options(&mlir, n_devs, 1, false)?;
 
-        // Replicate any captured outer tensors onto each participating device once at compile time.
         let captured_outer: Vec<ConcreteTensor> =
             trace.captured.into_iter().map(|(_, c)| c).collect();
         let mut captured_per_device: Vec<Vec<Rc<Buffer>>> = Vec::with_capacity(n_devs);
@@ -287,11 +271,6 @@ where
         Ok(key)
     }
 
-    /// Execute the compiled multi-device function simultaneously across `inputs.len()` devices.
-    ///
-    /// Element `d` of `inputs` is fed to device `d` (moving buffers to device `d` automatically if
-    /// they are not already resident there; buffers produced by [`replicate`], [`shard_batch`], or
-    /// a previous `pmap` call stay on their device with zero copies).
     pub fn call(&self, inputs: Vec<I>) -> Result<Vec<O>> {
         if inputs.is_empty() {
             return Err(Error::msg("pmap::call received an empty device input list"));
@@ -318,7 +297,6 @@ where
         let key = self.get_or_compile(&engine, expected_devs, &inputs[0])?;
         drop(first_leaves);
 
-        // Validate matching leaf shapes/dtypes across all devices before execution.
         let expected_sig = &key.4;
         let mut all_dev_leaves: Vec<Vec<Tensor>> = Vec::with_capacity(expected_devs);
         for (d, item) in inputs.into_iter().enumerate() {
@@ -351,10 +329,8 @@ where
         let cache = self.cache.borrow();
         let entry = cache.get(&key).unwrap();
 
-        // Prepare per-device RNG keys if the traced body uses implicit RNG.
         let mut rng_keys_per_dev: Vec<Option<Buffer>> = Vec::with_capacity(expected_devs);
         if entry.uses_rng {
-            // Derive distinct host u32[2] keys per device from the host RNG counter.
             let base = crate::rng::take_rng_device_buffer(&engine)?;
             let host = engine.download(&base)?;
             let base_words = match host.data() {
@@ -427,7 +403,6 @@ where
         }
 
         if entry.uses_rng {
-            // Advance thread-local RNG state from device 0's updated RNG output.
             if let Some(first_dev) = all_out_bufs.first_mut() {
                 if let Some(next_rng) = first_dev.pop() {
                     crate::rng::store_rng_device_buffer(engine.clone(), next_rng);
@@ -455,7 +430,6 @@ where
         Ok(results)
     }
 
-    /// Return the StableHLO MLIR module generated for `example` across the configured device count.
     pub fn mlir(&self, example: &I) -> Result<String> {
         let in_leaves = leaves(example);
         let engine = self.resolve_engine(&in_leaves)?;
@@ -467,12 +441,6 @@ where
     }
 }
 
-// ---------------------------------------------------------------------------
-// Replication & sharding helpers for data parallelism
-// ---------------------------------------------------------------------------
-
-/// Replicate any [`Module`] (model weights, optimizer state, or tensor) onto all addressable
-/// PJRT devices (`0..num_devices()`), returning one device-resident replica per device.
 pub fn replicate<M: Module>(value: &M) -> Result<Vec<M>> {
     let ls = leaves(value);
     let refs: Vec<&Tensor> = ls.iter().collect();
@@ -484,7 +452,6 @@ pub fn replicate<M: Module>(value: &M) -> Result<Vec<M>> {
     replicate_n(value, n)
 }
 
-/// Replicate any [`Module`] onto the first `n` addressable PJRT devices (`0..n`).
 pub fn replicate_n<M: Module>(value: &M, n: usize) -> Result<Vec<M>> {
     if n == 0 {
         return Err(Error::msg("replicate_n requires n >= 1"));
@@ -504,7 +471,6 @@ pub fn replicate_n<M: Module>(value: &M, n: usize) -> Result<Vec<M>> {
     Ok(replicas)
 }
 
-/// Extract replica `0` from a slice of replicated [`Module`]s onto device `0`.
 pub fn unreplicate<M: Module>(replicas: &[M]) -> Result<M> {
     let first = replicas
         .first()
@@ -521,8 +487,6 @@ pub fn unreplicate<M: Module>(replicas: &[M]) -> Result<M> {
     unflatten(first, &out_leaves)
 }
 
-/// Split a batch tensor along axis `0` evenly across all addressable PJRT devices (`0..num_devices()`),
-/// placing chunk `d` directly onto device `d`.
 pub fn shard_batch(tensor: &Tensor) -> Result<Vec<Tensor>> {
     let engine = match find_engine(&[tensor])? {
         Some(e) => e,
@@ -532,7 +496,6 @@ pub fn shard_batch(tensor: &Tensor) -> Result<Vec<Tensor>> {
     shard_batch_n(tensor, n)
 }
 
-/// Split a batch tensor along axis `0` evenly across `n` addressable devices (`0..n`).
 pub fn shard_batch_n(tensor: &Tensor, n: usize) -> Result<Vec<Tensor>> {
     tensor.check()?;
     if n == 0 {
@@ -553,7 +516,6 @@ pub fn shard_batch_n(tensor: &Tensor, n: usize) -> Result<Vec<Tensor>> {
     Ok(placed)
 }
 
-/// Gather per-device tensor shards back onto device `0` and concatenate them along axis `0`.
 pub fn gather_shards(shards: &[Tensor]) -> Result<Tensor> {
     if shards.is_empty() {
         return Err(Error::msg("gather_shards received an empty slice"));
@@ -572,10 +534,6 @@ pub fn gather_shards(shards: &[Tensor]) -> Result<Tensor> {
     cat.check()?;
     Ok(cat)
 }
-
-// ---------------------------------------------------------------------------
-// Collective operations inside `pmap` / `shard_map`
-// ---------------------------------------------------------------------------
 
 pub(crate) fn all_reduce_tensor(x: &Tensor, reducer: &str, axis_name: Option<&str>) -> Tensor {
     if !is_tracing() {
@@ -645,14 +603,10 @@ pub(crate) fn active_group_size(axis_name: Option<&str>) -> usize {
     .unwrap_or(1)
 }
 
-/// Sum every tensor leaf of `value` across all participating devices (`stablehlo.all_reduce` with
-/// `add`). Acts as the identity outside `pmap` or on a single device.
 pub fn psum<M: Module>(value: &M) -> M {
     module_map(value, |t| all_reduce_tensor(t, "add", None))
 }
 
-/// Average every floating-point tensor leaf of `value` across all participating devices
-/// (`psum(value) / num_devices`). Non-floating leaves are summed. Acts as identity on 1 device.
 pub fn pmean<M: Module>(value: &M) -> M {
     let n = active_group_size(None);
     if n <= 1 {
@@ -670,18 +624,14 @@ pub fn pmean<M: Module>(value: &M) -> M {
     })
 }
 
-/// Compute elementwise maximum of every leaf of `value` across all participating devices.
 pub fn pmax<M: Module>(value: &M) -> M {
     module_map(value, |t| all_reduce_tensor(t, "maximum", None))
 }
 
-/// Compute elementwise minimum of every leaf of `value` across all participating devices.
 pub fn pmin<M: Module>(value: &M) -> M {
     module_map(value, |t| all_reduce_tensor(t, "minimum", None))
 }
 
-/// Gather `tensor` across all participating devices and concatenate along `axis`
-/// (`stablehlo.all_gather`). Multiplies `shape[axis]` by the number of devices.
 pub fn all_gather(tensor: &Tensor, axis: usize) -> Tensor {
     all_gather_in_group(tensor, axis, None)
 }
@@ -829,8 +779,6 @@ pub(crate) fn all_to_all_in_group(
     .unwrap()
 }
 
-/// Return the current replica (or partition) index as a scalar `I32` tensor (`0..num_devices`).
-/// Returns `0` outside `pmap` / `shard_map`.
 pub fn replica_id() -> Tensor {
     if !is_tracing() {
         return Tensor::scalar_i32(0);

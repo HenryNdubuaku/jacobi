@@ -1,9 +1,3 @@
-//! Minimal, zero-dependency FFI bindings to the XLA PJRT C API (ABI v0.113).
-//!
-//! Dynamically loads PJRT plugins (`libpjrt_cpu`, `libpjrt_metal`, `libpjrt_cuda`,
-//! `libpjrt_tpu`, etc.) via `dlopen`/`dlsym` (Unix) or `LoadLibraryA`/`GetProcAddress`
-//! (Windows) without requiring `bindgen`, `libclang`, `protoc`, or external crates.
-
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 use std::collections::HashMap;
@@ -21,9 +15,9 @@ mod dl {
     use super::*;
 
     #[cfg(target_os = "macos")]
-    const RTLD_FLAGS: c_int = 0x2 | 0x4; // RTLD_NOW | RTLD_LOCAL
+    const RTLD_FLAGS: c_int = 0x2 | 0x4;
     #[cfg(not(target_os = "macos"))]
-    const RTLD_FLAGS: c_int = 0x2; // RTLD_NOW | RTLD_LOCAL (0)
+    const RTLD_FLAGS: c_int = 0x2;
 
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
@@ -93,10 +87,6 @@ mod dl {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PJRT C API v0.113 raw types and struct sizes
-// ---------------------------------------------------------------------------
-
 #[repr(C)]
 struct PJRT_Extension_Base {
     struct_size: usize,
@@ -104,7 +94,6 @@ struct PJRT_Extension_Base {
     next: *mut PJRT_Extension_Base,
 }
 
-/// `PJRT_Extension_Type_FFI = 5` (OpenXLA `pjrt_c_api.h`).
 const PJRT_EXTENSION_TYPE_FFI: c_uint = 5;
 
 #[repr(C)]
@@ -671,8 +660,6 @@ struct PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args {
     device_memory_ptr: *mut c_void,
 }
 
-/// Prefix of `PJRT_Api` up through `PJRT_Buffer_ReadyEvent` (stable across all PJRT 0.x versions).
-/// Never copied by value — accessed only via `*const PJRT_Api` returned by `GetPjrtApi()`.
 #[repr(C)]
 struct PJRT_Api {
     struct_size: usize,
@@ -804,7 +791,6 @@ struct PJRT_Api {
     >,
 }
 
-/// Exact PJRT `STRUCT_SIZE` without trailing padding (`offset_of!(T, last) + size_of(last)`).
 const PJRT_BUFFER_ELEMENT_TYPE_ARGS_STRUCT_SIZE: usize =
     std::mem::offset_of!(PJRT_Buffer_ElementType_Args, type_) + std::mem::size_of::<c_uint>();
 const PJRT_EVENT_IS_READY_ARGS_STRUCT_SIZE: usize =
@@ -984,7 +970,6 @@ unsafe extern "C" fn pjrt_kv_put_cb(args: *mut PJRT_KeyValuePutCallback_Args) ->
     }
 }
 
-/// `PJRT_HostBufferSemantics::kImmutableUntilTransferCompletes`
 const HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES: c_uint = 1;
 
 fn pb_write_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -1001,33 +986,30 @@ fn pb_write_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-/// Encode `xla.CompileOptionsProto` with `executable_build_options` (`num_replicas`,
-/// `num_partitions`, `use_spmd_partitioning`).
 fn encode_compile_options(num_replicas: usize, num_partitions: usize, use_spmd: bool) -> Vec<u8> {
     let mut ebo = Vec::new();
-    // field 1: device_ordinal = -1 (automatic device assignment)
+
     ebo.push(0x08);
     pb_write_varint(&mut ebo, (-1i64) as u64);
-    // field 4: num_replicas
+
     ebo.push(0x20);
     pb_write_varint(&mut ebo, num_replicas.max(1) as u64);
-    // field 5: num_partitions
+
     ebo.push(0x28);
     pb_write_varint(&mut ebo, num_partitions.max(1) as u64);
-    // field 6: use_spmd_partitioning
+
     if use_spmd {
         ebo.push(0x30);
         ebo.push(1);
     }
     let mut out = Vec::with_capacity(ebo.len() + 4);
-    // field 3 (wire type 2): executable_build_options
+
     out.push(0x1a);
     pb_write_varint(&mut out, ebo.len() as u64);
     out.extend_from_slice(&ebo);
     out
 }
 
-/// Metadata describing an addressable PJRT hardware device (CPU core group, GPU, or TPU chip).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub index: usize,
@@ -1038,7 +1020,6 @@ pub struct DeviceInfo {
     pub debug_string: String,
 }
 
-/// Device allocator memory statistics returned by `PJRT_Device_MemoryStats`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemoryStats {
     pub device_index: usize,
@@ -1099,10 +1080,6 @@ impl BufferType {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Safe RAII wrappers
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy)]
 pub struct Api {
     ptr: *const PJRT_Api,
@@ -1110,14 +1087,12 @@ pub struct Api {
     minor: i32,
 }
 
-// SAFETY: PJRT_Api points to a static vtable inside a process-lifetime loaded plugin.
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
 static PLUGIN_CACHE: OnceLock<Mutex<HashMap<String, Api>>> = OnceLock::new();
 
 impl Api {
-    /// Load (or retrieve from cache) a PJRT plugin shared library and initialize it.
     pub fn load(path: &str) -> Result<Self> {
         let cache = PLUGIN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let mut guard = cache
@@ -1174,12 +1149,10 @@ impl Api {
         }
     }
 
-    /// Return whether this PJRT plugin advertises `PJRT_FFI_Extension`.
     pub fn has_ffi_extension(&self) -> bool {
         self.find_extension(PJRT_EXTENSION_TYPE_FFI).is_some()
     }
 
-    /// Register a typed XLA FFI handler (`XLA_FFI_Handler*`) via `PJRT_FFI_Extension`.
     pub fn register_ffi_handler(
         &self,
         target_name: &str,
@@ -1344,7 +1317,6 @@ impl Api {
                 .ok()
                 .filter(|s| !s.is_empty());
 
-            // Pre-reserve so Vec reallocations never invalidate raw pointers in PJRT_NamedValue.
             opt_names.reserve(5);
             opt_str_vals.reserve(1);
             if let Some(frac) = mem_frac {
@@ -1769,8 +1741,7 @@ impl Client {
                 .raw()
                 .PJRT_Client_Compile
                 .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Client_Compile"))?;
-            // LLVM's MemoryBuffer (used by jax-metal and other PJRT MLIR parsers) requires a
-            // trailing NUL byte immediately past `code_size`.
+
             let mut nul_buf = Vec::with_capacity(mlir.len() + 1);
             nul_buf.extend_from_slice(mlir);
             nul_buf.push(0);
@@ -1989,14 +1960,12 @@ impl Drop for LoadedExecutable {
     }
 }
 
-/// Asynchronous device completion handle backed by a PJRT event.
 pub struct PendingEvent {
     api: Api,
     ptr: *mut PJRT_Event,
 }
 
 impl PendingEvent {
-    /// Non-blocking check for whether the device execution has finished.
     pub fn is_ready(&self) -> Result<bool> {
         if self.ptr.is_null() {
             return Ok(true);
@@ -2016,7 +1985,6 @@ impl PendingEvent {
         }
     }
 
-    /// Block until the device execution completes and surface any runtime error.
     pub fn wait(mut self) -> Result<()> {
         let ev = std::mem::replace(&mut self.ptr, ptr::null_mut());
         unsafe { self.api.await_event(ev) }
@@ -2078,8 +2046,6 @@ impl LoadedExecutable {
         self.executable()?.serialize()
     }
 
-    /// Dispatch execution asynchronously on the PJRT device, returning output buffer handles
-    /// immediately alongside a [`PendingEvent`] that signals completion.
     pub fn execute_async(&self, inputs: &[&Buffer]) -> Result<(Vec<Buffer>, Option<PendingEvent>)> {
         let num_outputs = self.num_outputs;
         let arg_ptrs: Vec<*mut PJRT_Buffer> = inputs.iter().map(|b| b.ptr).collect();
@@ -2145,8 +2111,6 @@ impl LoadedExecutable {
         Ok(buffers)
     }
 
-    /// Execute a multi-replica or SPMD executable across `per_device_inputs.len()` addressable
-    /// devices simultaneously, returning one output buffer vector per device.
     pub fn execute_multi(&self, per_device_inputs: &[Vec<&Buffer>]) -> Result<Vec<Vec<Buffer>>> {
         let num_devices = per_device_inputs.len();
         if num_devices == 0 {
@@ -2364,7 +2328,6 @@ impl Buffer {
         match copy_res {
             Ok(buf) => Ok(buf),
             Err(_) => {
-                // Some backends disallow same-device CopyToDevice; bounce through host onto dst_dev.
                 let (ty, dims, bytes) = self.to_host_bytes()?;
                 let i64_dims: Vec<i64> = dims.iter().map(|&d| d as i64).collect();
                 self.client
@@ -2378,8 +2341,6 @@ impl Buffer {
         self.copy_to_device(idx)
     }
 
-    /// Acquire an external reference count and return the raw opaque device memory pointer
-    /// (zero-copy DLPack export). Must be paired with [`Buffer::release_external_ref`].
     pub fn acquire_external_data_ptr(&self) -> Result<*mut c_void> {
         self.await_ready()?;
         unsafe {
@@ -2429,7 +2390,6 @@ impl Buffer {
         }
     }
 
-    /// Release an external reference previously acquired by [`Buffer::acquire_external_data_ptr`].
     pub fn release_external_ref(&self) -> Result<()> {
         unsafe {
             let api = self.client.api();
@@ -2463,7 +2423,7 @@ impl Buffer {
                 .raw()
                 .PJRT_Buffer_ToHostBuffer
                 .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Buffer_ToHostBuffer"))?;
-            // First call with dst = null queries the required byte size.
+
             let mut args = PJRT_Buffer_ToHostBuffer_Args {
                 struct_size: std::mem::size_of::<PJRT_Buffer_ToHostBuffer_Args>(),
                 extension_start: ptr::null_mut(),

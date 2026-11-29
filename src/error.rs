@@ -11,8 +11,6 @@ impl Error {
         Self(s.into())
     }
 
-    /// Attach a caller source location (`at file:line:col`) if the error does not already
-    /// carry a source trace from an earlier failing op.
     pub fn with_location(self, loc: &'static Location<'static>) -> Self {
         if self.0.contains("\n  at ") {
             return self;
@@ -26,7 +24,6 @@ impl Error {
         ))
     }
 
-    /// Attach a named operation context (such as `"matmul"` or `"reshape"`) plus caller location.
     pub fn with_op_location(self, op: &str, loc: &'static Location<'static>) -> Self {
         if self.0.contains("\n  at ") {
             return self;

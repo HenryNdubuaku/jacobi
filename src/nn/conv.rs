@@ -3,9 +3,6 @@ use jacobi_macros::module;
 use crate::rng::{InitRng, with_default_rng};
 use crate::tensor::Tensor;
 
-/// 1D convolution layer (`NLC` / `LC` layout, kernel `[KL, C_in / groups, C_out]`).
-///
-/// Supports standard, grouped (`.groups(g)`), and depthwise (`Conv1d::depthwise(...)`) convolutions.
 #[module]
 #[derive(Debug)]
 pub struct Conv1d {
@@ -75,11 +72,6 @@ impl Conv1d {
     }
 }
 
-/// 2D convolution layer (`NHWC` / `HWC` layout, kernel `[KH, KW, C_in / groups, C_out]`).
-///
-/// Constructor follows PyTorch argument order: `Conv2d::new(in_channels, out_channels, kernel_size)`.
-/// Defaults to `stride = 1`, `groups = 1`, and symmetric same-padding `(kernel_size - 1) / 2`.
-/// Supports grouped (`Conv2d::grouped`) and depthwise (`Conv2d::depthwise`) convolutions.
 #[module]
 #[derive(Debug)]
 pub struct Conv2d {
@@ -91,7 +83,6 @@ pub struct Conv2d {
 }
 
 impl Conv2d {
-    /// Create a square `kernel_size x kernel_size` Conv2d (`in_channels -> out_channels`).
     pub fn new(in_channels: usize, out_channels: usize, kernel_size: usize) -> Self {
         with_default_rng(|rng| {
             Self::with_rng_grouped(
@@ -104,7 +95,6 @@ impl Conv2d {
         })
     }
 
-    /// Create a grouped `kernel_size x kernel_size` Conv2d.
     pub fn grouped(
         in_channels: usize,
         out_channels: usize,
@@ -122,12 +112,10 @@ impl Conv2d {
         })
     }
 
-    /// Create a depthwise `kernel_size x kernel_size` Conv2d (`groups = channels`).
     pub fn depthwise(channels: usize, kernel_size: usize) -> Self {
         Self::grouped(channels, channels, kernel_size, channels)
     }
 
-    /// Create a non-square `[kh, kw]` Conv2d (`in_channels -> out_channels`).
     pub fn new_2d(in_channels: usize, out_channels: usize, kernel_size: [usize; 2]) -> Self {
         with_default_rng(|rng| {
             Self::with_rng_grouped(rng, in_channels, out_channels, kernel_size, 1)
@@ -194,7 +182,6 @@ impl Conv2d {
     }
 }
 
-/// 3D convolution layer (`NDHWC` / `DHWC` layout, kernel `[KD, KH, KW, C_in / groups, C_out]`).
 #[module]
 #[derive(Debug)]
 pub struct Conv3d {
@@ -287,7 +274,6 @@ impl Conv3d {
     }
 }
 
-/// 1D transposed convolution layer (`NLC` / `LC` layout, kernel `[KL, C_in, C_out]`).
 #[module]
 #[derive(Debug)]
 pub struct ConvTranspose1d {
@@ -344,7 +330,6 @@ impl ConvTranspose1d {
     }
 }
 
-/// 2D transposed convolution layer (`NHWC` / `HWC` layout, kernel `[KH, KW, C_in, C_out]`).
 #[module]
 #[derive(Debug)]
 pub struct ConvTranspose2d {

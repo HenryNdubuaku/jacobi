@@ -1,6 +1,3 @@
-//! General Einstein summation (`einsum`) lowered to StableHLO `dot_general`, `transpose`,
-//! `reduce`, and diagonal `gather`.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::{Error, Result};
@@ -8,18 +5,11 @@ use crate::ir::graph::{BVal, Dtype, Graph, OpKind, Val, per_shape};
 use crate::ir::trace::{find_engine, trace_or_eager};
 use crate::tensor::Tensor;
 
-/// Evaluate Einstein summation notation over one or more tensors.
-///
-/// Supports explicit (`"ij,jk->ik"`, `"bhqd,bhkd->bhqk"`, `"...ij,...jk->...ik"`, `"ii->"`)
-/// and implicit (`"ij,jk"`) subscripts, diagonals, traces, outer products, and multi-operand
-/// contractions. Differentiable through `grad` and compatible with `jit`, `vmap`, and `autocast`.
 #[track_caller]
 pub fn einsum(subscripts: &str, operands: &[&Tensor]) -> Tensor {
     einsum_impl(subscripts, operands, None)
 }
 
-/// Evaluate Einstein summation notation with an explicit accumulation and output [`Dtype`]
-/// (e.g. `BF16 x BF16 -> F32` or `I8 x I8 -> I32`).
 #[track_caller]
 pub fn einsum_in(subscripts: &str, operands: &[&Tensor], out_dtype: Dtype) -> Tensor {
     einsum_impl(subscripts, operands, Some(out_dtype))
@@ -57,7 +47,6 @@ fn einsum_impl(subscripts: &str, operands: &[&Tensor], out_dtype: Option<Dtype>)
             })
             .collect();
 
-        // Prepend synthetic internal labels (chars '\u{E000}'..) for any active vmap batch axes.
         let batch_labels: Vec<char> = (0..bdims)
             .map(|i| char::from_u32(0xE000 + i as u32).unwrap())
             .collect();
@@ -66,7 +55,6 @@ fn einsum_impl(subscripts: &str, operands: &[&Tensor], out_dtype: Option<Dtype>)
         let (in_labels, out_labels) =
             resolve_ellipses(&raw_inputs, raw_output, &aligned, bdims, &batch_labels)?;
 
-        // Validate dimension sizes for shared labels.
         let mut dim_sizes: HashMap<char, usize> = HashMap::new();
         for (val, labels) in aligned.iter().zip(&in_labels) {
             if val.shape.len() != labels.len() {
@@ -90,14 +78,12 @@ fn einsum_impl(subscripts: &str, operands: &[&Tensor], out_dtype: Option<Dtype>)
             }
         }
 
-        // Collapse any repeated labels within individual operands (diagonals / traces).
         let mut cur_vals: Vec<(Val, Vec<char>)> = Vec::with_capacity(aligned.len());
         for (val, labels) in aligned.into_iter().zip(in_labels) {
             let (v, ls) = collapse_repeated(&mut tr.graph, val, labels)?;
             cur_vals.push((v, ls));
         }
 
-        // Contract operands left-to-right.
         let (mut acc_val, mut acc_labels) = cur_vals.remove(0);
         if cur_vals.is_empty() {
             if let Some(dt) = out_dtype {
@@ -124,7 +110,6 @@ fn einsum_impl(subscripts: &str, operands: &[&Tensor], out_dtype: Option<Dtype>)
             }
         }
 
-        // Final reduction + transpose to match exact output label order.
         let final_val = finalize_single(&mut tr.graph, acc_val, &acc_labels, &out_labels)?;
         Ok(BVal {
             val: final_val,
@@ -211,7 +196,6 @@ fn resolve_ellipses(
     bdims: usize,
     batch_labels: &[char],
 ) -> Result<(Vec<Vec<char>>, Vec<char>)> {
-    // Determine ellipsis rank from operands using '...'.
     let mut ell_rank: Option<usize> = None;
     for (sub, val) in raw_in.iter().zip(aligned) {
         let user_rank = val.shape.len() - bdims;
@@ -260,7 +244,7 @@ fn resolve_ellipses(
                 ls.extend_from_slice(&ell_labels);
                 ls.extend_from_slice(after);
             }
-            // Validate no duplicate output labels and all exist in inputs.
+
             let all_in: HashSet<char> = in_labels.iter().flatten().copied().collect();
             let mut seen = HashSet::new();
             for &ch in &ls {
@@ -280,7 +264,6 @@ fn resolve_ellipses(
             ls
         }
         None => {
-            // Implicit mode: batch labels + ellipsis + alphabetically sorted single-occurrence labels.
             let mut counts: BTreeMap<char, usize> = BTreeMap::new();
             for ls in &in_labels {
                 for &ch in ls {
@@ -303,7 +286,6 @@ fn resolve_ellipses(
     Ok((in_labels, out_labels))
 }
 
-/// Extract diagonal for any label appearing more than once in the same operand.
 fn collapse_repeated(
     graph: &mut Graph,
     mut val: Val,
@@ -323,7 +305,7 @@ fn collapse_repeated(
             return Ok((val, labels));
         };
         let n = val.shape[i];
-        // Move axes (i, j) to the front, extract diagonal via flat gather, keep one copy of label.
+
         let rank = val.shape.len();
         let mut perm = vec![i, j];
         let mut new_labels = vec![labels[i]];
@@ -369,7 +351,6 @@ fn contract_pair(
     needed_after: &HashSet<char>,
     out_dtype: Option<Dtype>,
 ) -> Result<(Val, Vec<char>)> {
-    // Reduce away any axis that appears only in lhs (not in rhs and not needed later).
     let lhs_reduce: Vec<usize> = lhs_labels
         .iter()
         .enumerate()

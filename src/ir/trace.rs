@@ -16,7 +16,6 @@ pub struct LoopRngFrame {
     pub iter_arg: Option<Val>,
 }
 
-/// Active multi-device collective topology attached to a traced `pmap` or `shard_map` scope.
 #[derive(Debug, Clone)]
 pub struct CollectiveContext {
     pub num_devices: usize,
@@ -117,9 +116,6 @@ impl ActiveTrace {
         }
     }
 
-    /// Emit a scalar value in the graph. Inside lazy eager mode, non-trivial scalars are passed
-    /// as dynamic scalar `Input` parameters so varying `f64` values (such as a learning-rate
-    /// schedule) reuse the exact same compiled XLA executable with zero recompilations.
     pub fn scalar_or_const(&mut self, value: f64, dtype: Dtype) -> Val {
         if self.is_lazy
             && matches!(
@@ -153,8 +149,6 @@ impl ActiveTrace {
         BVal { val, bdims: 0 }
     }
 
-    /// Ensure an RNG key (`tensor<2xui32>`) is active in the current scope (lazily creating
-    /// either a hidden loop-carried `IterArg` or a hidden function `Input` parameter).
     pub fn ensure_rng_key(&mut self) -> Val {
         if let Some(ref cur) = self.rng_current {
             return cur.clone();
@@ -173,7 +167,6 @@ impl ActiveTrace {
         param
     }
 
-    /// Draw a fresh independent PRNG key inside this trace and advance the implicit RNG state.
     pub fn next_rng_key(&mut self) -> Result<Val> {
         let cur = self.ensure_rng_key();
         let (draw, next) = crate::rng::threefry_split(&mut self.graph, &cur)?;
@@ -181,7 +174,6 @@ impl ActiveTrace {
         Ok(draw)
     }
 
-    /// Push a loop-carried RNG scope before tracing a compiled `while`/`for_loop` body.
     pub fn push_loop_rng(&mut self) {
         let outer_rng = self.rng_current.take();
         self.loop_rng_stack.push(LoopRngFrame {
@@ -190,8 +182,6 @@ impl ActiveTrace {
         });
     }
 
-    /// Pop the current loop RNG scope, restoring the outer RNG state and returning
-    /// `(loop_iter_arg, body_final_rng)` if any random op ran inside the loop body.
     pub fn pop_loop_rng(&mut self) -> Option<(Val, Val)> {
         let body_final = self.rng_current.take();
         let frame = self.loop_rng_stack.pop()?;
@@ -202,8 +192,6 @@ impl ActiveTrace {
         }
     }
 
-    /// Lift any `Tensor` (already traced in this trace, or concrete captured from outer scope)
-    /// into a `BVal` inside this `ActiveTrace`.
     pub fn lift(&mut self, t: &Tensor) -> Result<BVal> {
         match &t.inner {
             TensorInner::Traced(tr) => {
@@ -230,8 +218,6 @@ impl ActiveTrace {
                 Ok(BVal { val, bdims: 0 })
             }
             TensorInner::Lazy(h) => {
-                // Fast path: if this lazy tensor belongs to the SAME pending lazy graph we are
-                // currently extending, reuse its SSA node directly with zero flush!
                 let pending_same = match &*h.slot.borrow() {
                     LazySlot::Pending { graph_id, val } if *graph_id == self.trace_id => {
                         Some(val.clone())
@@ -343,16 +329,10 @@ thread_local! {
     static DEBUG_PRINT_CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
-/// Return how many fused lazy-eager XLA flushes have occurred on the current thread.
 pub fn lazy_flush_count() -> u64 {
     LAZY_FLUSH_COUNT.with(|c| c.get())
 }
 
-/// Flush any pending lazy-eager operations on the current thread into one fused XLA execution.
-///
-/// Called automatically whenever tensor values are read (`.item()`, `.to_host()`, `.save()`,
-/// `debug_print`), passed into `jit`/`pmap`/`shard_map`, or when the pending graph reaches
-/// `128` ops. Calling `sync()` manually is optional and useful for benchmarking boundaries.
 pub fn flush_lazy_graph() {
     let Some(lazy) = LAZY_STATE.with(|cell| cell.borrow_mut().take()) else {
         return;
@@ -514,15 +494,12 @@ pub fn flush_lazy_graph() {
     }
 }
 
-/// Enable or disable runtime `NaN`/`Inf` checking on all floating-point outputs produced by
-/// eager ops, `eval`, `jit`, `pmap`, and `shard_map` (also enabled when `JACOBI_DEBUG_NANS=1`).
 pub fn set_debug_nans(enabled: bool) {
     DEBUG_NANS.with(|cell| {
         *cell.borrow_mut() = enabled;
     });
 }
 
-/// Return whether `NaN`/`Inf` runtime checking is currently enabled.
 pub fn debug_nans_enabled() -> bool {
     DEBUG_NANS.with(|cell| *cell.borrow())
         || std::env::var("JACOBI_DEBUG_NANS").ok().as_deref() == Some("1")
@@ -540,7 +517,6 @@ impl Drop for DebugNansGuard {
     }
 }
 
-/// Run a closure with runtime `NaN`/`Inf` checking temporarily set to `enabled`.
 pub fn with_debug_nans<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     let prev = DEBUG_NANS.with(|cell| {
         let old = *cell.borrow();
@@ -551,7 +527,6 @@ pub fn with_debug_nans<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Check a concrete floating-point tensor for `NaN` or `Inf` when `debug_nans` is enabled.
 pub(crate) fn check_tensor_nans(label: &str, tensor: &Tensor) -> Result<()> {
     if !debug_nans_enabled() || !tensor.dtype().is_float() {
         return Ok(());
@@ -592,7 +567,6 @@ impl Drop for DebugCaptureGuard {
     }
 }
 
-/// Run a closure while capturing all [`debug_print`] output lines instead of printing to stderr.
 pub fn with_debug_print_capture<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
     let prev = DEBUG_PRINT_CAPTURE.with(|cell| cell.borrow_mut().replace(Vec::new()));
     let mut guard = DebugCaptureGuard { prev };
@@ -645,11 +619,6 @@ pub(crate) fn emit_debug_host(label: &str, host: &crate::runtime::HostTensor, dt
     ));
 }
 
-/// Inspect a tensor's runtime values both eagerly and inside compiled `jit`, `eval`, `grad`,
-/// `pmap`, and `shard_map` blocks without breaking compilation or autodiff.
-///
-/// Inside a trace, the value is tapped as an auxiliary output and printed as soon as the compiled
-/// execution finishes.
 pub fn debug_print(label: &str, tensor: &Tensor) {
     if is_tracing() {
         let _ = with_active_trace(|tr| {
@@ -665,13 +634,10 @@ pub fn debug_print(label: &str, tensor: &Tensor) {
     }
 }
 
-/// Return the currently active matmul/conv [`Precision`] policy.
 pub fn active_precision() -> Precision {
     ACTIVE_PRECISION.with(|cell| *cell.borrow())
 }
 
-/// Set the thread-local default [`Precision`] for matmul, `einsum`, and convolutions
-/// (e.g. `set_default_precision(Precision::Highest)` to disable TF32 rounding).
 pub fn set_default_precision(precision: Precision) {
     ACTIVE_PRECISION.with(|cell| {
         *cell.borrow_mut() = precision;
@@ -690,9 +656,6 @@ impl Drop for PrecisionGuard {
     }
 }
 
-/// Run a closure under an explicit matmul/conv [`Precision`] policy (`Default`, `High`, or `Highest`).
-///
-/// Propagates into both forward and backward passes (and JVP) for `matmul`, `einsum`, and convolutions.
 pub fn with_precision<R>(precision: Precision, f: impl FnOnce() -> R) -> R {
     let prev = ACTIVE_PRECISION.with(|cell| {
         let old = *cell.borrow();
@@ -703,7 +666,6 @@ pub fn with_precision<R>(precision: Precision, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Return the currently active mixed-precision autocast dtype (`Some(Dtype::BF16)` or `Some(Dtype::F16)`), if any.
 pub fn active_autocast() -> Option<Dtype> {
     AUTOCAST_DTYPE.with(|cell| *cell.borrow())
 }
@@ -720,10 +682,6 @@ impl Drop for AutocastGuard {
     }
 }
 
-/// Run a closure under a mixed-precision autocast policy (`Dtype::BF16` or `Dtype::F16`).
-///
-/// Compute-heavy ops (`matmul`, `conv1d`/`conv2d`/`conv3d`, `einsum`) cast `f32` inputs to
-/// `dtype` with `f32` accumulation while keeping parameters, reductions, norms, and losses in `f32`.
 pub fn with_autocast<R>(dtype: Dtype, f: impl FnOnce() -> R) -> R {
     let prev = AUTOCAST_DTYPE.with(|cell| cell.borrow_mut().replace(dtype));
     let _guard = AutocastGuard { prev };
@@ -746,8 +704,6 @@ impl Drop for TraceGuard {
     }
 }
 
-/// Push a fresh `ActiveTrace` onto the thread-local stack, run `f`, and return both `f`'s
-/// result and the completed `ActiveTrace`. Always restores any previous trace even on panic.
 pub fn with_new_trace<R>(f: impl FnOnce() -> R) -> (R, ActiveTrace) {
     if !is_tracing() {
         flush_lazy_graph();
@@ -764,7 +720,6 @@ pub fn with_new_trace<R>(f: impl FnOnce() -> R) -> (R, ActiveTrace) {
     (out, trace)
 }
 
-/// Access the currently active trace mutably.
 pub fn with_active_trace<R>(f: impl FnOnce(&mut ActiveTrace) -> R) -> Option<R> {
     ACTIVE_TRACE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -772,7 +727,6 @@ pub fn with_active_trace<R>(f: impl FnOnce(&mut ActiveTrace) -> R) -> Option<R> 
     })
 }
 
-/// Execute an op either inside the active trace (`jit`/`grad`/`vmap`) or lazily fused in eager mode.
 #[track_caller]
 pub fn trace_or_eager(
     engine_hint: Option<&Engine>,
@@ -801,7 +755,6 @@ pub fn trace_or_eager(
 
     let max_nodes = lazy_max_nodes();
 
-    // If a pending lazy graph belongs to a different Engine or exceeded the batch cap, flush it.
     let need_pre_flush = LAZY_STATE.with(|cell| {
         cell.borrow()
             .as_ref()
@@ -811,7 +764,6 @@ pub fn trace_or_eager(
         flush_lazy_graph();
     }
 
-    // Take or create the thread-local pending LazyGraph for `engine`.
     let mut lazy = LAZY_STATE
         .with(|cell| cell.borrow_mut().take())
         .unwrap_or_else(|| LazyGraph {
@@ -820,7 +772,6 @@ pub fn trace_or_eager(
             handles: Vec::new(),
         });
 
-    // Snapshot graph lengths so an error in `f` never corrupts earlier live lazy tensors.
     let prev_nodes = lazy.trace.graph.nodes.len();
     let prev_caps = lazy.trace.captured.len();
     let prev_scalars = lazy.trace.scalar_args.len();
@@ -828,7 +779,6 @@ pub fn trace_or_eager(
     let prev_rng_param = lazy.trace.rng_param_id;
     let prev_rng_cur = lazy.trace.rng_current.clone();
 
-    // Install `lazy.trace` as `ACTIVE_TRACE` so nested helper ops fuse directly into it.
     let prev_active = ACTIVE_TRACE.with(|cell| cell.borrow_mut().replace(lazy.trace));
     let mut guard = TraceGuard { prev: prev_active };
     let res = with_active_trace(f).unwrap();
@@ -847,7 +797,6 @@ pub fn trace_or_eager(
         Err(e) => (None, Some(trace.error.take().unwrap_or(e))),
     };
     if let Some(err) = err_opt {
-        // Roll back any partial nodes/captures/scalars emitted by the failing op.
         trace.graph.nodes.truncate(prev_nodes);
         if trace.captured.len() > prev_caps {
             for (_, c) in trace.captured.drain(prev_caps..) {
@@ -859,7 +808,7 @@ pub fn trace_or_eager(
         trace.debug_prints.truncate(prev_debug);
         trace.rng_param_id = prev_rng_param;
         trace.rng_current = prev_rng_cur;
-        // Clear CSE intern table for safety after truncating nodes.
+
         trace.graph.interned = vec![HashMap::new()];
         lazy.trace = trace;
         LAZY_STATE.with(|cell| {
@@ -901,7 +850,6 @@ pub fn trace_or_eager(
     tensor
 }
 
-/// Find an `Engine` from a slice of tensors (returning the first error if any tensor is an Error).
 pub fn find_engine(tensors: &[&Tensor]) -> Result<Option<Engine>> {
     let mut engine: Option<Engine> = None;
     for t in tensors {

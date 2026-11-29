@@ -24,14 +24,6 @@ jobs:
         with:
           ref: main
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build Rust API docs
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps
-
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -45,8 +37,6 @@ jobs:
           mkdir -p docs/assets
           cp assets/banner.png docs/assets/banner.png
           mkdocs build --strict
-          mkdir -p site/api
-          cp -r target/doc/* site/api/
           touch site/.nojekyll
 
       - name: Configure Pages

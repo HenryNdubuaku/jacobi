@@ -21,8 +21,6 @@ fn test_moe_swiglu_dispatch_matches_dense_forward_and_grad() {
     let w_up = randn(&[n_experts, h, inter]) * 0.2;
     let w_down = randn(&[n_experts, inter, h]) * 0.2;
 
-    // Sparse capacity-bounded path (cap = ceil(2.5 * 32 * 2 / 8) = 24 < 32, so sparse path runs
-    // with generous headroom so no token is dropped -> exact match with dense MoE!).
     let cfg = MoeDispatchConfig::default().capacity_factor(2.5);
 
     let sparse_loss_fn = |(x, rw, wg, wu, wd): (Tensor, Tensor, Tensor, Tensor, Tensor)| {
@@ -165,7 +163,6 @@ fn test_efficient_adamw_dp_sync_and_hybrid_mesh() {
     let _eng = cpu_engine();
     let n = num_devices().expect("num_devices");
 
-    // Verify Mesh::hybrid_dp_ep builds a valid 2D mesh with axes ["dp", "ep"].
     let hybrid = Mesh::hybrid_dp_ep().expect("hybrid_dp_ep");
     assert_eq!(hybrid.axis_names(), &["dp", "ep"]);
     assert_eq!(
@@ -173,7 +170,6 @@ fn test_efficient_adamw_dp_sync_and_hybrid_mesh() {
         n
     );
 
-    // Build a 2D mesh where dp=n, ep=1 so every CPU device is a DP replica with distinct input.
     let mesh = Mesh::new(&["dp", "ep"], &[n, 1]).unwrap();
     manual_seed(123);
     let layer = Linear::new(16, 16);
@@ -351,9 +347,6 @@ fn test_remat_tiled_flash_attention_inside_for_loop_plus_chunked_lm_head() {
     let _eng = cpu_engine();
     manual_seed(77);
 
-    // Exercises the exact production training stack:
-    //   for_loop(2 layers) containing causal block-tiled `flash_attention` (which uses `remat`)
-    //   followed by `chunked_lm_head_loss` (a second `for_loop` over token chunks).
     let (b, s, h, v) = (1, 1024, 16, 32);
     let x = randn(&[b, s, h]) * 0.1;
     let w_proj = randn(&[2, h, h]) * 0.1;
@@ -390,13 +383,12 @@ fn test_all_to_all_axis_and_moe_all_to_all_exact_forward_and_grad() {
     let n = num_devices().expect("num_devices");
     manual_seed(314);
 
-    // 1. Direct AllToAll forward + VJP test across all CPU devices.
     let mesh = Mesh::new(&["ep"], &[n]).unwrap();
     let a2a_fn = shard_map(mesh.clone(), vec![], vec![], |x: Tensor| {
         let (loss, g) = value_and_grad(
             |v: Tensor| {
                 let y = all_to_all_axis(&v, "ep", 0, 1);
-                // Weighted sum so adjoint AllToAll is non-trivial across ranks.
+
                 let w = Tensor::arange(1.0, (y.numel() + 1) as f64, 1.0).reshape(&y.shape());
                 (&y * &w).sum()
             },
@@ -416,7 +408,7 @@ fn test_all_to_all_axis_and_moe_all_to_all_exact_forward_and_grad() {
         assert!(loss.to_vec_f32().unwrap()[0].is_finite());
         let gv = g.to_vec_f32().unwrap();
         assert_eq!(gv.len(), n * 2);
-        // Device d sent slice r to rank r where it landed at column d*2..d*2+2 (weights 2d+1, 2d+2).
+
         for r in 0..n {
             let e0 = (2 * d + 1) as f32;
             let e1 = (2 * d + 2) as f32;
@@ -429,7 +421,6 @@ fn test_all_to_all_axis_and_moe_all_to_all_exact_forward_and_grad() {
         }
     }
 
-    // 2. Multi-device token-sharded `moe_swiglu_dispatch_all_to_all` matches single-device dense MoE!
     let s_local = 8;
     let s_total = s_local * n;
     let h = 16;
@@ -444,7 +435,6 @@ fn test_all_to_all_axis_and_moe_all_to_all_exact_forward_and_grad() {
     let wu_all = randn(&[n_experts, h, inter]) * 0.2;
     let wd_all = randn(&[n_experts, inter, h]) * 0.2;
 
-    // Single-device exact dense reference over all `s_total` tokens.
     let (ref_loss, (ref_gx, ref_gr, ref_gwg, ref_gwu, ref_gwd)) = value_and_grad(
         |(x, rw, wg, wu, wd): (Tensor, Tensor, Tensor, Tensor, Tensor)| {
             let logits = x.matmul(&rw);
@@ -467,8 +457,6 @@ fn test_all_to_all_axis_and_moe_all_to_all_exact_forward_and_grad() {
         ),
     );
 
-    // Multi-device token-sharded All-to-All MoE across `n` devices.
-    // Generous capacity_factor = 4.0 so zero tokens drop -> exact match!
     let cfg = MoeDispatchConfig::default().capacity_factor(4.0);
     let ep_fn = shard_map(
         mesh,
@@ -589,8 +577,6 @@ fn test_for_loop_inplace_scatter_outer_grad_exact() {
     let x0 = randn(&[b, h]) * 0.2;
     let w = randn(&[l, h, h]) * 0.2;
 
-    // Looped layers (visit each weight twice: 0,1,2,3,4,5,0,1,2,3,4,5) to verify both
-    // disjoint and overlapping slice scatter-add accumulation in `vjp_checkpointed_while`.
     let loop_fn = |(x, w): (Tensor, Tensor)| {
         let out = for_loop(l * 2, x, |step, st| {
             let idx = step.modulo(&Tensor::full(&[], l as f64, Dtype::I64));
@@ -632,7 +618,6 @@ fn test_generalized_nn_primitives_non_divisible_chunks_and_3d_moe() {
     let _eng = cpu_engine();
     manual_seed(321);
 
-    // 1. Non-divisible chunked LM-head & cross-entropy (30 tokens with chunk_tokens = 8 -> 3*8 + 6)
     let (b, t, h, v) = (2, 15, 8, 24);
     let hidden = randn(&[b, t, h]) * 0.2;
     let lm_w = randn(&[h, v]) * 0.2;
@@ -700,7 +685,6 @@ fn test_generalized_nn_primitives_non_divisible_chunks_and_3d_moe() {
         );
     }
 
-    // 2. nn::rms_norm matches RmsNorm::forward and nn::quantized_matmul handles FP8 & BF16 weights
     let rn = RmsNorm::new(h).eps(1e-6);
     let y_layer = rn.forward(&hidden).to_vec_f32().unwrap();
     let y_fn = nn::rms_norm(&hidden, &rn.gain, 1e-6).to_vec_f32().unwrap();
@@ -716,7 +700,6 @@ fn test_generalized_nn_primitives_non_divisible_chunks_and_3d_moe() {
     assert_eq!(q_out.shape(), vec![b, t, h]);
     q_out.check().unwrap();
 
-    // 3. 3D [B, T, H] moe_swiglu_dispatch_all_to_all matches flattened 2D [B*T, H]
     let (e, k, inter) = (4, 2, 12);
     let x3 = randn(&[b, t, h]) * 0.2;
     let r_logits = x3.matmul(&(randn(&[h, e]) * 0.2));

@@ -85,7 +85,6 @@ impl Dtype {
         }
     }
 
-    /// Maximum finite representable magnitude for floating-point dtypes.
     pub fn max_finite(self) -> f64 {
         match self {
             Dtype::F4E2M1FN => 6.0,
@@ -123,7 +122,6 @@ pub fn per_shape(v: &BVal) -> Vec<usize> {
     v.val.shape[v.bdims..].to_vec()
 }
 
-/// Standard NumPy/PyTorch broadcasting: aligns trailing dimensions and stretches size-1 dims.
 pub fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     let n = a.len().max(b.len());
     let mut out = vec![0; n];
@@ -154,8 +152,6 @@ pub fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     Ok(out)
 }
 
-/// Metadata attached to a compiled `for_loop` `While` node when traced inside `grad(...)`,
-/// enabling O(1)-graph-size reverse-mode differentiation via gradient checkpointing without unrolling.
 #[derive(Debug, Clone)]
 pub struct CheckpointedLoop {
     pub steps: usize,
@@ -166,10 +162,6 @@ pub struct CheckpointedLoop {
     pub rng_tape_idx: Option<usize>,
 }
 
-/// Matrix-multiplication and convolution arithmetic precision policy for XLA/StableHLO.
-///
-/// Use [`Precision::Highest`] with [`crate::with_precision`] or [`crate::set_default_precision`]
-/// to disable TF32 rounding on NVIDIA Ampere/Hopper/Blackwell GPUs for exact IEEE `f32` math.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Precision {
     #[default]
@@ -228,10 +220,7 @@ pub enum OpKind {
         transpose_a: bool,
         unit_diagonal: bool,
     },
-    /// Real/complex 1D FFT along the last axis.
-    /// - `Rfft(n)`: 1 real input `[..., n]` -> 2 outputs `(re, im)` of shape `[..., n/2 + 1]`
-    /// - `Irfft(n)`: 2 inputs `(re, im)` of shape `[..., n/2 + 1]` -> 1 real output `[..., n]`
-    /// - `Fft(n)` / `Ifft(n)`: 2 inputs `(re, im)` `[..., n]` -> 2 outputs `(re, im)` `[..., n]`
+
     Fft {
         kind: FftKind,
         length: usize,
@@ -284,27 +273,25 @@ pub enum OpKind {
         bwd_body: Vec<usize>,
         bwd_results: Vec<usize>,
     },
-    /// Compiled conditional (`stablehlo.if` when `is_if` with 2 branches and `i1` pred,
-    /// or `stablehlo.case` with `i32` index and N branches).
-    /// `node.inputs = [pred_or_index]`. Each branch is `(body_nodes, result_node_ids)`.
+
     Case {
         is_if: bool,
         branches: Vec<(Vec<usize>, Vec<usize>)>,
         result_types: Vec<(Vec<usize>, Dtype)>,
     },
-    /// Cross-replica / cross-partition collective reduction (`stablehlo.all_reduce`).
+
     AllReduce {
         reducer: String,
         replica_groups: Vec<Vec<i64>>,
         channel_id: Option<i64>,
     },
-    /// Cross-replica / cross-partition collective gather (`stablehlo.all_gather`).
+
     AllGather {
         dim: usize,
         replica_groups: Vec<Vec<i64>>,
         channel_id: Option<i64>,
     },
-    /// Cross-replica / cross-partition collective all-to-all (`stablehlo.all_to_all`).
+
     AllToAll {
         split_dim: usize,
         concat_dim: usize,
@@ -312,15 +299,15 @@ pub enum OpKind {
         replica_groups: Vec<Vec<i64>>,
         channel_id: Option<i64>,
     },
-    /// Current device replica or SPMD partition ID (`stablehlo.replica_id` / `stablehlo.partition_id`).
+
     ReplicaId {
         is_partition: bool,
     },
-    /// GSPMD sharding annotation (`stablehlo.custom_call @Sharding {mhlo.sharding = "..."}`).
+
     ShardingConstraint {
         sharding: String,
     },
-    /// External FFI or vendor library custom call (`stablehlo.custom_call`).
+
     CustomCall {
         target: String,
         backend_config: String,
@@ -348,7 +335,6 @@ pub struct Node {
     pub dtype: Dtype,
 }
 
-/// Low-level SSA graph builder with scoped CSE interning.
 #[derive(Debug, Clone)]
 pub struct Graph {
     pub nodes: Vec<Node>,

@@ -1,11 +1,3 @@
-//! Pure-Rust TCP coordination key-value store for multi-node PJRT distributed execution.
-//!
-//! Activated when `JACOBI_COORDINATOR_ADDR`, `JACOBI_NUM_PROCESSES` (> 1), and
-//! `JACOBI_PROCESS_ID` are configured (or via [`crate::runtime::init_distributed`]).
-//! Process `0` automatically hosts the lightweight TCP coordinator server, while all
-//! processes connect to exchange PJRT/NCCL rendezvous metadata during `PJRT_Client_Create`
-//! and distributed communicator initialization.
-
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -262,7 +254,6 @@ fn spawn_coordinator_server(coordinator_addr: &str) -> Result<()> {
     Ok(())
 }
 
-/// Thread-safe TCP client backing PJRT's distributed `kv_get`/`kv_put`/`kv_try_get` callbacks.
 pub(crate) struct KvStoreClient {
     coordinator_addr: String,
 }
@@ -275,7 +266,7 @@ impl KvStoreClient {
         let client = Self {
             coordinator_addr: cfg.coordinator_addr.clone(),
         };
-        // Verify coordinator reachability before entering PJRT_Client_Create.
+
         let _ = client
             .connect_with_retry(Duration::from_secs(60))
             .map_err(|e| {

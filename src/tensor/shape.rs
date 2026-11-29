@@ -91,8 +91,6 @@ impl Tensor {
         })
     }
 
-    /// 2D matrix transpose (swaps the last two axes for higher-rank tensors too if `transpose_last2`,
-    /// or requires rank 2 for `transpose`).
     #[track_caller]
     pub fn transpose(&self) -> Self {
         let eng = match find_engine(&[self]) {
@@ -360,7 +358,6 @@ impl Tensor {
         })
     }
 
-    /// Static slice along `axis` (`start..end`).
     pub fn slice_axis(&self, axis: usize, start: usize, end: usize) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -397,7 +394,6 @@ impl Tensor {
         })
     }
 
-    /// Dynamic slice along axis 0 with runtime scalar or 1D vector of start indices and static `size`.
     pub fn dynamic_slice(&self, start: &Tensor, size: usize) -> Self {
         let eng = match find_engine(&[self, start]) {
             Ok(e) => e,
@@ -451,9 +447,6 @@ impl Tensor {
         })
     }
 
-    /// Update a slice of `self` in place (functionally) with `update` at dynamic scalar start indices
-    /// `starts` (one scalar per axis of `self`). Lowers to `stablehlo.dynamic_update_slice` so XLA
-    /// can donate `self`'s buffer in place across `jit` calls (ideal for fixed-shape KV caches).
     pub fn dynamic_update_slice(&self, update: &Tensor, starts: &[&Tensor]) -> Self {
         let mut all = Vec::with_capacity(2 + starts.len());
         all.push(self);
@@ -524,7 +517,6 @@ impl Tensor {
         })
     }
 
-    /// Update a slice of `self` along a single `axis` at dynamic scalar offset `start` (zeros on all other axes).
     pub fn dynamic_update_slice_axis(&self, update: &Tensor, axis: usize, start: &Tensor) -> Self {
         let rank = self.ndim();
         if axis >= rank {
@@ -541,7 +533,6 @@ impl Tensor {
         self.dynamic_update_slice(update, &starts)
     }
 
-    /// Create an `n x n` `f32` identity matrix.
     pub fn eye(n: usize) -> Self {
         if n == 0 {
             return Self::full(&[0, 0], 0.0, Dtype::F32);
@@ -551,8 +542,6 @@ impl Tensor {
         rows.eq_tensor(&cols).where_scalars(1.0, 0.0)
     }
 
-    /// Upper triangular part of a matrix (or batch of matrices along the last two axes).
-    /// Elements below the `diagonal`-th diagonal are zeroed.
     pub fn triu(&self, diagonal: isize) -> Self {
         let shape = self.shape();
         if shape.len() < 2 {
@@ -569,8 +558,6 @@ impl Tensor {
         Self::where_select(&mask, self, &self.zeros_like())
     }
 
-    /// Lower triangular part of a matrix (or batch of matrices along the last two axes).
-    /// Elements above the `diagonal`-th diagonal are zeroed.
     pub fn tril(&self, diagonal: isize) -> Self {
         let shape = self.shape();
         if shape.len() < 2 {
@@ -587,7 +574,6 @@ impl Tensor {
         Self::where_select(&mask, self, &self.zeros_like())
     }
 
-    /// Extract the diagonal of a 2D matrix as a 1D vector, or construct a diagonal 2D matrix from a 1D vector.
     pub fn diag(&self) -> Self {
         let shape = self.shape();
         match shape.as_slice() {
@@ -617,7 +603,6 @@ impl Tensor {
         }
     }
 
-    /// Split tensor into up to `chunks` contiguous slices along `axis`.
     pub fn chunk(&self, chunks: usize, axis: usize) -> Vec<Self> {
         let shape = self.shape();
         if chunks == 0 {
@@ -641,7 +626,6 @@ impl Tensor {
         out
     }
 
-    /// Split tensor into slices with explicit `sizes` along `axis`.
     pub fn split(&self, sizes: &[usize], axis: usize) -> Vec<Self> {
         let shape = self.shape();
         if axis >= shape.len() {
@@ -666,7 +650,6 @@ impl Tensor {
         out
     }
 
-    /// Tile/repeat tensor `repeats[d]` times along each dimension (PyTorch `Tensor::repeat` semantics).
     pub fn repeat(&self, repeats: &[usize]) -> Self {
         let shape = self.shape();
         if repeats.len() < shape.len() {
@@ -704,7 +687,6 @@ impl Tensor {
         cur
     }
 
-    /// Repeat each element along `axis` `repeats` times consecutively (PyTorch `repeat_interleave` / NumPy `repeat`).
     pub fn repeat_interleave(&self, repeats: usize, axis: usize) -> Self {
         let shape = self.shape();
         if axis >= shape.len() {
@@ -730,7 +712,6 @@ impl Tensor {
             .reshape(&out_shape)
     }
 
-    /// Circularly shift elements along `axis` by `shift` positions.
     pub fn roll(&self, shift: isize, axis: usize) -> Self {
         let shape = self.shape();
         if axis >= shape.len() {

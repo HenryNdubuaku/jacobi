@@ -5,7 +5,6 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
 
-/// Load a raw text file as a 1D `i32` tensor of byte values `0..=255`.
 pub fn load_bytes(path: impl AsRef<Path>) -> Result<Tensor> {
     let bytes = fs::read(path.as_ref())?;
     if bytes.is_empty() {
@@ -17,7 +16,6 @@ pub fn load_bytes(path: impl AsRef<Path>) -> Result<Tensor> {
     Ok(t)
 }
 
-/// Convert a 1D tensor of byte values `0..=255` back into a UTF-8 string.
 pub fn decode_bytes(tensor: &Tensor) -> Result<String> {
     let host = tensor.to_host()?;
     let bytes: Vec<u8> = host
@@ -27,10 +25,6 @@ pub fn decode_bytes(tensor: &Tensor) -> Result<String> {
         .collect();
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
-
-// ------------------------------------------------------------------
-// Pure-Rust SentencePiece `.model` (ModelProto) loader with byte offsets
-// ------------------------------------------------------------------
 
 const SPIECE_UNDERLINE: char = '\u{2581}';
 
@@ -65,10 +59,6 @@ struct NormalizedText {
     is_dummy: Vec<bool>,
 }
 
-/// Pure-Rust SentencePiece `.model` tokenizer supporting Unigram (Viterbi DP), BPE, and Char
-/// models with byte fallback and exact UTF-8 byte offsets into the original input text.
-///
-/// Works with zero external C++ or Hugging Face dependencies (even with `default-features = false`).
 #[derive(Debug, Clone)]
 pub struct SentencePiece {
     pieces: Vec<SpPiece>,
@@ -87,13 +77,11 @@ pub struct SentencePiece {
 }
 
 impl SentencePiece {
-    /// Load a raw SentencePiece `.model` protobuf file from disk.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let bytes = fs::read(path.as_ref())?;
         Self::from_bytes(&bytes)
     }
 
-    /// Parse a raw SentencePiece `ModelProto` from protobuf wire bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut pieces = Vec::new();
         let mut model_type = SpModelType::Unigram;
@@ -214,7 +202,6 @@ impl SentencePiece {
         self.pieces.get(id as usize).map(|p| p.piece.as_str())
     }
 
-    /// Encode `text` into token IDs.
     pub fn encode(&self, text: &str) -> Vec<u32> {
         self.encode_with_offsets(text)
             .into_iter()
@@ -222,8 +209,6 @@ impl SentencePiece {
             .collect()
     }
 
-    /// Encode `text` into `(token_id, byte_start, byte_end)` tuples with exact UTF-8 byte offsets
-    /// into the original `text`.
     pub fn encode_with_offsets(&self, text: &str) -> Vec<(u32, usize, usize)> {
         if text.is_empty() {
             return Vec::new();
@@ -244,7 +229,6 @@ impl SentencePiece {
         }
     }
 
-    /// Encode `text` directly into a 1D `i32` [`Tensor`] on device.
     pub fn encode_tensor(&self, text: &str) -> Result<Tensor> {
         let ids: Vec<i32> = self.encode(text).into_iter().map(|id| id as i32).collect();
         let t = Tensor::from_i32(&ids, &[ids.len()]);
@@ -252,7 +236,6 @@ impl SentencePiece {
         Ok(t)
     }
 
-    /// Decode token IDs back into a UTF-8 string (handling `<0xXX>` byte pieces and `▁` spaces).
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut raw_bytes: Vec<u8> = Vec::new();
         for &id in ids {
@@ -287,7 +270,6 @@ impl SentencePiece {
         }
     }
 
-    /// Decode a 1D integer [`Tensor`] of token IDs back into a string.
     pub fn decode_tensor(&self, tensor: &Tensor) -> Result<String> {
         let host = tensor.to_host()?;
         let ids: Vec<u32> = host
@@ -725,22 +707,12 @@ fn parse_normalizer_spec(
     Ok(())
 }
 
-// ------------------------------------------------------------------
-// Hugging Face `tokenizers` wrapper (enabled under default `hf` feature)
-// ------------------------------------------------------------------
-
-/// Wrapper around the official Hugging Face [`tokenizers::Tokenizer`].
-///
-/// Supports every Hugging Face `tokenizer.json` architecture (BPE, Unigram/SentencePiece,
-/// WordPiece, Llama 3, Qwen, Gemma, Mistral, GPT-2, BERT) and integrates directly with
-/// [`Tensor`] and [`crate::hub`].
 #[cfg(feature = "hf")]
 #[derive(Debug, Clone)]
 pub struct Tokenizer(tokenizers::Tokenizer);
 
 #[cfg(feature = "hf")]
 impl Tokenizer {
-    /// Load any Hugging Face `tokenizer.json` from a local path.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         let inner = tokenizers::Tokenizer::from_file(path.as_ref()).map_err(|e| {
             Error::msg(format!(
@@ -752,26 +724,21 @@ impl Tokenizer {
         Ok(Self(inner))
     }
 
-    /// Load a Hugging Face `tokenizer.json` from raw UTF-8 JSON bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let inner = tokenizers::Tokenizer::from_bytes(bytes)
             .map_err(|e| Error::msg(format!("cannot parse tokenizer JSON: {}", e)))?;
         Ok(Self(inner))
     }
 
-    /// Download (or reuse cached) `tokenizer.json` from a Hugging Face Hub model repository
-    /// (e.g. `"gpt2"`, `"Qwen/Qwen2.5-0.5B"`, `"meta-llama/Llama-3.2-1B"`).
     pub fn from_pretrained(repo_id: &str) -> Result<Self> {
         let path = crate::hub::download(repo_id, "tokenizer.json")?;
         Self::from_file(path)
     }
 
-    /// Access the underlying Hugging Face [`tokenizers::Tokenizer`].
     pub fn inner(&self) -> &tokenizers::Tokenizer {
         &self.0
     }
 
-    /// Consume this wrapper and return the underlying [`tokenizers::Tokenizer`].
     pub fn into_inner(self) -> tokenizers::Tokenizer {
         self.0
     }
@@ -788,12 +755,10 @@ impl Tokenizer {
         self.0.id_to_token(id)
     }
 
-    /// Encode text into token IDs (including any configured special tokens).
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         self.encode_with_special_tokens(text, true)
     }
 
-    /// Encode text into token IDs with explicit control over special tokens.
     pub fn encode_with_special_tokens(
         &self,
         text: &str,
@@ -806,7 +771,6 @@ impl Tokenizer {
         Ok(enc.get_ids().to_vec())
     }
 
-    /// Encode text into `(token_id, byte_start, byte_end)` tuples with exact byte offsets.
     pub fn encode_with_offsets(
         &self,
         text: &str,
@@ -824,7 +788,6 @@ impl Tokenizer {
             .collect())
     }
 
-    /// Encode text directly into a 1D `i32` [`Tensor`] on device.
     pub fn encode_tensor(&self, text: &str) -> Result<Tensor> {
         let ids = self.encode(text)?;
         let vals: Vec<i32> = ids.into_iter().map(|id| id as i32).collect();
@@ -833,7 +796,6 @@ impl Tokenizer {
         Ok(t)
     }
 
-    /// Encode a batch of strings in parallel.
     pub fn encode_batch(&self, texts: &[&str], add_special_tokens: bool) -> Result<Vec<Vec<u32>>> {
         let encs = self
             .0
@@ -842,12 +804,10 @@ impl Tokenizer {
         Ok(encs.into_iter().map(|e| e.get_ids().to_vec()).collect())
     }
 
-    /// Decode token IDs back into a string (skipping special tokens).
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.decode_with_special_tokens(ids, true)
     }
 
-    /// Decode token IDs back into a string with explicit control over special tokens.
     pub fn decode_with_special_tokens(
         &self,
         ids: &[u32],
@@ -858,7 +818,6 @@ impl Tokenizer {
             .map_err(|e| Error::msg(format!("detokenization failed: {}", e)))
     }
 
-    /// Decode a 1D integer [`Tensor`] of token IDs back into a string.
     pub fn decode_tensor(&self, tensor: &Tensor) -> Result<String> {
         let host = tensor.to_host()?;
         let ids: Vec<u32> = host

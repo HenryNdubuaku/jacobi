@@ -1,30 +1,17 @@
-//! Native sparse Mixture-of-Experts (MoE) capacity-bounded dispatch for single-GPU and
-//! Expert-Parallel training & inference.
-//!
-//! Absorbs token-to-expert routing, capacity-factor bounding, coalesced gather (`take`),
-//! batched FP8/BF16 Tensor Core SwiGLU GEMMs, scatter-add combine (`segment_sum`), and
-//! Expert-Parallel `psum_axis` into one differentiable StableHLO primitive.
-
 use crate::ir::graph::Dtype;
 use crate::tensor::{Tensor, einsum, einsum_in};
 use crate::transform::{all_to_all_axis, axis_index, psum_axis};
 
-/// Configuration for [`moe_swiglu_dispatch`].
 #[derive(Debug, Clone, Copy)]
 pub struct MoeDispatchConfig {
-    /// Capacity factor multiplying the expected tokens per expert (`S * K / E`).
-    /// Default `1.25` (standard Switch/GShard/DeepEP setting) cuts MoE FLOPs and activation HBM
-    /// by `~E / (K * capacity_factor)` (12x–34x for 128–256 experts) while preserving exact
-    /// routing for all balanced batches.
     pub capacity_factor: f64,
-    /// Optional tanh softcap applied to the SwiGLU gate projection (e.g. `Some(7.0)` for Inkling-2).
+
     pub gate_softcap: Option<f64>,
-    /// Optional tanh softcap applied to the SwiGLU up projection (e.g. `Some(7.0)` for Inkling-2).
+
     pub up_softcap: Option<f64>,
-    /// Optional symmetric clamp applied to both gate and up projections (e.g. `Some(10.0)` for DeepSeek-V4).
+
     pub swiglu_clamp: Option<f64>,
-    /// Use native FP8 Tensor Core `einsum_in` (`F8E4M3FN x F8E4M3FN -> BF16`) when expert weights
-    /// are `Dtype::F8E4M3FN` (CUDA Hopper/Blackwell & TPU). When `false`, upcasts weights to `BF16`.
+
     pub native_fp8_dot: bool,
 }
 
@@ -111,7 +98,6 @@ struct FlatMoeInputs {
     inter: usize,
 }
 
-/// Normalize `[..., H]` hidden states and `[..., K]` router indices/weights to flat `[S, H]` / `[S, K]`.
 fn flatten_moe_inputs(
     fn_name: &str,
     x: &Tensor,
@@ -170,9 +156,6 @@ fn flatten_moe_inputs(
     })
 }
 
-/// Sparse capacity-bounded SwiGLU Mixture-of-Experts local shard computation (`[S, H] -> [S, H]`),
-/// returning the un-reduced local expert contribution so callers can fuse additional sharded
-/// branches (such as a TP-sharded shared expert) before calling `psum_axis`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_swiglu_dispatch_local(
     x: &Tensor,
@@ -204,7 +187,6 @@ pub fn moe_swiglu_dispatch_local(
     let top_idx = &top_idx;
     let top_weights = &top_weights;
 
-    // Fast path 1: single-GPU decode (gather only the K active experts per token).
     let out_2d = if ep_size <= 1 && s_tok <= 4 {
         let flat_idx = top_idx.reshape(&[s_tok * k]);
         let wg_sel = w_gate.take(&flat_idx).reshape(&[s_tok, k, h, inter]);
@@ -216,9 +198,8 @@ pub fn moe_swiglu_dispatch_local(
         let act = &(gate.silu() * up) * &top_weights.cast(gate.dtype()).unsqueeze(2);
         moe_dot("ski,skih->sh", &act, &wd_sel, cfg.native_fp8_dot)
     } else {
-        // Build sparse local routing matrix `[S, E_local]` from top-K indices and weights.
-        let oh = top_idx.one_hot(n_experts_total); // [S, K, E]
-        let routing_all = (&oh * &top_weights.to_f32().unsqueeze(2)).sum_axis(1); // [S, E]
+        let oh = top_idx.one_hot(n_experts_total);
+        let routing_all = (&oh * &top_weights.to_f32().unsqueeze(2)).sum_axis(1);
         let local_routing = if ep_size <= 1 {
             routing_all
         } else {
@@ -228,31 +209,28 @@ pub fn moe_swiglu_dispatch_local(
                 .transpose()
                 .dynamic_slice(&start_e, e_local)
                 .transpose()
-        }; // [S, E_local]
+        };
 
-        // Compute Tensor-Core-aligned per-expert token capacity C = ceil(cf * S * K / E).
         let raw_cap = ((s_tok * k) as f64 / n_experts_total.max(1) as f64 * cfg.capacity_factor)
             .ceil() as usize;
         let cap = raw_cap.max(8).div_ceil(8) * 8;
 
         if cap < s_tok {
-            // Fast path 2: capacity-bounded sparse dispatch (`[E_local, C, H]`) -> 10x-34x less FLOPs & HBM.
-            let local_routing_t = local_routing.transpose(); // [E_local, S]
-            let (slot_w, slot_tok_idx) = local_routing_t.top_k(cap); // [E_local, C], [E_local, C]
+            let local_routing_t = local_routing.transpose();
+            let (slot_w, slot_tok_idx) = local_routing_t.top_k(cap);
             let flat_tok_idx = slot_tok_idx.reshape(&[e_local * cap]);
             let x_exp = x.take(&flat_tok_idx).reshape(&[e_local, cap, h]);
 
             let gate = moe_dot("ech,ehi->eci", &x_exp, w_gate, cfg.native_fp8_dot);
             let up = moe_dot("ech,ehi->eci", &x_exp, w_up, cfg.native_fp8_dot);
             let (gate, up) = shape_gate_up(gate, up, cfg);
-            // Zero out any unused capacity slots (where slot_w == 0) before down-proj & scatter.
+
             let act = &(gate.silu() * up) * &slot_w.cast(gate.dtype()).unsqueeze(2);
             let y_exp = moe_dot("eci,eih->ech", &act, w_down, cfg.native_fp8_dot);
             y_exp
                 .reshape(&[e_local * cap, h])
                 .segment_sum(&flat_tok_idx, s_tok)
         } else {
-            // Fast path 3: tiny batch fallback (C >= S) -> single fused dense einsum.
             let gate = moe_dot("sh,ehi->sei", x, w_gate, cfg.native_fp8_dot);
             let up = moe_dot("sh,ehi->sei", x, w_up, cfg.native_fp8_dot);
             let (gate, up) = shape_gate_up(gate, up, cfg);
@@ -267,9 +245,6 @@ pub fn moe_swiglu_dispatch_local(
     }
 }
 
-/// Sparse capacity-bounded SwiGLU Mixture-of-Experts dispatch (`[S, H] -> [S, H]`).
-///
-/// Calls [`moe_swiglu_dispatch_local`] and reduces across `ep_axis` when `ep_size > 1`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_swiglu_dispatch(
     x: &Tensor,
@@ -302,16 +277,6 @@ pub fn moe_swiglu_dispatch(
     }
 }
 
-/// Token-sharded All-to-All sparse SwiGLU Mixture-of-Experts dispatch (`[S_local, H] -> [S_local, H]`).
-///
-/// Designed for high-MFU Data/Sequence-Parallel Attention + Expert-Parallel MoE training (the
-/// Megatron-Core / DeepEP pattern): each EP rank processes its own independent `S_local` tokens
-/// through Attention, Norms, and Router, then exchanges only the `K` active assignments per token
-/// via two `all_to_all_axis` collectives (dispatch + combine).
-///
-/// Uses `O(S_local * K)` `argsort` + prefix-sum slot packing with zero dense `[E, S]` one-hot
-/// tensors. Exact forward values and exact gradients for `x`, `top_weights`, `w_gate`, `w_up`,
-/// and `w_down` whenever routed counts stay within `capacity_factor * S_local * K / E`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_swiglu_dispatch_all_to_all(
     x: &Tensor,
@@ -349,7 +314,6 @@ pub fn moe_swiglu_dispatch_all_to_all(
     let top_idx = &top_idx;
     let top_weights = &top_weights;
 
-    // Single-GPU tiny decode fast path: gather only the K active experts per token.
     let out_2d = if ep_size <= 1 && s_local <= 4 {
         let flat_idx = top_idx.reshape(&[s_local * k]);
         let wg_sel = w_gate.take(&flat_idx).reshape(&[s_local, k, h, inter]);
@@ -367,7 +331,6 @@ pub fn moe_swiglu_dispatch_all_to_all(
         let cap_send = raw_cap.max(8).div_ceil(8) * 8;
         let total_slots = n_experts_total * cap_send;
 
-        // 1. O(S_local * K) argsort + prefix-sum slot packing into [E, cap_send] (zero [E, S] tensors).
         let flat_e = top_idx.reshape(&[n_assign]).to_i32();
         let flat_w = top_weights.to_f32().reshape(&[n_assign]);
         let flat_tok = Tensor::arange(0.0, s_local as f64, 1.0)
@@ -387,7 +350,6 @@ pub fn moe_swiglu_dispatch_all_to_all(
         let slot_in_e = &pos_in_sorted - &starts.take(&e_sorted);
         let keep = slot_in_e.lt_scalar(cap_send as f64);
 
-        // Send overflow assignments to trailing sentinel slot `total_slots` so valid slots never collide.
         let valid_dest =
             e_sorted.to_f32() * (cap_send as f64) + slot_in_e.clamp(0.0, (cap_send - 1) as f64);
         let sentinel = Tensor::full(&[n_assign], total_slots as f64, Dtype::F32);
@@ -400,7 +362,6 @@ pub fn moe_swiglu_dispatch_all_to_all(
             .scatter_add(0, &dest_idx, &(&w_sorted * &keep.to_f32()))
             .slice_axis(0, 0, total_slots);
 
-        // 2. Coalesced gather + All-to-All dispatch directly into [E_local, ep_size * cap_send, H].
         let ax = ep_axis.unwrap_or("ep");
         let send_x = x
             .take(&packed_tok)
@@ -411,14 +372,12 @@ pub fn moe_swiglu_dispatch_all_to_all(
             all_to_all_axis(&send_x, ax, 0, 2).squeeze(0)
         };
 
-        // 3. Local FP8/BF16 Tensor Core SwiGLU expert GEMMs.
         let gate = moe_dot("ech,ehi->eci", &recv_x, w_gate, cfg.native_fp8_dot);
         let up = moe_dot("ech,ehi->eci", &recv_x, w_up, cfg.native_fp8_dot);
         let (gate, up) = shape_gate_up(gate, up, cfg);
         let act = gate.silu() * up;
         let y_recv = moe_dot("eci,eih->ech", &act, w_down, cfg.native_fp8_dot);
 
-        // 4. All-to-All combine back to token owners -> router weighting -> scatter-add to [S_local, H].
         let y_back = if ep_size <= 1 {
             y_recv.reshape(&[total_slots, h])
         } else {

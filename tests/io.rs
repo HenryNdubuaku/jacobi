@@ -36,7 +36,6 @@ fn safetensors_module_roundtrip() -> Result<()> {
     assert_eq!(m.l1.w.to_vec_f32()?, reloaded.l1.w.to_vec_f32()?);
     assert_eq!(m.l2.b.to_vec_f32()?, reloaded.l2.b.to_vec_f32()?);
 
-    // Verify zero-copy mmap slice directly
     let mapped = io::mmap::MmapFile::open(&path)?;
     assert!(!mapped.is_empty());
     let from_mmap = io::safetensors::load_bytes(&mapped)?;
@@ -101,7 +100,6 @@ fn png_and_wav_fixtures_and_roundtrip() -> Result<()> {
 fn hf_tokenizer_sharded_safetensors_plot_and_mlir_export() -> Result<()> {
     init_cpu();
 
-    // Official Hugging Face tokenizers crate (loads standard HF tokenizer.json)
     #[cfg(feature = "hf")]
     {
         let tok_json = r#"{
@@ -128,7 +126,6 @@ fn hf_tokenizer_sharded_safetensors_plot_and_mlir_export() -> Result<()> {
         assert_eq!(tok.decode_tensor(&t_ids)?, "aab aab");
     }
 
-    // Sharded safetensors checkpoint roundtrip
     let dir = std::env::temp_dir().join("jacobi_sharded_test");
     let _ = fs::create_dir_all(&dir);
     let mut shard1 = std::collections::BTreeMap::new();
@@ -176,7 +173,6 @@ fn onnx_export_mlp_cnn_and_transformer() -> Result<()> {
     init_cpu();
     manual_seed(42);
 
-    // 1. MLP + LayerNorm + GELU
     #[module]
     struct Mlp {
         l1: Linear,
@@ -204,7 +200,6 @@ fn onnx_export_mlp_cnn_and_transformer() -> Result<()> {
     assert!(mlp_bytes.windows(4).any(|w| w == b"l1.w"));
     let _ = fs::remove_file(&mlp_path);
 
-    // 2. CNN + MaxPool + AvgPool + Pad
     #[module]
     struct Cnn {
         c1: Conv2d,
@@ -231,7 +226,6 @@ fn onnx_export_mlp_cnn_and_transformer() -> Result<()> {
     assert!(cnn_bytes.windows(7).any(|w| w == b"MaxPool"));
     assert!(cnn_bytes.windows(11).any(|w| w == b"AveragePool"));
 
-    // 3. Embedding + Causal Self-Attention + Slice + Concat + Reverse
     #[module]
     struct MiniAttn {
         emb: Embedding,
@@ -240,7 +234,7 @@ fn onnx_export_mlp_cnn_and_transformer() -> Result<()> {
     }
     impl MiniAttn {
         fn forward(&self, ids: &Tensor) -> Tensor {
-            let x = self.emb.forward(ids); // [4, 8]
+            let x = self.emb.forward(ids);
             let q = x.matmul(&self.qkv.w).reshape(&[1, 4, 8]);
             let mask = nn::causal_mask(4);
             let attn = nn::scaled_dot_product_attention(&q, &q, &q, Some(&mask)).reshape(&[4, 8]);
@@ -311,7 +305,6 @@ fn pb_piece(piece: &str, score: f32, kind: u64) -> Vec<u8> {
 fn i16_bf16_f16_safetensors_metadata_and_sentencepiece() -> Result<()> {
     init_cpu();
 
-    // 1. Dtype::I16 across Tensor, PCM WAV, .npy, and .safetensors
     let pcm = Tensor::from_i16(&[-32768, -100, 0, 1234, 32767], &[5]);
     assert_eq!(pcm.dtype(), Dtype::I16);
     assert_eq!(pcm.to_host()?.as_i16()?, &[-32768, -100, 0, 1234, 32767]);
@@ -325,7 +318,6 @@ fn i16_bf16_f16_safetensors_metadata_and_sentencepiece() -> Result<()> {
     assert_eq!(pcm_rt.to_host()?.as_i16()?, &[-32768, -100, 0, 1234, 32767]);
     let _ = fs::remove_file(&npy_i16);
 
-    // 2. Native BF16 / F16 / I16 safetensors roundtrip with __metadata__
     let mut ckpt = std::collections::BTreeMap::new();
     ckpt.insert(
         "w_bf16".to_string(),
@@ -358,7 +350,6 @@ fn i16_bf16_f16_safetensors_metadata_and_sentencepiece() -> Result<()> {
     );
     let _ = fs::remove_file(&st_path);
 
-    // 3. Raw SentencePiece `.model` protobuf (Unigram + byte fallback + exact byte offsets)
     let mut model_bytes = Vec::new();
     for (piece, score, kind) in [
         ("<unk>", 0.0, 2),
@@ -371,7 +362,7 @@ fn i16_bf16_f16_safetensors_metadata_and_sentencepiece() -> Result<()> {
         ("e", -4.0, 1),
         ("l", -4.0, 1),
         ("o", -4.0, 1),
-        ("<0x21>", 0.0, 6), // '!' byte fallback
+        ("<0x21>", 0.0, 6),
     ] {
         let p = pb_piece(piece, score, kind);
         pb_bytes_field(&mut model_bytes, 1, &p);
@@ -391,7 +382,6 @@ fn i16_bf16_f16_safetensors_metadata_and_sentencepiece() -> Result<()> {
     let sp_tensor = sp.encode_tensor(text)?;
     assert_eq!(sp.decode_tensor(&sp_tensor)?, "hello world!");
 
-    // 4. External-weight MLIR export + zero-copy MlirRunner serving roundtrip (BF16 weights)
     let lin = Linear::new(4, 3).to_bf16();
     let sample = Tensor::from_f32(&[1.0, -2.0, 0.5, 3.0], &[1, 4]);
     let expected = eval(|| lin.forward(&sample.to_bf16()).to_f32())?.to_vec_f32()?;
@@ -423,7 +413,6 @@ fn dlpack_zero_copy_and_strided_roundtrip() {
 
     let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
 
-    // 1) Round-trip across all standard DLPack dtypes (including F64, BF16, F16, I8, I16, I32, I64, U8, U32, I1).
     let t_f32 = Tensor::from_f32(&[1.25, -2.5, 3.75, 4.0, 5.5, -6.25], &[2, 3]);
     let cap = t_f32.to_dlpack().expect("to_dlpack f32");
     assert_eq!(cap.device().device_type, K_DL_CPU);
@@ -480,7 +469,6 @@ fn dlpack_zero_copy_and_strided_roundtrip() {
         t_bool.to_raw_bytes().unwrap()
     );
 
-    // 2) Foreign strided DLManagedTensor with non-zero byte_offset + deleter verification.
     static DELETER_CALLS: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "C" fn test_deleter(ptr: *mut DLManagedTensor) {
         DELETER_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -489,8 +477,6 @@ fn dlpack_zero_copy_and_strided_roundtrip() {
         }
     }
 
-    // Backing buffer: [99.0 (skipped by byte_offset=4), 1, 2, 3, 4, 5, 6]
-    // Transposed 2x3 view of 3x2 row-major matrix -> strides = [1, 2]
     let mut backing: Vec<f32> = vec![99.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
     let mut shape: [i64; 2] = [2, 3];
     let mut strides: [i64; 2] = [1, 2];
@@ -518,7 +504,7 @@ fn dlpack_zero_copy_and_strided_roundtrip() {
     let imported = unsafe { Tensor::from_dlpack_ptr(managed) }.expect("strided dlpack import");
     assert_eq!(DELETER_CALLS.load(Ordering::SeqCst), 1);
     assert_eq!(imported.shape(), vec![2, 3]);
-    // Row 0: [1, 3, 5], Row 1: [2, 4, 6]
+
     assert_eq!(
         imported.to_vec_f32().unwrap(),
         vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0]
@@ -532,7 +518,6 @@ fn scoped_weight_loader_lora_posttrain_and_candle_hf_export() {
     let _eng = jacobi::use_backend(Backend::Cpu).expect("cpu backend");
     manual_seed(99);
 
-    // 1) Simulate a Hugging Face / Candle checkpoint directory (weights stored in [out, in] layout).
     let base_dir = std::env::temp_dir().join(format!("jacobi_hf_base_{}", std::process::id()));
     let out_dir = std::env::temp_dir().join(format!("jacobi_hf_out_{}", std::process::id()));
     std::fs::create_dir_all(&base_dir).unwrap();
@@ -540,7 +525,7 @@ fn scoped_weight_loader_lora_posttrain_and_candle_hf_export() {
     let mut raw_hf = BTreeMap::new();
     let emb_w = Tensor::randn(&[8, 6]);
     let norm_w = Tensor::ones(&[6]);
-    let q_w_hf = Tensor::randn(&[4, 6]); // HF/PyTorch/Candle [out=4, in=6]
+    let q_w_hf = Tensor::randn(&[4, 6]);
     let q_b_hf = Tensor::from_f32(&[0.1, -0.2, 0.3, -0.4], &[4]);
     raw_hf.insert("model.embed_tokens.weight".to_string(), emb_w.clone());
     raw_hf.insert("model.layers.0.input_layernorm.weight".to_string(), norm_w);
@@ -554,7 +539,6 @@ fn scoped_weight_loader_lora_posttrain_and_candle_hf_export() {
     );
     jacobi::io::safetensors::save_map(&raw_hf, base_dir.join("model.safetensors")).unwrap();
 
-    // 2) Load lazily with scoped WeightLoader (just like Candle VarBuilder).
     let w = WeightLoader::from_dir(&base_dir).expect("WeightLoader::from_dir");
     assert!(w.contains("model.embed_tokens.weight"));
     let embed = w.embedding("model.embed_tokens").expect("embedding");
@@ -563,16 +547,15 @@ fn scoped_weight_loader_lora_posttrain_and_candle_hf_export() {
     let blk0 = w.pp("model.layers").pp(0);
     let norm = blk0.rms_norm("input_layernorm", 1e-6).expect("rms_norm");
     let q_base = blk0.linear("self_attn.q_proj").expect("linear");
-    assert_eq!(q_base.w.shape(), vec![6, 4]); // Auto-transposed [out, in] -> [in, out]
+    assert_eq!(q_base.w.shape(), vec![6, 4]);
 
-    // 3) Post-train with LoRA: base weights remain frozen, adapter learns, loss drops!
     let x = Tensor::randn(&[16, 6]);
     let target = Tensor::randn(&[16, 4]);
     let base_out_before = q_base.forward(&x).to_vec_f32().unwrap();
     let base_w_before = q_base.w.to_vec_f32().unwrap();
 
     let mut lora = LoraLinear::from_linear(q_base, 4, 8.0);
-    // Initial output matches base identically (b initialized to zeros).
+
     let lora_init_out = lora.forward(&x).to_vec_f32().unwrap();
     for (a, b) in base_out_before.iter().zip(&lora_init_out) {
         assert!((a - b).abs() < 1e-5, "LoRA init mismatch: {a} vs {b}");
@@ -600,13 +583,12 @@ fn scoped_weight_loader_lora_posttrain_and_candle_hf_export() {
         loss_end < loss0 * 0.6,
         "LoRA loss did not decrease: {loss0} -> {loss_end}"
     );
-    // Base weights stayed frozen!
+
     let base_w_after = lora.base_w.to_vec_f32().unwrap();
     for (a, b) in base_w_before.iter().zip(&base_w_after) {
         assert!((a - b).abs() < 1e-6, "base_w should remain frozen");
     }
 
-    // 4) Merge LoRA and export directly to a Candle / Hugging Face directory in BF16.
     let probe = Tensor::randn(&[2, 6]);
     let trained_out = lora.forward(&probe).to_vec_f32().unwrap();
 
@@ -616,7 +598,6 @@ fn scoped_weight_loader_lora_posttrain_and_candle_hf_export() {
     exporter.add_lora_merged("model.layers.0.self_attn.q_proj", &lora, true);
     exporter.save_dir(&out_dir, None).expect("save_dir");
 
-    // Verify exported safetensors has HF metadata, BF16 dtype, and [out=4, in=6] shape!
     let meta = jacobi::io::safetensors::read_metadata(out_dir.join("model.safetensors")).unwrap();
     assert_eq!(meta.get("format").map(String::as_str), Some("pt"));
 
@@ -625,7 +606,7 @@ fn scoped_weight_loader_lora_posttrain_and_candle_hf_export() {
         .tensor("model.layers.0.self_attn.q_proj.weight")
         .unwrap();
     assert_eq!(raw_q.dtype(), Dtype::BF16);
-    assert_eq!(raw_q.shape(), vec![4, 6]); // HF / Candle [out, in] layout!
+    assert_eq!(raw_q.shape(), vec![4, 6]);
 
     let q_reloaded = reloaded
         .dtype(Dtype::F32)

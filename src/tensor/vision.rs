@@ -4,17 +4,11 @@ use crate::ir::graph::{BVal, Dtype, OpKind, Val, per_shape};
 use crate::ir::trace::{find_engine, trace_or_eager};
 
 impl Tensor {
-    // ------------------------------------------------------------------
-    // Vision & Sequences: 1D/2D/3D/Grouped Convolutions, Pooling, Resize, Crop
-    // ------------------------------------------------------------------
-
-    /// 1D convolution on `[L, C]` or `[B, L, C]` with kernel `[KL, C_in, C_out]`.
     #[track_caller]
     pub fn conv1d(&self, kernel: &Tensor, stride: usize, pad: (i64, i64)) -> Self {
         self.conv_nd(kernel, &[stride], &[pad], 1)
     }
 
-    /// Grouped or depthwise 1D convolution (`kernel`: `[KL, C_in / groups, C_out]`).
     #[track_caller]
     pub fn conv1d_grouped(
         &self,
@@ -26,14 +20,11 @@ impl Tensor {
         self.conv_nd(kernel, &[stride], &[pad], groups)
     }
 
-    /// 2D convolution on `[H, W, C]` (or batched `[B, H, W, C]` directly or via `vmap`).
-    /// Kernel shape `[KH, KW, C_in, C_out]`.
     #[track_caller]
     pub fn conv2d(&self, kernel: &Tensor, stride: [usize; 2], pad: [(i64, i64); 2]) -> Self {
         self.conv_nd(kernel, &stride, &pad, 1)
     }
 
-    /// Grouped or depthwise 2D convolution (`kernel`: `[KH, KW, C_in / groups, C_out]`).
     #[track_caller]
     pub fn conv2d_grouped(
         &self,
@@ -45,13 +36,11 @@ impl Tensor {
         self.conv_nd(kernel, &stride, &pad, groups)
     }
 
-    /// 3D convolution on `[D, H, W, C]` or `[B, D, H, W, C]` with kernel `[KD, KH, KW, C_in, C_out]`.
     #[track_caller]
     pub fn conv3d(&self, kernel: &Tensor, stride: [usize; 3], pad: [(i64, i64); 3]) -> Self {
         self.conv_nd(kernel, &stride, &pad, 1)
     }
 
-    /// Grouped or depthwise 3D convolution (`kernel`: `[KD, KH, KW, C_in / groups, C_out]`).
     pub fn conv3d_grouped(
         &self,
         kernel: &Tensor,
@@ -62,7 +51,6 @@ impl Tensor {
         self.conv_nd(kernel, &stride, &pad, groups)
     }
 
-    /// 1D transposed convolution on `[L, C_in]` or `[B, L, C_in]` with kernel `[KL, C_in, C_out]`.
     pub fn conv_transpose1d(
         &self,
         kernel: &Tensor,
@@ -73,7 +61,6 @@ impl Tensor {
         self.conv_transpose_nd(kernel, &[stride], &[pad], &[output_pad])
     }
 
-    /// 2D transposed convolution on `[H, W, C_in]` or `[B, H, W, C_in]` with kernel `[KH, KW, C_in, C_out]`.
     pub fn conv_transpose2d(
         &self,
         kernel: &Tensor,
@@ -162,7 +149,6 @@ impl Tensor {
                 tr.graph.reshape(&x.val, lifted_shape)
             };
 
-            // Flip spatial axes of kernel so transposed conv matches PyTorch ConvTranspose semantics.
             let spatial_axes: Vec<usize> = (0..d).collect();
             let k_rev = tr.graph.emit(
                 OpKind::Reverse(spatial_axes),
@@ -296,7 +282,6 @@ impl Tensor {
                 tr.graph.reshape(&x.val, lifted_shape)
             };
 
-            // Honor active mixed-precision autocast policy (cast f32 inputs to bf16/f16 with f32 accumulation).
             let (lhs_val, rhs_val, out_dtype) =
                 if x4.dtype == Dtype::F32 && k.val.dtype == Dtype::F32 {
                     if let Some(low) = crate::ir::trace::active_autocast() {
@@ -344,12 +329,10 @@ impl Tensor {
         })
     }
 
-    /// 1D max pooling on `[L, C]` or `[B, L, C]`. Differentiable and `vmap`-safe.
     pub fn max_pool1d(&self, window: usize, stride: usize, pad: (i64, i64)) -> Self {
         self.pool1d_via_2d(true, window, stride, pad)
     }
 
-    /// 1D average pooling on `[L, C]` or `[B, L, C]`. Differentiable and `vmap`-safe.
     pub fn avg_pool1d(&self, window: usize, stride: usize, pad: (i64, i64)) -> Self {
         self.pool1d_via_2d(false, window, stride, pad)
     }
@@ -382,7 +365,6 @@ impl Tensor {
         self.pool2d("add", 0.0, window, stride, pad, true)
     }
 
-    /// Adaptive 2D average pooling on `[H, W, C]` or `[B, H, W, C]` to target spatial size `(out_h, out_w)`.
     pub fn adaptive_avg_pool2d(&self, out_h: usize, out_w: usize) -> Self {
         if out_h == 0 || out_w == 0 {
             return Self::from_error(Error::msg(
@@ -418,7 +400,7 @@ impl Tensor {
             let kw = iw / out_w;
             return self.avg_pool2d([kh, kw], [kh, kw], [(0, 0), (0, 0)]);
         }
-        // General adaptive average pooling via separable bin-averaging matrices.
+
         let dtype = self.dtype();
         let rw = adaptive_avg_matrix(out_h, ih, dtype);
         let cw = adaptive_avg_matrix(out_w, iw, dtype);
@@ -427,11 +409,11 @@ impl Tensor {
         } else {
             self.reshape(&[1, ih, iw, c])
         };
-        // [B, ih, iw*C] -> [B, out_h, iw, C]
+
         let a = rw
             .matmul(&x4.reshape(&[b, ih, iw * c]))
             .reshape(&[b, out_h, iw, c]);
-        // [B, out_h, iw, C] -> permute [0, 2, 1, 3] -> [B, iw, out_h*C] -> matmul cw -> [B, out_w, out_h, C]
+
         let b_out = cw
             .matmul(&a.permute(&[0, 2, 1, 3]).reshape(&[b, iw, out_h * c]))
             .reshape(&[b, out_w, out_h, c])
@@ -443,8 +425,6 @@ impl Tensor {
         }
     }
 
-    /// Nearest-neighbor 2D upsampling / resize on `[H, W]`, `[H, W, C]`, or `[B, H, W, C]`.
-    /// Differentiable via gather/scatter.
     pub fn upsample_nearest(&self, out_h: usize, out_w: usize) -> Self {
         if out_h == 0 || out_w == 0 {
             return Self::from_error(Error::msg("upsample_nearest output dims must be positive"));
@@ -547,7 +527,6 @@ impl Tensor {
         })
     }
 
-    /// Differentiable bilinear image resize on `[h, w]` or `[h, w, c]`.
     pub fn resize_bilinear(&self, out_h: usize, out_w: usize) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -604,7 +583,6 @@ impl Tensor {
         })
     }
 
-    /// Crop an image tensor `[h, w]` or `[h, w, c]`.
     pub fn crop(&self, top: usize, left: usize, h: usize, w: usize) -> Self {
         self.slice_axis(0, top, top + h)
             .slice_axis(1, left, left + w)

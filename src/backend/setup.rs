@@ -114,7 +114,6 @@ pub fn plugin_filename(backend: &str) -> String {
     format!("libpjrt_{}.{}", backend, ext)
 }
 
-/// Resolve the path where a PJRT plugin is stored (reusing `~/.vector/` if already cached there).
 pub fn backend_path(backend: &str) -> Result<String> {
     let primary = format!("{}/{}", jacobi_home()?, plugin_filename(backend));
     if fs::metadata(&primary).is_ok() {

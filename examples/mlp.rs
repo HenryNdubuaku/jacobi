@@ -37,7 +37,6 @@ fn main() -> Result<()> {
     let mut model = Mlp::new(128);
     let mut opt = Sgd::new(&model, 0.03);
 
-    // Entire epoch (shuffle + minibatch loop + grad + SGD step) compiles to one fused XLA op.
     let train_epoch = jit(move |(mut model, mut opt): (Mlp, Sgd<Mlp>)| {
         let perm = Tensor::randperm(n);
         let xs = inputs.take(&perm);
@@ -64,7 +63,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Save and reload weights via safetensors
     let st_path = std::env::temp_dir().join("jacobi_mlp.safetensors");
     model.save(&st_path)?;
     println!("saved safetensors to {}", st_path.display());

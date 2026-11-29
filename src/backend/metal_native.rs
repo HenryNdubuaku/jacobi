@@ -1,11 +1,3 @@
-//! Native Metal 4 NAX fast-path compiler and single-command-buffer executor for Apple Silicon.
-//!
-//! When running on macOS arm64 with Metal 4 support (`MTLLanguageVersion4_0` +
-//! `mpp::tensor_ops::matmul2d` Neural Accelerators), eligible SSA graphs are compiled directly
-//! into fused Metal Shading Language 4.0 kernels and executed in a single `MTLCommandBuffer`
-//! with zero intermediate host synchronization. Any graph using unsupported ops, dtypes, or
-//! `Precision::Highest` seamlessly falls back to the PJRT Metal backend.
-
 #[cfg(jacobi_apple_metal4)]
 mod imp {
     use std::collections::{HashMap, HashSet};
@@ -68,7 +60,6 @@ mod imp {
         fn jacobi_metal_free(prog: *mut c_void);
     }
 
-    // Built-in kernel indices (always first in fn_names).
     const FN_NAX_NN: u32 = 0;
     const FN_NAX_NT: u32 = 1;
     const FN_NAX_TN: u32 = 2;
@@ -551,7 +542,7 @@ kernel void gemv_nn_col4_f32(
         if !matches!(ctr_dt, Dtype::I32 | Dtype::I64) || !nodes[iter_args[0]].shape.is_empty() {
             return None;
         }
-        // Verify results[0] is iter_args[0] + 1.
+
         let r0 = resolve_alias(results[0], nodes);
         let OpKind::Ewise(op) = &nodes[r0].kind else {
             return None;
@@ -571,7 +562,7 @@ kernel void gemv_nn_col4_f32(
         let start = *start_f as i64;
         let end = *end_f as i64;
         let trips = (end - start).max(0) as usize;
-        // Cap unrolled dispatch table to avoid gigantic command buffers.
+
         if trips > 5000 {
             return None;
         }
@@ -915,8 +906,6 @@ kernel void gemv_nn_col4_f32(
             }
         }
 
-        /// Emit a single fused MSL elementwise kernel for `root_id`, reading any already-materialized
-        /// buffers in `node_bufs` and inlining all upstream non-materialized fusible ops.
         fn emit_fused_ewise(
             &mut self,
             root_id: usize,
@@ -962,7 +951,6 @@ kernel void gemv_nn_col4_f32(
                 let node = &nodes[id];
                 let ty = msl_type(node.dtype)?;
 
-                // If materialized (and not the root being computed), read from its input buffer!
                 if !is_root && node_bufs.contains_key(&id) {
                     let slot = if let Some(&s) = input_slot.get(&id) {
                         s
@@ -1295,7 +1283,6 @@ kernel void gemv_nn_col4_f32(
                 &mut tmp_counter,
             )?;
 
-            // Build signature + body (deduplicated by exact kernel text).
             let mut sig_args = Vec::with_capacity(input_nodes.len() + 2);
             for (slot, &nid) in input_nodes.iter().enumerate() {
                 let it = msl_type(self.nodes[nid].dtype)?;
@@ -1342,8 +1329,6 @@ kernel void gemv_nn_col4_f32(
             Some(())
         }
 
-        /// Plan and emit dispatches for a region `region_ids`, returning materialized buffers
-        /// for every node needed by `required_outputs`.
         fn compile_region(
             &mut self,
             region_ids: &[usize],
@@ -1352,7 +1337,6 @@ kernel void gemv_nn_col4_f32(
             scratch_pool: &mut HashMap<usize, u32>,
             target_bufs: &HashMap<usize, u32>,
         ) -> Option<()> {
-            // Count how many live consumers in this region read each node.
             let mut consumers: HashMap<usize, usize> = HashMap::new();
             let mut must_materialize: HashSet<usize> = HashSet::new();
 
@@ -1417,7 +1401,6 @@ kernel void gemv_nn_col4_f32(
                     OpKind::Constant(c)
                         if must_materialize.contains(&id) && target_bufs.get(&id).is_none() =>
                     {
-                        // Static constant buffer (allocated once, zero GPU kernel dispatches!).
                         let b = *scratch_pool.entry(id).or_insert_with(|| {
                             let n = numel(&node.shape);
                             let mut bytes = Vec::with_capacity(n * node.dtype.byte_size());
@@ -1516,7 +1499,6 @@ kernel void gemv_nn_col4_f32(
                         let mut carry_b = vec![0u32; n_carry];
                         let mut invariant = vec![false; n_carry];
 
-                        // Allocate ping-pong buffers for each carried state (skip for loop-invariant inputs!).
                         for k in 0..n_carry {
                             let ia = iter_args[k];
                             let init_id = resolve_alias(node.inputs[k], self.nodes);
@@ -1534,9 +1516,8 @@ kernel void gemv_nn_col4_f32(
                             }
                         }
 
-                        // Pre-allocate shared scratch buffers reused across all loop iterations.
                         let mut body_scratch: HashMap<usize, u32> = HashMap::new();
-                        // Pre-allocate counter constant buffers only if iter_args[0] is actually read in body.
+
                         let body_reads_counter = body.iter().any(|&bid| {
                             self.live[bid]
                                 && bid != resolve_alias(results[0], self.nodes)
@@ -1571,7 +1552,6 @@ kernel void gemv_nn_col4_f32(
                                 iter_bufs.insert(iter_args[0], cb);
                             }
 
-                            // Write body results directly into dst_carry[k] when unique (zero copy_u32!).
                             let mut body_targets: HashMap<usize, u32> = HashMap::new();
                             let mut seen_res: HashSet<usize> = HashSet::new();
                             let mut dup_res: HashSet<usize> = HashSet::new();
@@ -1602,7 +1582,6 @@ kernel void gemv_nn_col4_f32(
                                 &body_targets,
                             )?;
 
-                            // Copy only if a body result was not written directly into dst_carry[k].
                             for k in 0..n_carry {
                                 if invariant[k] || (k == 0 && !body_reads_counter) {
                                     continue;
@@ -1619,7 +1598,6 @@ kernel void gemv_nn_col4_f32(
                             }
                         }
 
-                        // Bind Proj(k) results of this While node to final carry buffers.
                         let final_carry = if trips % 2 == 0 { &carry_a } else { &carry_b };
                         let final_counter_buf = if !body_reads_counter {
                             Some(self.alloc_const_buf(encode_ctr(start + trips as i64)))
@@ -1666,7 +1644,6 @@ kernel void gemv_nn_col4_f32(
             return None;
         }
 
-        // Identify top-level nodes (not inside any While body).
         let mut inside_while = vec![false; nodes.len()];
         for n in nodes {
             if let OpKind::While {
@@ -1712,7 +1689,6 @@ kernel void gemv_nn_col4_f32(
             out_bufs.push((b, v.shape.clone(), v.dtype));
         }
 
-        // Compile MSL 4.0 shader + allocate all Metal shared buffers once.
         let c_src = CString::new(builder.kernel_src.as_str()).ok()?;
         let c_names: Vec<CString> = builder
             .fn_names
@@ -1734,7 +1710,6 @@ kernel void gemv_nn_col4_f32(
             return None;
         }
 
-        // Populate static constant buffers (DenseConst & loop counters).
         for (bidx, data) in &builder.init_bytes {
             let ptr = unsafe { jacobi_metal_buf_ptr(prog, *bidx) } as *mut u8;
             if ptr.is_null() {
@@ -1784,7 +1759,7 @@ kernel void gemv_nn_col4_f32(
                     self.param_bufs.len()
                 )));
             }
-            // Copy input PJRT buffers into unified-memory MTLBuffers.
+
             for (buf, &(bidx, expected_bytes, _)) in inputs.iter().zip(&self.param_bufs) {
                 let (_, _, raw) = engine.download_raw(buf)?;
                 if raw.len() != expected_bytes {
@@ -1808,7 +1783,6 @@ kernel void gemv_nn_col4_f32(
                 return Err(Error::msg("Metal 4 NAX command buffer execution failed"));
             }
 
-            // Copy outputs back into PJRT Buffers for seamless interoperability.
             let mut out = Vec::with_capacity(self.out_bufs.len());
             for (bidx, shape, dtype) in &self.out_bufs {
                 let len = byte_len(shape, *dtype);

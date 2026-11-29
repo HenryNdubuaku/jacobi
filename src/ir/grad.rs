@@ -161,11 +161,6 @@ impl Graph {
             .collect())
     }
 
-    /// Reverse-mode VJP through a compiled checkpointed `for_loop` `While` node without unrolling.
-    ///
-    /// Reads saved per-step states from the forward trajectory tapes inside a compiled reverse
-    /// `stablehlo.while`, rematerializes step activations on the fly (gradient checkpointing),
-    /// and accumulates gradients for both initial carried states and outer captured tensors.
     fn vjp_checkpointed_while(
         &mut self,
         w_id: usize,
@@ -197,7 +192,6 @@ impl Graph {
         let body_set: HashSet<usize> = compute_body.iter().copied().collect();
         let iter_set: HashSet<usize> = fwd_iter_args.iter().copied().collect();
 
-        // Collect all outer float tensors referenced by the loop body (e.g. model weights or scan inputs).
         let mut outer_seen = HashSet::new();
         let mut outer_ids: Vec<usize> = Vec::new();
         let collect_outer = |inp: usize,
@@ -285,7 +279,6 @@ impl Graph {
             }
         }
 
-        // Project saved checkpoint tapes from the forward While node.
         let mut tape_vals: Vec<Val> = Vec::with_capacity(m);
         for i in 0..m {
             let tape_slot = 1 + m + i;
@@ -308,12 +301,10 @@ impl Graph {
             )
         });
 
-        // Only propagate cotangents for floating-point carried state leaves.
         let float_state_indices: Vec<usize> = (0..m)
             .filter(|&i| self.nodes[fwd_iter_args[1 + i]].dtype.is_float())
             .collect();
 
-        // Prepare initial values for the reverse While loop.
         let rev_limit = self.constant(steps as f64, Dtype::I64);
         let rev_counter_init = self.constant(0.0, Dtype::I64);
         let mut g_state_inits: Vec<Val> = Vec::with_capacity(float_state_indices.len());
@@ -346,7 +337,6 @@ impl Graph {
             outer_fp8_scaled.push(use_fp8_acc);
         }
 
-        // Build reverse While loop body.
         let rev_body_start = self.nodes.len();
         self.push_scope();
         let rev_counter_arg = self.emit(OpKind::IterArg, vec![], vec![], Dtype::I64);
@@ -359,12 +349,10 @@ impl Graph {
             g_outer_args.push(self.emit(OpKind::IterArg, vec![], g0.shape.clone(), g0.dtype));
         }
 
-        // Compute forward step index: fwd_k = (steps - 1) - rev_counter_arg.
         let last_step = self.constant((steps - 1) as f64, Dtype::I64);
         let fwd_k = self.ewise("subtract", last_step, rev_counter_arg.clone())?;
         let fwd_k_1d = self.reshape(&fwd_k, vec![1]);
 
-        // Load checkpointed s_k[i] from tape_vals[i][fwd_k].
         let mut s_k_vals: Vec<Val> = Vec::with_capacity(m);
         for i in 0..m {
             let st_node = self.nodes[fwd_iter_args[1 + i]].clone();
@@ -389,7 +377,6 @@ impl Graph {
             self.reshape(&gathered, vec![2])
         });
 
-        // Rematerialize the forward compute_body nodes for step fwd_k.
         let mut remap: HashMap<usize, usize> = HashMap::new();
         remap.insert(fwd_iter_args[0], fwd_k.id);
         for i in 0..m {
@@ -411,7 +398,6 @@ impl Graph {
             remat_ids.push(new_id);
         }
 
-        // Single-step reverse-mode VJP over the rematerialized nodes.
         let mut step_cot: HashMap<usize, Val> = HashMap::new();
         let mut step_remat_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut step_custom_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
@@ -619,8 +605,6 @@ impl Graph {
                             self.convert(&clamped, Dtype::F8E5M2)
                         }
                     } else if let Some(scatters) = self.extract_zero_scatters(contrib.id) {
-                        // In-place O(1) scatter-add directly into g_outer_args[j], avoiding a
-                        // full `[L, ...]` zero buffer + full-tensor elementwise add every layer.
                         let mut cur = g_outer_args[j].clone();
                         for (idx_id, upd_id) in scatters {
                             let upd = self.val(upd_id);
@@ -769,7 +753,6 @@ impl Graph {
                 replica_groups,
                 channel_id,
             } => {
-                // VJP of all_gather(x, dim): all_reduce_sum(g) then slice own shard along `dim`.
                 let group_size = replica_groups.first().map(|r| r.len()).unwrap_or(1);
                 if group_size <= 1 {
                     return Ok(vec![(ins[0].id, g.clone())]);
@@ -785,7 +768,7 @@ impl Graph {
                     g.shape.clone(),
                     g.dtype,
                 );
-                // Map device replica/partition id to its local index within its replica_group.
+
                 let total_devs =
                     replica_groups.iter().flatten().copied().max().unwrap_or(0) as usize + 1;
                 let mut rank_map = vec![0.0f64; total_devs];
@@ -818,7 +801,7 @@ impl Graph {
                     vec![1],
                     Dtype::I64,
                 );
-                // Reshape dim into [group_size, local_dim], move group_size to axis 0, gather local_pos.
+
                 let local_dim = ins[0].shape[*dim];
                 let mut split_shape = Vec::with_capacity(g.shape.len() + 1);
                 split_shape.extend_from_slice(&g.shape[..*dim]);
@@ -862,7 +845,6 @@ impl Graph {
                 replica_groups,
                 channel_id,
             } => {
-                // VJP of all_to_all(split_dim, concat_dim) is all_to_all(concat_dim, split_dim).
                 let next_ch = channel_id.map(|c| c + 100_000);
                 let dx = self.emit(
                     OpKind::AllToAll {
@@ -893,7 +875,7 @@ impl Graph {
                 if !*lower {
                     return Err(Error::msg("Cholesky VJP currently expects lower=true"));
                 }
-                // L = cholesky(A), dA = 0.5 * (X + X^T) where X = L^{-T} phi(L^T G) L^{-1}
+
                 let l = out;
                 let rank = l.shape.len();
                 let n = l.shape[rank - 1];
@@ -975,7 +957,6 @@ impl Graph {
                 let batch: Vec<usize> = (0..rank - 2).collect();
                 let da_raw = if *left_side {
                     if !*transpose_a {
-                        // A X = B -> dA = -dB @ X^T
                         let xt = self.transpose_last2(&x);
                         let p = self.dot(
                             &db,
@@ -987,7 +968,6 @@ impl Graph {
                         );
                         self.unary("negate", &p)
                     } else {
-                        // A^T X = B -> dA = -X @ dB^T
                         let dbt = self.transpose_last2(&db);
                         let p = self.dot(
                             &x,
@@ -1000,7 +980,6 @@ impl Graph {
                         self.unary("negate", &p)
                     }
                 } else if !*transpose_a {
-                    // X A = B -> dA = -X^T @ dB
                     let xt = self.transpose_last2(&x);
                     let p = self.dot(
                         &xt,
@@ -1012,7 +991,6 @@ impl Graph {
                     );
                     self.unary("negate", &p)
                 } else {
-                    // X A^T = B -> dA = -dB^T @ X
                     let dbt = self.transpose_last2(&db);
                     let p = self.dot(
                         &dbt,
@@ -1043,7 +1021,6 @@ impl Graph {
                 kind: FftKind::Irfft,
                 length,
             } => {
-                // y = irfft(re, im, N) -> d_re = Re(rfft(g)) * scale_re, d_im = Im(rfft(g)) * scale_im
                 let n = *length;
                 let m = n / 2 + 1;
                 let re_shape = ins[0].shape.clone();
@@ -1164,8 +1141,6 @@ impl Graph {
                 Ok(vec![(ins[0].id, dx)])
             }
             OpKind::Gather(window) => {
-                // y = gather(x, idx, window) has shape [N, window, trailing...].
-                // Scatter g back to x at flattened indices idx[:, None] + [0..window].
                 let n = ins[1].shape[0];
                 let w = *window;
                 let iota = self.emit(OpKind::Iota, vec![], vec![w], Dtype::I32);
@@ -1187,10 +1162,6 @@ impl Graph {
                 Ok(vec![(ins[0].id, dx)])
             }
             OpKind::Scatter => {
-                // out = operand + scatter_add(indices, updates)
-                // d(operand) = g
-                // d(updates) = where(0 <= idx < M, gather(g, indices), 0)
-                // (StableHLO scatter drops out-of-bounds indices while gather clamps them.)
                 let raw_upd = self.emit(
                     OpKind::Gather(1),
                     vec![g.id, ins[1].id],
@@ -1201,9 +1172,6 @@ impl Graph {
                 Ok(vec![(ins[0].id, g.clone()), (ins[2].id, d_updates)])
             }
             OpKind::ScatterSet => {
-                // out = scatter_set(operand, indices, updates)
-                // d(operand) = scatter_set(g, indices, zeros_like(updates))
-                // d(updates) = where(0 <= idx < M, gather(g, indices), 0)
                 let zero_upd = self.zeros_like(&ins[2]);
                 let d_operand = self.emit(
                     OpKind::ScatterSet,
@@ -1264,92 +1232,87 @@ impl Graph {
                 window,
                 stride,
                 pad,
-            } => {
-                match reducer.as_str() {
-                    "maximum" => {
-                        let zero = self.constant(0.0, g.dtype);
-                        let dx = self.emit(
-                            OpKind::SelectAndScatter {
-                                window: window.clone(),
-                                stride: stride.clone(),
-                                pad: pad.clone(),
+            } => match reducer.as_str() {
+                "maximum" => {
+                    let zero = self.constant(0.0, g.dtype);
+                    let dx = self.emit(
+                        OpKind::SelectAndScatter {
+                            window: window.clone(),
+                            stride: stride.clone(),
+                            pad: pad.clone(),
+                        },
+                        vec![ins[0].id, g.id, zero.id],
+                        ins[0].shape.clone(),
+                        ins[0].dtype,
+                    );
+                    Ok(vec![(ins[0].id, dx)])
+                }
+                "add" => {
+                    if ins[0].shape.len() == 4
+                        && window[0] == 1
+                        && window[3] == 1
+                        && stride[0] == 1
+                        && stride[3] == 1
+                    {
+                        let (b, h, w, c) = (
+                            ins[0].shape[0],
+                            ins[0].shape[1],
+                            ins[0].shape[2],
+                            ins[0].shape[3],
+                        );
+                        let (kh, kw) = (window[1], window[2]);
+                        let (sh, sw) = (stride[1], stride[2]);
+                        let (ph_lo, ph_hi) = pad[1];
+                        let (pw_lo, pw_hi) = pad[2];
+                        let oh = g.shape[1] as i64;
+                        let ow = g.shape[2] as i64;
+                        let adj_h = (h as i64 + ph_lo + ph_hi - kh as i64) - (oh - 1) * sh as i64;
+                        let adj_w = (w as i64 + pw_lo + pw_hi - kw as i64) - (ow - 1) * sw as i64;
+
+                        let gt = self.emit(
+                            OpKind::Transpose(vec![0, 3, 1, 2]),
+                            vec![g.id],
+                            vec![b, c, g.shape[1], g.shape[2]],
+                            g.dtype,
+                        );
+                        let gflat = self.reshape(&gt, vec![b * c, g.shape[1], g.shape[2], 1]);
+                        let one = self.constant(1.0, g.dtype);
+                        let ones_k = self.broadcast(&one, &[kh, kw, 1, 1]);
+                        let dflat = self.emit(
+                            OpKind::Conv {
+                                stride: vec![1, 1],
+                                pad: vec![
+                                    (kh as i64 - 1 - ph_lo, kh as i64 - 1 - ph_hi + adj_h),
+                                    (kw as i64 - 1 - pw_lo, kw as i64 - 1 - pw_hi + adj_w),
+                                ],
+                                lhs_dilation: vec![sh, sw],
+                                rhs_dilation: vec![1, 1],
+                                feature_group_count: 1,
+                                precision: Precision::Default,
                             },
-                            vec![ins[0].id, g.id, zero.id],
-                            ins[0].shape.clone(),
-                            ins[0].dtype,
+                            vec![gflat.id, ones_k.id],
+                            vec![b * c, h, w, 1],
+                            g.dtype,
+                        );
+                        let d4 = self.reshape(&dflat, vec![b, c, h, w]);
+                        let dx = self.emit(
+                            OpKind::Transpose(vec![0, 2, 3, 1]),
+                            vec![d4.id],
+                            vec![b, h, w, c],
+                            g.dtype,
                         );
                         Ok(vec![(ins[0].id, dx)])
+                    } else {
+                        Err(Error::msg(
+                            "differentiating through general reduce_window isn't supported yet",
+                        ))
                     }
-                    "add" => {
-                        // Sum-pooling VJP on 4D NHWC [B, H, W, C] with window [1, kh, kw, 1]
-                        if ins[0].shape.len() == 4
-                            && window[0] == 1
-                            && window[3] == 1
-                            && stride[0] == 1
-                            && stride[3] == 1
-                        {
-                            let (b, h, w, c) = (
-                                ins[0].shape[0],
-                                ins[0].shape[1],
-                                ins[0].shape[2],
-                                ins[0].shape[3],
-                            );
-                            let (kh, kw) = (window[1], window[2]);
-                            let (sh, sw) = (stride[1], stride[2]);
-                            let (ph_lo, ph_hi) = pad[1];
-                            let (pw_lo, pw_hi) = pad[2];
-                            let oh = g.shape[1] as i64;
-                            let ow = g.shape[2] as i64;
-                            let adj_h =
-                                (h as i64 + ph_lo + ph_hi - kh as i64) - (oh - 1) * sh as i64;
-                            let adj_w =
-                                (w as i64 + pw_lo + pw_hi - kw as i64) - (ow - 1) * sw as i64;
-                            // Depthwise-like: reshape [B, oh, ow, C] -> [B*C, oh, ow, 1] and conv with ones [kh, kw, 1, 1]
-                            let gt = self.emit(
-                                OpKind::Transpose(vec![0, 3, 1, 2]),
-                                vec![g.id],
-                                vec![b, c, g.shape[1], g.shape[2]],
-                                g.dtype,
-                            );
-                            let gflat = self.reshape(&gt, vec![b * c, g.shape[1], g.shape[2], 1]);
-                            let one = self.constant(1.0, g.dtype);
-                            let ones_k = self.broadcast(&one, &[kh, kw, 1, 1]);
-                            let dflat = self.emit(
-                                OpKind::Conv {
-                                    stride: vec![1, 1],
-                                    pad: vec![
-                                        (kh as i64 - 1 - ph_lo, kh as i64 - 1 - ph_hi + adj_h),
-                                        (kw as i64 - 1 - pw_lo, kw as i64 - 1 - pw_hi + adj_w),
-                                    ],
-                                    lhs_dilation: vec![sh, sw],
-                                    rhs_dilation: vec![1, 1],
-                                    feature_group_count: 1,
-                                    precision: Precision::Default,
-                                },
-                                vec![gflat.id, ones_k.id],
-                                vec![b * c, h, w, 1],
-                                g.dtype,
-                            );
-                            let d4 = self.reshape(&dflat, vec![b, c, h, w]);
-                            let dx = self.emit(
-                                OpKind::Transpose(vec![0, 2, 3, 1]),
-                                vec![d4.id],
-                                vec![b, h, w, c],
-                                g.dtype,
-                            );
-                            Ok(vec![(ins[0].id, dx)])
-                        } else {
-                            Err(Error::msg(
-                                "differentiating through general reduce_window isn't supported yet",
-                            ))
-                        }
-                    }
-                    _ => Err(Error::msg(format!(
-                        "no gradient rule for reduce_window({})",
-                        reducer
-                    ))),
                 }
-            }
+                _ => Err(Error::msg(format!(
+                    "no gradient rule for reduce_window({})",
+                    reducer
+                ))),
+            },
             OpKind::SelectAndScatter { .. } => Err(Error::msg(
                 "higher-order gradients through max_pool aren't supported yet",
             )),
@@ -1367,7 +1330,6 @@ impl Graph {
                     ));
                 }
                 if lhs_dilation.iter().any(|&d| d != 1) {
-                    // Transposed convolution VJP: forward had stride=1, lhs_dilation=D, pad=(p_lo, p_hi).
                     if stride.iter().any(|&s| s != 1) || *feature_group_count != 1 {
                         return Err(Error::msg(
                             "differentiating through strided or grouped lhs-dilated convolution isn't supported yet",
@@ -1391,7 +1353,6 @@ impl Graph {
                         bwd_pad.push((k_sz - 1 - p_lo, k_sz - 1 - p_hi));
                     }
 
-                    // 1) dx: strided conv(g, rev_spatial(transpose_ch(k)), stride=lhs_dilation, pad=bwd_pad)
                     let spatial_axes: Vec<usize> = (0..d).collect();
                     let k_rev = self.emit(
                         OpKind::Reverse(spatial_axes.clone()),
@@ -1430,8 +1391,6 @@ impl Graph {
                         dx_raw
                     };
 
-                    // 2) dk: conv(g_t [C_out, S_y..., B], x_t [S_x..., B, C_in], rhs_dilation=lhs_dilation, pad=bwd_pad)
-                    //    -> [C_out, K..., C_in] -> transpose [K..., C_in, C_out] -> reverse spatial axes
                     let mut gt_perm = vec![d + 1];
                     gt_perm.extend(1..=d);
                     gt_perm.push(0);
@@ -1497,7 +1456,6 @@ impl Graph {
                 let ci = x.shape[d + 1];
                 let co_g = co / groups;
 
-                // Match operand precision when autocast ran mixed-precision conv (e.g. bf16 x bf16 -> f32).
                 let g_in = if g.dtype != k.dtype {
                     self.convert(g, k.dtype)
                 } else {
@@ -1520,7 +1478,6 @@ impl Graph {
                     dk_pad.push((p_lo, p_hi - a));
                 }
 
-                // 1) Input gradient dx: reverse spatial kernel axes, swap group in/out channels.
                 let spatial_axes: Vec<usize> = (0..d).collect();
                 let rev = self.emit(
                     OpKind::Reverse(spatial_axes),
@@ -1537,7 +1494,6 @@ impl Graph {
                     shape.push(ci);
                     self.emit(OpKind::Transpose(perm), vec![rev.id], shape, k.dtype)
                 } else {
-                    // rev: [K..., ci_g, G * co_g] -> [K..., ci_g, G, co_g] -> [K..., co_g, G, ci_g] -> [K..., co_g, C_in]
                     let mut split_shape = k.shape[..d].to_vec();
                     split_shape.extend_from_slice(&[ci_g, groups, co_g]);
                     let split = self.reshape(&rev, split_shape);
@@ -1569,10 +1525,8 @@ impl Graph {
                     dx_raw
                 };
 
-                // 2) Kernel gradient dk: contract over batch B with spatial rhs_dilation = stride.
                 let b = x.shape[0];
                 let xt = if groups == 1 {
-                    // [B, S..., C_in] -> [C_in, S..., B]
                     let mut perm = vec![d + 1];
                     perm.extend(1..=d);
                     perm.push(0);
@@ -1581,7 +1535,6 @@ impl Graph {
                     shape.push(b);
                     self.emit(OpKind::Transpose(perm), vec![x.id], shape, x.dtype)
                 } else {
-                    // [B, S..., G, ci_g] -> [ci_g, S..., G, B] -> [ci_g, S..., G * B]
                     let mut split_shape = vec![b];
                     split_shape.extend_from_slice(&x.shape[1..=d]);
                     split_shape.extend_from_slice(&[groups, ci_g]);
@@ -1599,7 +1552,7 @@ impl Graph {
                     final_shape.push(groups * b);
                     self.reshape(&tr, final_shape)
                 };
-                // gt: [B, O..., C_out] -> [O..., B, C_out]
+
                 let mut g_perm: Vec<usize> = (1..=d).collect();
                 g_perm.push(0);
                 g_perm.push(d + 1);
@@ -1629,7 +1582,7 @@ impl Graph {
                     dkt_shape,
                     bwd_out_dtype,
                 );
-                // dkt: [ci_g, K..., C_out] -> [K..., ci_g, C_out]
+
                 let mut dk_perm: Vec<usize> = (1..=d).collect();
                 dk_perm.push(0);
                 dk_perm.push(d + 1);
@@ -1647,8 +1600,6 @@ impl Graph {
                 Ok(vec![(x.id, dx), (k.id, dk)])
             }
             OpKind::DynUpdateSlice => {
-                // out = dynamic_update_slice(base, update, idx0, idx1, ...)
-                // Supported when updating a leading-axis slice of length 1 at idx0 with zero trailing offsets.
                 let base = &ins[0];
                 let update = &ins[1];
                 let idx0 = &ins[2];
@@ -1719,7 +1670,6 @@ impl Graph {
                     Ok(vec![(ins[0].id, da), (ins[1].id, db)])
                 }
                 "atan2" => {
-                    // atan2(y, x): dy = g * x / (x^2 + y^2), dx = -g * y / (x^2 + y^2)
                     let y = &ins[0];
                     let x = &ins[1];
                     let y2 = self.ewise("multiply", y.clone(), y.clone())?;
@@ -1755,7 +1705,6 @@ impl Graph {
                         self.ewise("divide", g.clone(), denom)?
                     }
                     "erf" => {
-                        // d/dx erf(x) = (2 / sqrt(pi)) * exp(-x^2)
                         let c = self.constant(std::f64::consts::FRAC_2_SQRT_PI, node.dtype);
                         let x2 = self.ewise("multiply", ins[0].clone(), ins[0].clone())?;
                         let neg_x2 = self.unary("negate", &x2);
@@ -1811,11 +1760,10 @@ impl Graph {
                 _ => Ok(vec![(ins[0].id, self.convert(g, ins[0].dtype))]),
             },
             OpKind::Broadcast(dims) => {
-                // Reduce both added axes (not in dims) and stretched size-1 axes!
                 let mut axes = Vec::new();
-                for d in 0..node.shape.len() {
+                for (d, &out_dim) in node.shape.iter().enumerate() {
                     if let Some(src_pos) = dims.iter().position(|&x| x == d) {
-                        if ins[0].shape[src_pos] == 1 && node.shape[d] > 1 {
+                        if ins[0].shape[src_pos] == 1 && out_dim > 1 {
                             axes.push(d);
                         }
                     } else {
@@ -1866,7 +1814,6 @@ impl Graph {
                 let da = match reducer.as_str() {
                     "add" => gb,
                     "multiply" => {
-                        // Exact VJP for prod(x) even when x contains 0, 1, or multiple zeros.
                         let x = &ins[0];
                         let zero_s = self.constant(0.0, x.dtype);
                         let zero_b = self.broadcast(&zero_s, &x.shape);
@@ -1993,10 +1940,7 @@ impl Graph {
         if let Ok(v) = std::env::var("JACOBI_FP8_BWD") {
             return v != "0";
         }
-        // Automatically enable dynamic FP8 Tensor Core backward on NVIDIA Blackwell (`sm_100`
-        // B100/B200/GB200, where `tcgen05` handles arbitrary FP8 layouts natively: +13% faster
-        // and -10 GB HBM) and TPU, while defaulting to BF16 backward on Hopper (`H100`/`H200`,
-        // where `wgmma` TN-only FP8 layout adds transpose overhead).
+
         match crate::runtime::backend_name().ok().as_deref() {
             Some("tpu") => true,
             Some("cuda") => crate::runtime::devices()
@@ -2015,9 +1959,6 @@ impl Graph {
         }
     }
 
-    /// Dynamically quantize a `BF16` upstream cotangent `g` into `F8E4M3FN` using per-tensor
-    /// absmax scaling so backward FP8 Tensor Core GEMMs never underflow or overflow.
-    /// Returns `(g_fp8, inv_scale_bf16)` such that `g ≈ g_fp8 * inv_scale_bf16`.
     fn quantize_fp8_dynamic(&mut self, g: &Val) -> Result<(Val, Val)> {
         let g_f32 = self.convert(g, Dtype::F32);
         let g_abs = self.unary("abs", &g_f32);
@@ -2044,7 +1985,6 @@ impl Graph {
         Ok((g_fp8, inv_scale_bf16))
     }
 
-    /// General dot_general VJP with respect to lhs `a`, supporting arbitrary higher-order derivatives!
     #[allow(clippy::too_many_arguments)]
     fn dot_vjp_lhs(
         &mut self,
@@ -2064,7 +2004,7 @@ impl Graph {
         let b_free: Vec<usize> = (0..b.shape.len())
             .filter(|d| !rb.contains(d) && !rc.contains(d))
             .collect();
-        // g has axes: [batch (0..nb), a_free (nb..nb+a_free.len()), b_free (nb+a_free.len()..)]
+
         let g_batch: Vec<usize> = (0..nb).collect();
         let g_contract: Vec<usize> =
             (nb + a_free.len()..nb + a_free.len() + b_free.len()).collect();
@@ -2074,11 +2014,9 @@ impl Graph {
             rescale = Some(inv_scale);
             (g_fp8, b.clone(), Dtype::BF16)
         } else if b.dtype.is_fp8_or_fp4() {
-            // Compute FP8/FP4 backward in accumulator precision (g.dtype, typically f32) to prevent underflow.
             let b_hi = self.convert(b, g.dtype);
             (g.clone(), b_hi, g.dtype)
         } else if g.dtype != b.dtype {
-            // Mixed-precision BF16/F16 forward with F32 accumulator: run backward dot in b.dtype -> g.dtype.
             let g_lo = self.convert(g, b.dtype);
             (g_lo, b.clone(), g.dtype)
         } else {
@@ -2098,7 +2036,7 @@ impl Graph {
             let s_b = self.broadcast(&inv_scale, &raw.shape);
             raw = self.ewise("multiply", raw, s_b)?;
         }
-        // raw axes are in order: [lb..., a_free..., lc...]
+
         let mut raw_to_a: Vec<usize> = Vec::with_capacity(a.shape.len());
         raw_to_a.extend_from_slice(lb);
         raw_to_a.extend_from_slice(&a_free);
@@ -2106,7 +2044,6 @@ impl Graph {
         Ok(self.permute_to_order(&raw, &raw_to_a))
     }
 
-    /// General dot_general VJP with respect to rhs `b`, supporting arbitrary higher-order derivatives!
     #[allow(clippy::too_many_arguments)]
     fn dot_vjp_rhs(
         &mut self,
@@ -2156,7 +2093,7 @@ impl Graph {
             let s_b = self.broadcast(&inv_scale, &raw.shape);
             raw = self.ewise("multiply", raw, s_b)?;
         }
-        // raw axes are in order: [rb..., rc..., b_free...]
+
         let mut raw_to_b: Vec<usize> = Vec::with_capacity(b.shape.len());
         raw_to_b.extend_from_slice(rb);
         raw_to_b.extend_from_slice(rc);
@@ -2390,7 +2327,6 @@ impl Graph {
             _ => unreachable!(),
         };
 
-        // Collect the union of all external float dependencies across all branches.
         let mut ext_seen = HashSet::new();
         let mut ext_ids: Vec<usize> = Vec::new();
         for (body, results) in &branches {
@@ -2423,7 +2359,6 @@ impl Graph {
             .map(|&eid| (self.nodes[eid].shape.clone(), self.nodes[eid].dtype))
             .collect();
 
-        // Build one backward branch per forward branch so only the taken branch executes.
         let mut bwd_branches: Vec<(Vec<usize>, Vec<usize>)> = Vec::with_capacity(branches.len());
         for (body, results) in &branches {
             let bwd_start = self.nodes.len();
@@ -2614,7 +2549,6 @@ impl Graph {
         };
         let body_set: HashSet<usize> = body.iter().copied().collect();
 
-        // Collect all external tensor dependencies (explicit inputs + captured outer weights/tensors).
         let mut ext_seen = HashSet::new();
         let mut ext_ids: Vec<usize> = Vec::new();
         for &id in &inputs {
@@ -2630,8 +2564,6 @@ impl Graph {
             }
         }
 
-        // Fence every external input through stablehlo.optimization_barrier so XLA CSE cannot
-        // merge rematerialized activations back into the forward pass.
         self.push_scope();
         let mut remap: HashMap<usize, usize> = HashMap::new();
         let mut barrier_to_ext: HashMap<usize, usize> = HashMap::new();
@@ -2649,7 +2581,6 @@ impl Graph {
             }
         }
 
-        // Rematerialize the checkpointed forward body.
         let mut remat_ids: Vec<usize> = Vec::with_capacity(body.len());
         for &old_id in &body {
             let old_node = self.nodes[old_id].clone();
@@ -2705,7 +2636,6 @@ impl Graph {
             remat_ids.push(new_val.id);
         }
 
-        // Reverse-mode VJP over the rematerialized nodes.
         let mut local_cot: HashMap<usize, Val> = HashMap::new();
         let mut inner_remat_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut inner_while_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
@@ -2842,7 +2772,6 @@ impl Graph {
         let dv = g_im.unwrap_or_else(|| self.zeros(&out_shape, dt));
         match kind {
             FftKind::Fft | FftKind::Ifft => {
-                // da = Re(op(du, -dv)), db = -Im(op(du, -dv))
                 let neg_dv = self.unary("negate", &dv);
                 let f = self.emit(
                     OpKind::Fft { kind, length },
@@ -2856,7 +2785,6 @@ impl Graph {
                 Ok(vec![(node.inputs[0], da), (node.inputs[1], db)])
             }
             FftKind::Rfft => {
-                // dx = N * irfft(du * scale, dv * scale, N)
                 let n = length;
                 let m = n / 2 + 1;
                 let mut scales = vec![0.5_f64; m];

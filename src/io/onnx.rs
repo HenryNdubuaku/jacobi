@@ -1,9 +1,3 @@
-//! Pure-Rust ONNX exporter (ONNX IR v9, Opset 18).
-//!
-//! Traces any [`Module`]'s forward pass and writes a self-contained binary `.onnx`
-//! protobuf model with named initializers, shapes, and dtypes ready for ONNX Runtime,
-//! TensorRT, CoreML, OpenVINO, or WebGPU/ORT-Web.
-
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -15,7 +9,6 @@ use crate::module::{Module, leaves, named_leaves, unflatten};
 use crate::runtime::HostTensor;
 use crate::tensor::Tensor;
 
-/// Export a trained model's forward pass as a binary `.onnx` file (ONNX IR v9, Opset 18).
 pub fn export_onnx<P, I, O>(
     model: &P,
     example_input: &I,
@@ -32,7 +25,6 @@ where
     Ok(())
 }
 
-/// Trace a trained model's forward pass and return the serialized binary ONNX protobuf bytes.
 pub fn trace_export_onnx<P, I, O>(
     model: &P,
     example_input: &I,
@@ -120,10 +112,6 @@ where
     )
 }
 
-// ---------------------------------------------------------------------------
-// Minimal protobuf wire encoder (zero external dependencies)
-// ---------------------------------------------------------------------------
-
 struct Pb(Vec<u8>);
 
 impl Pb {
@@ -176,7 +164,6 @@ impl Pb {
     }
 }
 
-// ONNX TensorProto.DataType enum codes
 fn onnx_dtype(dtype: Dtype) -> Result<i32> {
     match dtype {
         Dtype::F32 => Ok(1),
@@ -288,10 +275,6 @@ fn encode_f64_slice(vals: &[f64], dtype: Dtype) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// ONNX IR Builder
-// ---------------------------------------------------------------------------
-
 #[derive(Clone)]
 enum AttrVal {
     Int(i64),
@@ -354,7 +337,7 @@ impl OnnxBuilder {
         self.initializers.push(OnnxInit {
             name: name.clone(),
             dims: vec![vals.len() as i64],
-            elem_type: 7, // INT64
+            elem_type: 7,
             raw_data: raw,
         });
         name
@@ -436,11 +419,10 @@ impl OnnxBuilder {
 
     fn serialize(&self) -> Vec<u8> {
         let mut m = Pb::new();
-        m.int64(1, 9); // ir_version = 9
+        m.int64(1, 9);
         m.string(2, "jacobi");
         m.string(3, env!("CARGO_PKG_VERSION"));
         m.message(7, |g| {
-            // GraphProto
             for node in &self.nodes {
                 g.message(1, |n| {
                     for inp in &node.inputs {
@@ -457,17 +439,17 @@ impl OnnxBuilder {
                             match av {
                                 AttrVal::Int(i) => {
                                     a.int64(3, *i);
-                                    a.int32(20, 2); // INT
+                                    a.int32(20, 2);
                                 }
                                 AttrVal::String(s) => {
                                     a.bytes(4, s.as_bytes());
-                                    a.int32(20, 3); // STRING
+                                    a.int32(20, 3);
                                 }
                                 AttrVal::Ints(vs) => {
                                     for &v in vs {
                                         a.int64(8, v);
                                     }
-                                    a.int32(20, 7); // INTS
+                                    a.int32(20, 7);
                                 }
                             }
                         });
@@ -494,7 +476,7 @@ impl OnnxBuilder {
         });
         m.message(8, |opset| {
             opset.string(1, "");
-            opset.int64(2, 18); // ONNX Opset 18
+            opset.int64(2, 18);
         });
         m.0
     }
@@ -534,7 +516,6 @@ fn build_onnx_model(
     let mut b = OnnxBuilder::new();
     let mut names: Vec<String> = (0..nodes.len()).map(|i| format!("v{}", i)).collect();
 
-    // Reachability analysis from outputs so unused nodes/initializers are omitted
     let mut live = vec![false; nodes.len()];
     let mut stack: Vec<usize> = out_vals.iter().map(|v| v.id).collect();
     while let Some(id) = stack.pop() {
@@ -549,7 +530,6 @@ fn build_onnx_model(
         }
     }
 
-    // Name model weights cleanly using their Module field names (e.g. "l1.w", "l1.b")
     let mut weight_set = HashSet::new();
     for (&hole, (wname, host)) in weight_holes.iter().zip(weight_hosts) {
         names[hole] = wname.clone();
@@ -559,7 +539,6 @@ fn build_onnx_model(
         }
     }
 
-    // Add captured outer concrete tensors as initializers
     let mut captured_set = HashSet::new();
     for (id, host) in captured_hosts {
         let cname = format!("captured_{}", id);
@@ -570,7 +549,6 @@ fn build_onnx_model(
         }
     }
 
-    // Register graph inputs
     let mut param_set = HashSet::new();
     for (i, &pid) in params.iter().enumerate() {
         let in_name = format!("input_{}", i);
@@ -583,7 +561,6 @@ fn build_onnx_model(
         });
     }
 
-    // Lower every live SSA node in topological order
     for (id, node) in nodes.iter().enumerate() {
         if !live[id]
             || weight_set.contains(&id)
@@ -714,7 +691,7 @@ fn build_onnx_model(
                     let mut cur = arg(0);
                     let mut cur_dims = dims.clone();
                     let mut cur_shape = in_node.shape.clone();
-                    // If dims are not strictly ascending, transpose input so they are
+
                     if cur_dims.windows(2).any(|w| w[0] > w[1]) {
                         let mut order: Vec<usize> = (0..cur_dims.len()).collect();
                         order.sort_by_key(|&i| cur_dims[i]);
@@ -722,7 +699,7 @@ fn build_onnx_model(
                         cur_dims = order.iter().map(|&i| cur_dims[i]).collect();
                         cur_shape = order.iter().map(|&i| cur_shape[i]).collect();
                     }
-                    // Reshape into target rank with 1s in broadcast positions
+
                     let mut intermediate = vec![1usize; node.shape.len()];
                     for (src_i, &dst_d) in cur_dims.iter().enumerate() {
                         intermediate[dst_d] = cur_shape[src_i];
@@ -775,7 +752,6 @@ fn build_onnx_model(
                 if is_std_matmul {
                     b.emit_node("MatMul", vec![lhs_name, rhs_name], out, vec![]);
                 } else {
-                    // General contraction fallback via Transpose -> Reshape -> MatMul -> Reshape
                     let a_free: Vec<usize> = (0..ar)
                         .filter(|d| !lb.contains(d) && !lc.contains(d))
                         .collect();
@@ -946,7 +922,7 @@ fn build_onnx_model(
                     ));
                 }
                 let d = stride.len();
-                // N..C -> NC..  and  K..IO -> OIK..
+
                 let mut to_ncx = vec![0, d + 1];
                 to_ncx.extend(1..=d);
                 let mut k_to_oik = vec![d + 1, d];
@@ -1078,7 +1054,6 @@ fn build_onnx_model(
         }
     }
 
-    // Wire graph outputs via unique Identity nodes so output names are always clean ("output_0", ...)
     for (i, ov) in out_vals.iter().enumerate() {
         let src = resolve_name(ov.id, nodes, &names);
         let out_name = format!("output_{}", i);
@@ -1090,7 +1065,6 @@ fn build_onnx_model(
         });
     }
 
-    // Drop any initializers not referenced by any emitted ONNX node (e.g. StableHLO reduce init values)
     let used_inputs: HashSet<&str> = b
         .nodes
         .iter()

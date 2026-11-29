@@ -126,7 +126,6 @@ fn main() -> Result<()> {
     let mut model = Gpt::new(256, block_size, 64, 4, 2);
     let mut opt = Adam::new(&model, 3e-3);
 
-    // No manual RNG key plumbing. Tensor::randint advances PRNG automatically inside for_loop + jit.
     let train_data = data.clone();
     let train_chunk = jit(move |(mut model, mut opt): (Gpt, Adam<Gpt>)| {
         (model, opt) = for_loop(20, (model, opt), |_step, (mut m, mut o)| {
@@ -153,13 +152,11 @@ fn main() -> Result<()> {
         println!("round {}: loss = {:.4}", round, loss.item()?);
     }
 
-    // Save and reload weights via safetensors before generation
     let st_path = std::env::temp_dir().join("jacobi_gpt.safetensors");
     model.save(&st_path)?;
     let reloaded = model.load(&st_path)?;
     println!("saved safetensors to {}", st_path.display());
 
-    // Autoregressive generation compiled to a single XLA loop. logits.sample() advances RNG automatically.
     let prompt = data.slice_axis(0, 0, block_size);
     let generate = jit(|(model, window): (Gpt, Tensor)| {
         let generated = Tensor::zeros(&[64]).to_i32();

@@ -1,9 +1,3 @@
-//! XLA Foreign Function Interface (FFI) and `stablehlo.custom_call` support.
-//!
-//! Enables registering custom CPU, CUDA, PTX, or C++ kernels directly with the active PJRT
-//! plugin via `PJRT_FFI_Extension` and invoking them inside compiled `jit`, `pmap`, or
-//! `shard_map` graphs with zero host copies.
-
 use std::ffi::c_void;
 
 use crate::error::{Error, Result};
@@ -14,16 +8,13 @@ use crate::runtime::{Engine, default_engine};
 use crate::tensor::Tensor;
 use crate::transform::custom_vjp;
 
-/// Trait flag indicating an FFI handler is safe to capture inside CUDA/HIP command buffers.
 pub const FFI_TRAITS_COMMAND_BUFFER_COMPATIBLE: u32 = 1 << 0;
 
-/// XLA FFI execution stage values passed in [`XlaFfiCallFrame::stage`].
 pub const XLA_FFI_STAGE_INSTANTIATE: i32 = 0;
 pub const XLA_FFI_STAGE_PREPARE: i32 = 1;
 pub const XLA_FFI_STAGE_INITIALIZE: i32 = 2;
 pub const XLA_FFI_STAGE_EXECUTE: i32 = 3;
 
-/// C-ABI buffer descriptor passed to typed XLA FFI handlers (`XLA_FFI_Buffer`).
 #[repr(C)]
 pub struct XlaFfiBuffer {
     pub struct_size: usize,
@@ -35,10 +26,6 @@ pub struct XlaFfiBuffer {
 }
 
 impl XlaFfiBuffer {
-    /// Total number of scalar elements in this FFI buffer.
-    ///
-    /// # Safety
-    /// `dims` must point to `rank` valid `i64` entries when `rank > 0`.
     pub unsafe fn numel(&self) -> usize {
         if self.rank <= 0 || self.dims.is_null() {
             return 1;
@@ -48,7 +35,6 @@ impl XlaFfiBuffer {
     }
 }
 
-/// C-ABI argument list (`XLA_FFI_Args`).
 #[repr(C)]
 pub struct XlaFfiArgs {
     pub struct_size: usize,
@@ -58,7 +44,6 @@ pub struct XlaFfiArgs {
     pub args: *const *mut c_void,
 }
 
-/// C-ABI result list (`XLA_FFI_Rets`).
 #[repr(C)]
 pub struct XlaFfiRets {
     pub struct_size: usize,
@@ -68,7 +53,6 @@ pub struct XlaFfiRets {
     pub rets: *const *mut c_void,
 }
 
-/// C-ABI attribute list (`XLA_FFI_Attrs`).
 #[repr(C)]
 pub struct XlaFfiAttrs {
     pub struct_size: usize,
@@ -79,7 +63,6 @@ pub struct XlaFfiAttrs {
     pub attrs: *const *mut c_void,
 }
 
-/// Internal extension header for XLA FFI structs (`XLA_FFI_InternalExtension`).
 #[repr(C)]
 pub struct XlaFfiInternalExtension {
     pub struct_size: usize,
@@ -87,7 +70,6 @@ pub struct XlaFfiInternalExtension {
     pub next: *mut XlaFfiInternalExtension,
 }
 
-/// XLA FFI API version struct (`XLA_FFI_Api_Version`).
 #[repr(C)]
 pub struct XlaFfiApiVersion {
     pub struct_size: usize,
@@ -96,7 +78,6 @@ pub struct XlaFfiApiVersion {
     pub minor_version: i32,
 }
 
-/// XLA FFI handler metadata populated during registration (`XLA_FFI_Metadata`).
 #[repr(C)]
 pub struct XlaFfiMetadata {
     pub struct_size: usize,
@@ -105,14 +86,12 @@ pub struct XlaFfiMetadata {
     pub state_type_id: i64,
 }
 
-/// XLA FFI metadata query extension attached to `XlaFfiCallFrame::extension_start`.
 #[repr(C)]
 pub struct XlaFfiMetadataExtension {
     pub extension_base: XlaFfiInternalExtension,
     pub metadata: *mut XlaFfiMetadata,
 }
 
-/// C-ABI call frame passed to typed XLA FFI handlers (`XLA_FFI_CallFrame`).
 #[repr(C)]
 pub struct XlaFfiCallFrame {
     pub struct_size: usize,
@@ -127,14 +106,6 @@ pub struct XlaFfiCallFrame {
 }
 
 impl XlaFfiCallFrame {
-    /// Respond to an XLA FFI metadata query if this call frame is a registration probe
-    /// (`extension_start` carries `XLA_FFI_Extension_Metadata = 1`).
-    ///
-    /// Call this at the top of your `XlaFfiHandler`; if it returns `true`, return
-    /// `std::ptr::null_mut()` immediately.
-    ///
-    /// # Safety
-    /// Must only be called on a valid `XlaFfiCallFrame` pointer supplied by the XLA runtime.
     pub unsafe fn handle_metadata(&mut self, traits: u32) -> bool {
         let mut ext = self.extension_start;
         while !ext.is_null() {
@@ -156,17 +127,12 @@ impl XlaFfiCallFrame {
     }
 }
 
-/// Function pointer signature for a typed XLA FFI handler (`XLA_FFI_Handler*`).
-/// Return `std::ptr::null_mut()` on success.
 pub type XlaFfiHandler = unsafe extern "C" fn(*mut XlaFfiCallFrame) -> *mut c_void;
 
-/// Register a typed XLA FFI handler with the active default PJRT engine via `PJRT_FFI_Extension`.
 pub fn register_ffi_handler(target_name: &str, handler: XlaFfiHandler) -> Result<()> {
     default_engine()?.register_ffi_handler(target_name, handler as *mut c_void)
 }
 
-/// Register a raw FFI handler pointer on an explicit [`Engine`] and platform (`"Host"`, `"CUDA"`,
-/// `"ROCM"`, etc.).
 pub fn register_ffi_handler_on(
     engine: &Engine,
     target_name: &str,
@@ -177,11 +143,6 @@ pub fn register_ffi_handler_on(
     engine.register_ffi_handler_for_platform(target_name, platform_name, handler, traits)
 }
 
-/// Invoke a typed XLA FFI custom kernel (`stablehlo.custom_call` with `api_version = 4`).
-///
-/// Works both inside `jit` / `pmap` / `shard_map` and eagerly outside `jit`.
-/// `output_specs` specifies `(shape, dtype)` for each output buffer written by the kernel.
-/// `backend_config` is an optional MLIR dictionary string (e.g. `""` or `"{scale = 0.5 : f32}"`).
 pub fn ffi_call(
     target: &str,
     inputs: &[&Tensor],
@@ -191,7 +152,6 @@ pub fn ffi_call(
     custom_call(target, inputs, output_specs, backend_config, 4, false)
 }
 
-/// Convenience wrapper around [`ffi_call`] for custom kernels returning a single output tensor.
 pub fn ffi_call_one(
     target: &str,
     inputs: &[&Tensor],
@@ -204,9 +164,6 @@ pub fn ffi_call_one(
         .unwrap_or_else(|| Tensor::from_error(Error::msg("ffi_call_one produced no outputs")))
 }
 
-/// Low-level `stablehlo.custom_call` emitter supporting arbitrary `api_version` (`4` for typed
-/// XLA FFI, `2` for legacy status-returning/cuDNN targets like `__cudnn$fmha`) and
-/// `has_side_effect`.
 pub fn custom_call(
     target: &str,
     inputs: &[&Tensor],
@@ -227,8 +184,6 @@ pub fn custom_call(
     )
 }
 
-/// Emit a `stablehlo.custom_call` with explicit XLA `operand_layouts` and `result_layouts`
-/// (required by layout-sensitive vendor kernels such as cuDNN `__cudnn$fmhaSoftmax`).
 #[allow(clippy::too_many_arguments)]
 pub fn custom_call_with_layouts(
     target: &str,
@@ -323,7 +278,6 @@ pub fn custom_call_with_layouts(
         .unwrap();
     }
 
-    // Eager execution path: trace a single-node graph and execute on the active PJRT engine.
     let engine = match find_engine(inputs) {
         Ok(Some(e)) => Some(e),
         Ok(None) => None,
@@ -372,10 +326,6 @@ pub fn custom_call_with_layouts(
     }
 }
 
-/// Differentiable wrapper for a custom FFI kernel with an explicit reverse-mode VJP rule.
-///
-/// Combines [`ffi_call`] with [`crate::custom_vjp`] so custom CUDA/PTX/C++/Rust kernels compose
-/// seamlessly with [`crate::grad`], [`crate::value_and_grad`], [`crate::jit`], and [`crate::pmap`].
 pub fn ffi_call_with_vjp<I, O, R>(
     input: &I,
     fwd: impl Fn(I) -> (O, R),

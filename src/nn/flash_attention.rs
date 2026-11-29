@@ -1,0 +1,606 @@
+use crate::tensor::Tensor;
+
+pub fn scaled_dot_product_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+) -> Tensor {
+    let orig_dtype = q.dtype();
+    let rank = k.ndim();
+    let d = *k.shape().last().unwrap_or(&1) as f64;
+    let mut perm: Vec<usize> = (0..rank).collect();
+    if rank >= 2 {
+        perm.swap(rank - 2, rank - 1);
+    }
+    let kt = k.permute(&perm);
+    let mut scores = if orig_dtype.is_low_precision() {
+        q.matmul_in(&kt, orig_dtype).to_f32() * (1.0 / d.sqrt())
+    } else {
+        q.matmul(&kt) * (1.0 / d.sqrt())
+    };
+    if let Some(m) = mask {
+        let m = if m.dtype() != scores.dtype() {
+            m.to_dtype(scores.dtype())
+        } else {
+            m.clone()
+        };
+        scores = scores + m;
+    }
+    let probs = scores.softmax();
+    if orig_dtype.is_low_precision() {
+        probs.to_dtype(orig_dtype).matmul_in(v, orig_dtype)
+    } else {
+        probs.matmul(v)
+    }
+}
+
+pub fn causal_mask(seq_len: usize) -> Tensor {
+    let rows = Tensor::arange(0.0, seq_len as f64, 1.0).reshape(&[seq_len, 1]);
+    let cols = Tensor::arange(0.0, seq_len as f64, 1.0).reshape(&[1, seq_len]);
+    rows.ge(&cols).where_scalars(0.0, -1e9)
+}
+
+pub fn kv_cache_mask(max_seq_len: usize, step_len: usize, pos: &Tensor) -> Tensor {
+    let q_pos =
+        Tensor::arange(0.0, step_len as f64, 1.0).reshape(&[1, 1, step_len, 1]) + &pos.to_f32();
+    let k_pos = Tensor::arange(0.0, max_seq_len as f64, 1.0).reshape(&[1, 1, 1, max_seq_len]);
+    k_pos.le(&q_pos).where_scalars(0.0, -1e9)
+}
+
+pub fn cudnn_fmha_custom_call(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    causal: bool,
+    scale: f64,
+) -> Tensor {
+    let q_shape = q.shape();
+    let k_shape = k.shape();
+    let v_shape = v.shape();
+    if q_shape.len() != 4 || k_shape.len() != 4 || v_shape.len() != 4 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "cudnn_fmha_custom_call expects 4D [B, H, S, D] tensors, got q={:?}, k={:?}, v={:?}",
+            q_shape, k_shape, v_shape
+        )));
+    }
+    let (b, h_q, s_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (h_kv, s_kv) = (k_shape[1], k_shape[2]);
+    let dt = q.dtype();
+    let elem = match dt {
+        crate::ir::graph::Dtype::BF16 => "BF16",
+        crate::ir::graph::Dtype::F16 => "F16",
+        _ => "BF16",
+    };
+    let mask_type = if causal { "CAUSAL" } else { "NO_MASK" };
+    let shared_cfg = format!(
+        "\"algorithm\": {{\"algo_id\": \"0\", \"math_type\": \"TENSOR_OP_MATH\", \"tuning_knobs\": {{\"17\": \"1\", \"24\": \"0\"}}, \"is_cudnn_frontend\": true, \"workspace_size\": \"0\"}}, \"fmha_scale\": {scale:?}, \"intermediate_tensor_shape\": {{\"element_type\": \"{elem}\", \"dimensions\": [\"{b}\", \"{h_q}\", \"{s_q}\", \"{s_kv}\"], \"tuple_shapes\": [], \"layout\": {{\"dim_level_types\": [], \"dim_unique\": [], \"dim_ordered\": [], \"minor_to_major\": [\"3\", \"2\", \"1\", \"0\"], \"tiles\": [], \"element_size_in_bits\": \"0\", \"memory_space\": \"0\", \"index_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"pointer_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"dynamic_shape_metadata_prefix_bytes\": \"0\"}}, \"is_dynamic_dimension\": [false, false, false, false]}}, \"is_flash_attention\": true, \"mask_type\": \"{mask_type}\""
+    );
+    let fwd_cfg = format!(
+        "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{{shared_cfg}, \"bmm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"3\"], \"lhs_batch_dimensions\": [\"0\", \"2\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": 0, \"max_seg_per_batch\": 1, \"is_paged_attention\": false}}}}"
+    );
+    let bwd_cfg = format!(
+        "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{{shared_cfg}, \"bmm1_grad_gemm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"2\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm1_grad_gemm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_grad_gemm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"2\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_grad_gemm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"3\"], \"lhs_batch_dimensions\": [\"0\", \"2\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": 0, \"max_seg_per_batch\": 1, \"is_paged_attention\": false}}}}"
+    );
+
+    let use_cudnn_bwd =
+        d <= 128 || std::env::var("JACOBI_CUDNN_FMHA_BWD_256").ok().as_deref() == Some("1");
+
+    crate::transform::custom_vjp(
+        &(q.clone(), k.clone(), v.clone()),
+        move |(q_in, k_in, v_in)| {
+            let q_bshd = q_in.permute(&[0, 2, 1, 3]);
+            let k_bshd = k_in.permute(&[0, 2, 1, 3]);
+            let v_bshd = v_in.permute(&[0, 2, 1, 3]);
+            let out_shape = [b, h_q, s_q, d];
+            let stats_shape = [b, h_q, s_q];
+            let scratch_shape = [0usize];
+            let outs = crate::ffi::custom_call_with_layouts(
+                "__cudnn$fmhaSoftmax",
+                &[&q_bshd, &k_bshd, &v_bshd],
+                &[
+                    (&out_shape, dt),
+                    (&stats_shape, crate::ir::graph::Dtype::F32),
+                    (&scratch_shape, crate::ir::graph::Dtype::U8),
+                ],
+                &fwd_cfg,
+                2,
+                false,
+                Some(vec![vec![3, 2, 1, 0], vec![3, 2, 1, 0], vec![3, 2, 1, 0]]),
+                Some(vec![vec![3, 1, 2, 0], vec![2, 1, 0], vec![0]]),
+            );
+            let out = outs[0].clone();
+            let stats = outs[1].clone();
+            if use_cudnn_bwd {
+                (out.clone(), (q_bshd, k_bshd, v_bshd, stats, out))
+            } else {
+                (out.clone(), (q_in, k_in, v_in, stats, out))
+            }
+        },
+        move |(q_saved, k_saved, v_saved, stats, out), dout| {
+            let dout_dt = dout.cast(dt);
+            if use_cudnn_bwd {
+                let dout_bshd = dout_dt.permute(&[0, 2, 1, 3]);
+                let out_bshd = out.permute(&[0, 2, 1, 3]);
+                let dq_shape = [b, h_q, s_q, d];
+                let dk_shape = [b, h_kv, s_kv, d];
+                let dv_shape = [b, h_kv, s_kv, d];
+                let scratch_shape = [0usize];
+                let bwd_outs = crate::ffi::custom_call_with_layouts(
+                    "__cudnn$fmhaSoftmaxBackward",
+                    &[&q_saved, &k_saved, &v_saved, &stats, &dout_bshd, &out_bshd],
+                    &[
+                        (&dq_shape, dt),
+                        (&dk_shape, dt),
+                        (&dv_shape, dt),
+                        (&scratch_shape, crate::ir::graph::Dtype::U8),
+                    ],
+                    &bwd_cfg,
+                    2,
+                    false,
+                    Some(vec![
+                        vec![3, 2, 1, 0],
+                        vec![3, 2, 1, 0],
+                        vec![3, 2, 1, 0],
+                        vec![2, 1, 0],
+                        vec![3, 2, 1, 0],
+                        vec![3, 2, 1, 0],
+                    ]),
+                    Some(vec![
+                        vec![3, 1, 2, 0],
+                        vec![3, 1, 2, 0],
+                        vec![3, 1, 2, 0],
+                        vec![0],
+                    ]),
+                );
+                return (
+                    bwd_outs[0].clone(),
+                    bwd_outs[1].clone(),
+                    bwd_outs[2].clone(),
+                );
+            }
+
+            tiled_flash_attention_bwd(&q_saved, &k_saved, &v_saved, &out, &dout_dt, causal, scale)
+        },
+    )
+}
+
+pub(crate) fn tiled_flash_attention_bwd(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    out: &Tensor,
+    dout: &Tensor,
+    causal: bool,
+    scale: f64,
+) -> (Tensor, Tensor, Tensor) {
+    let q_shape = q.shape();
+    let k_shape = k.shape();
+    let (b, h_q, s_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (h_kv, s_kv) = (k_shape[1], k_shape[2]);
+    let dt = q.dtype();
+
+    let (k4, v4) = if h_q == h_kv {
+        (k.clone(), v.clone())
+    } else {
+        let group = h_q / h_kv;
+        (
+            k.unsqueeze(2)
+                .broadcast_to(&[b, h_kv, group, s_kv, d])
+                .reshape(&[b, h_q, s_kv, d]),
+            v.unsqueeze(2)
+                .broadcast_to(&[b, h_kv, group, s_kv, d])
+                .reshape(&[b, h_q, s_kv, d]),
+        )
+    };
+
+    let d_row = (dout.to_f32() * out.to_f32()).sum_axis(3).unsqueeze(3);
+
+    const Q_TILE: usize = 512;
+    let (dq, dk4, dv4) = if causal && s_q == s_kv && s_q >= 2 * Q_TILE && s_q % Q_TILE == 0 {
+        let n_tiles = s_q / Q_TILE;
+        let mut dq_blocks: Vec<Tensor> = Vec::with_capacity(n_tiles);
+        let mut dk_blocks: Vec<Option<Tensor>> = vec![None; n_tiles];
+        let mut dv_blocks: Vec<Option<Tensor>> = vec![None; n_tiles];
+        for t in 0..n_tiles {
+            let q_start = t * Q_TILE;
+            let k_end = (t + 1) * Q_TILE;
+            let qt = q.slice_axis(2, q_start, k_end);
+            let dot = dout.slice_axis(2, q_start, k_end);
+            let dt_row = d_row.slice_axis(2, q_start, k_end);
+            let kt = k4.slice_axis(2, 0, k_end);
+            let vt = v4.slice_axis(2, 0, k_end);
+
+            let kt_t = kt.permute(&[0, 1, 3, 2]);
+            let mut sc = if dt.is_low_precision() {
+                qt.matmul_in(&kt_t, dt).to_f32() * scale
+            } else {
+                qt.matmul(&kt_t) * scale
+            };
+            let q_pos =
+                Tensor::arange(q_start as f64, k_end as f64, 1.0).reshape(&[1, 1, Q_TILE, 1]);
+            let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, k_end]);
+            sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
+            let p = sc.softmax();
+
+            let p_lo = if dt.is_low_precision() {
+                p.to_dtype(dt)
+            } else {
+                p.clone()
+            };
+            let dv_t = if dt.is_low_precision() {
+                p_lo.permute(&[0, 1, 3, 2]).matmul_in(&dot, dt)
+            } else {
+                p_lo.permute(&[0, 1, 3, 2]).matmul(&dot)
+            };
+
+            let vt_t = vt.permute(&[0, 1, 3, 2]);
+            let dp = if dt.is_low_precision() {
+                dot.matmul_in(&vt_t, dt).to_f32()
+            } else {
+                dot.matmul(&vt_t)
+            };
+            let ds_f32 = &p * &(dp - &dt_row) * scale;
+            let ds = if dt.is_low_precision() {
+                ds_f32.to_dtype(dt)
+            } else {
+                ds_f32
+            };
+            let dq_t = if dt.is_low_precision() {
+                ds.matmul_in(&kt, dt)
+            } else {
+                ds.matmul(&kt)
+            };
+            let dk_t = if dt.is_low_precision() {
+                ds.permute(&[0, 1, 3, 2]).matmul_in(&qt, dt)
+            } else {
+                ds.permute(&[0, 1, 3, 2]).matmul(&qt)
+            };
+
+            dq_blocks.push(dq_t);
+            for j in 0..=t {
+                let s = j * Q_TILE;
+                let e = (j + 1) * Q_TILE;
+                let dk_j = dk_t.slice_axis(2, s, e);
+                let dv_j = dv_t.slice_axis(2, s, e);
+                dk_blocks[j] = Some(match dk_blocks[j].take() {
+                    Some(prev) => prev + dk_j,
+                    None => dk_j,
+                });
+                dv_blocks[j] = Some(match dv_blocks[j].take() {
+                    Some(prev) => prev + dv_j,
+                    None => dv_j,
+                });
+            }
+        }
+        let dq_refs: Vec<&Tensor> = dq_blocks.iter().collect();
+        let dk_v: Vec<Tensor> = dk_blocks.into_iter().map(|o| o.unwrap()).collect();
+        let dv_v: Vec<Tensor> = dv_blocks.into_iter().map(|o| o.unwrap()).collect();
+        let dk_refs: Vec<&Tensor> = dk_v.iter().collect();
+        let dv_refs: Vec<&Tensor> = dv_v.iter().collect();
+        (
+            Tensor::concat(&dq_refs, 2),
+            Tensor::concat(&dk_refs, 2),
+            Tensor::concat(&dv_refs, 2),
+        )
+    } else {
+        let kt_t = k4.permute(&[0, 1, 3, 2]);
+        let mut sc = if dt.is_low_precision() {
+            q.matmul_in(&kt_t, dt).to_f32() * scale
+        } else {
+            q.matmul(&kt_t) * scale
+        };
+        if causal {
+            let q_pos = Tensor::arange(0.0, s_q as f64, 1.0).reshape(&[1, 1, s_q, 1]);
+            let k_pos = Tensor::arange(0.0, s_kv as f64, 1.0).reshape(&[1, 1, 1, s_kv]);
+            sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
+        }
+        let p = sc.softmax();
+        let p_lo = if dt.is_low_precision() {
+            p.to_dtype(dt)
+        } else {
+            p.clone()
+        };
+        let dv4 = if dt.is_low_precision() {
+            p_lo.permute(&[0, 1, 3, 2]).matmul_in(dout, dt)
+        } else {
+            p_lo.permute(&[0, 1, 3, 2]).matmul(dout)
+        };
+        let vt_t = v4.permute(&[0, 1, 3, 2]);
+        let dp = if dt.is_low_precision() {
+            dout.matmul_in(&vt_t, dt).to_f32()
+        } else {
+            dout.matmul(&vt_t)
+        };
+        let ds_f32 = &p * &(dp - &d_row) * scale;
+        let ds = if dt.is_low_precision() {
+            ds_f32.to_dtype(dt)
+        } else {
+            ds_f32
+        };
+        let dq = if dt.is_low_precision() {
+            ds.matmul_in(&k4, dt)
+        } else {
+            ds.matmul(&k4)
+        };
+        let dk4 = if dt.is_low_precision() {
+            ds.permute(&[0, 1, 3, 2]).matmul_in(q, dt)
+        } else {
+            ds.permute(&[0, 1, 3, 2]).matmul(q)
+        };
+        (dq, dk4, dv4)
+    };
+
+    if h_q == h_kv {
+        (dq, dk4, dv4)
+    } else {
+        let group = h_q / h_kv;
+        let dk = dk4
+            .reshape(&[b, h_kv, group, s_kv, d])
+            .to_f32()
+            .sum_axis(2)
+            .cast(dt);
+        let dv = dv4
+            .reshape(&[b, h_kv, group, s_kv, d])
+            .to_f32()
+            .sum_axis(2)
+            .cast(dt);
+        (dq, dk, dv)
+    }
+}
+
+pub fn flash_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    causal: bool,
+    scale: Option<f64>,
+) -> Tensor {
+    let q_shape = q.shape();
+    let k_shape = k.shape();
+    let v_shape = v.shape();
+    if q_shape.len() != 4 || k_shape.len() != 4 || v_shape.len() != 4 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "flash_attention expects 4D [B, H, S, D] tensors, got q={:?}, k={:?}, v={:?}",
+            q_shape, k_shape, v_shape
+        )));
+    }
+    let (b, h_q, s_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (h_kv, s_kv, d_v) = (k_shape[1], k_shape[2], v_shape[3]);
+    if h_kv == 0 || h_q % h_kv != 0 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "flash_attention query heads ({}) must be divisible by kv heads ({})",
+            h_q, h_kv
+        )));
+    }
+    let scale_val = scale.unwrap_or_else(|| 1.0 / (d as f64).sqrt());
+
+    let cudnn_disabled = std::env::var("JACOBI_CUDNN_FMHA").ok().as_deref() == Some("0");
+    let dt = q.dtype();
+    let use_cudnn = !cudnn_disabled
+        && matches!(
+            dt,
+            crate::ir::graph::Dtype::BF16 | crate::ir::graph::Dtype::F16
+        )
+        && k.dtype() == dt
+        && v.dtype() == dt
+        && d == d_v
+        && (16..=256).contains(&d)
+        && d % 8 == 0
+        && s_q >= 64
+        && s_kv >= 64
+        && crate::runtime::backend_name().ok().as_deref() == Some("cuda");
+    if use_cudnn {
+        return cudnn_fmha_custom_call(q, k, v, causal, scale_val);
+    }
+
+    let orig_dtype = q.dtype();
+
+    let (k4, v4) = if h_q == h_kv {
+        (k.clone(), v.clone())
+    } else {
+        let group = h_q / h_kv;
+        let k_exp = k
+            .unsqueeze(2)
+            .broadcast_to(&[b, h_kv, group, s_kv, d])
+            .reshape(&[b, h_q, s_kv, d]);
+        let v_exp = v
+            .unsqueeze(2)
+            .broadcast_to(&[b, h_kv, group, s_kv, d_v])
+            .reshape(&[b, h_q, s_kv, d_v]);
+        (k_exp, v_exp)
+    };
+
+    const Q_TILE: usize = 512;
+    if causal && s_q == s_kv && s_q >= 2 * Q_TILE && s_q % Q_TILE == 0 {
+        let n_tiles = s_q / Q_TILE;
+        let mut tiles = Vec::with_capacity(n_tiles);
+        for t in 0..n_tiles {
+            let q_start = t * Q_TILE;
+            let k_end = (t + 1) * Q_TILE;
+            let qt = q.slice_axis(2, q_start, k_end);
+            let kt_chunk = k4.slice_axis(2, 0, k_end);
+            let vt_chunk = v4.slice_axis(2, 0, k_end);
+            let out_t = crate::transform::remat(
+                |(qt, kt_c, vt_c): (Tensor, Tensor, Tensor)| {
+                    let kt_t = kt_c.permute(&[0, 1, 3, 2]);
+                    let mut sc = if orig_dtype.is_low_precision() {
+                        qt.matmul_in(&kt_t, orig_dtype).to_f32() * scale_val
+                    } else {
+                        qt.matmul(&kt_t) * scale_val
+                    };
+                    let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
+                        .reshape(&[1, 1, Q_TILE, 1]);
+                    let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, k_end]);
+                    let m = k_pos.le(&q_pos).where_scalars(0.0, -1e9);
+                    sc = sc + m;
+                    let probs = sc.softmax();
+                    if orig_dtype.is_low_precision() {
+                        probs.to_dtype(orig_dtype).matmul_in(&vt_c, orig_dtype)
+                    } else {
+                        probs.matmul(&vt_c)
+                    }
+                },
+                &(qt, kt_chunk, vt_chunk),
+            );
+            tiles.push(out_t);
+        }
+        let tile_refs: Vec<&Tensor> = tiles.iter().collect();
+        return Tensor::concat(&tile_refs, 2);
+    }
+
+    let mask = if causal {
+        let q_pos = Tensor::arange(0.0, s_q as f64, 1.0).reshape(&[1, 1, s_q, 1]);
+        let k_pos = Tensor::arange(0.0, s_kv as f64, 1.0).reshape(&[1, 1, 1, s_kv]);
+        Some(k_pos.le(&q_pos).where_scalars(0.0, -1e9))
+    } else {
+        None
+    };
+
+    let kt = k4.permute(&[0, 1, 3, 2]);
+    let mut scores = if orig_dtype.is_low_precision() {
+        q.matmul_in(&kt, orig_dtype).to_f32() * scale_val
+    } else {
+        q.matmul(&kt) * scale_val
+    };
+    if let Some(m) = mask {
+        scores = scores + m;
+    }
+    let probs = scores.softmax();
+    if orig_dtype.is_low_precision() {
+        probs.to_dtype(orig_dtype).matmul_in(&v4, orig_dtype)
+    } else {
+        probs.matmul(&v4)
+    }
+}
+
+pub fn flash_attention_varlen(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    q_seq_lens: &Tensor,
+    kv_seq_lens: &Tensor,
+    causal: bool,
+    scale: Option<f64>,
+) -> Tensor {
+    let q_shape = q.shape();
+    let k_shape = k.shape();
+    let v_shape = v.shape();
+    if q_shape.len() != 4 || k_shape.len() != 4 || v_shape.len() != 4 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "flash_attention_varlen expects 4D [B, H, S, D] tensors, got q={:?}, k={:?}, v={:?}",
+            q_shape, k_shape, v_shape
+        )));
+    }
+    let (b, h_q, s_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (h_kv, s_kv, d_v) = (k_shape[1], k_shape[2], v_shape[3]);
+    if h_kv == 0 || h_q % h_kv != 0 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "flash_attention_varlen query heads ({}) must be divisible by kv heads ({})",
+            h_q, h_kv
+        )));
+    }
+    let scale_val = scale.unwrap_or_else(|| 1.0 / (d as f64).sqrt());
+    let orig_dtype = q.dtype();
+
+    let q_pos = Tensor::arange(0.0, s_q as f64, 1.0).reshape(&[1, 1, s_q, 1]);
+    let k_pos = Tensor::arange(0.0, s_kv as f64, 1.0).reshape(&[1, 1, 1, s_kv]);
+    let q_lim = q_seq_lens.to_f32().reshape(&[b, 1, 1, 1]);
+    let kv_lim = kv_seq_lens.to_f32().reshape(&[b, 1, 1, 1]);
+
+    let valid_q = q_pos.lt(&q_lim);
+    let valid_k = k_pos.lt(&kv_lim);
+    let valid_pair = if causal {
+        valid_k.logical_and(&k_pos.le(&q_pos))
+    } else {
+        valid_k
+    };
+    let mask = valid_pair.where_scalars(0.0, -1e9);
+
+    let out = if h_q == h_kv {
+        let kt = k.permute(&[0, 1, 3, 2]);
+        let scores = if orig_dtype.is_low_precision() {
+            q.matmul_in(&kt, orig_dtype).to_f32() * scale_val + mask
+        } else {
+            q.matmul(&kt) * scale_val + mask
+        };
+        let probs = scores.softmax();
+        if orig_dtype.is_low_precision() {
+            probs.to_dtype(orig_dtype).matmul_in(v, orig_dtype)
+        } else {
+            probs.matmul(v)
+        }
+    } else {
+        let group = h_q / h_kv;
+        let q5 = q.reshape(&[b, h_kv, group, s_q, d]);
+        let scores = if orig_dtype.is_low_precision() {
+            Tensor::einsum_in("bhgqd,bhkd->bhgqk", &[&q5, k], orig_dtype).to_f32() * scale_val
+        } else {
+            Tensor::einsum("bhgqd,bhkd->bhgqk", &[&q5, k]) * scale_val
+        } + mask.reshape(&[b, 1, 1, s_q, s_kv]);
+        let probs = scores.softmax();
+        let out5 = if orig_dtype.is_low_precision() {
+            let p_lo = probs.to_dtype(orig_dtype);
+            Tensor::einsum_in("bhgqk,bhkd->bhgqd", &[&p_lo, v], orig_dtype)
+        } else {
+            Tensor::einsum("bhgqk,bhkd->bhgqd", &[&probs, v])
+        };
+        out5.reshape(&[b, h_q, s_q, d_v])
+    };
+
+    let q_keep = valid_q.where_scalars(1.0, 0.0).to_dtype(orig_dtype);
+    out * q_keep
+}
+
+#[cfg(test)]
+mod fmha_tests {
+    use super::*;
+    use crate::transform::value_and_grad;
+
+    #[test]
+    fn test_tiled_flash_attention_bwd_exact_gqa_causal_1024() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(77);
+        let (b, h_q, h_kv, s, d) = (1, 4, 2, 1024, 16);
+        let q = crate::rng::randn(&[b, h_q, s, d]) * 0.1;
+        let k = crate::rng::randn(&[b, h_kv, s, d]) * 0.1;
+        let v = crate::rng::randn(&[b, h_kv, s, d]) * 0.1;
+        let scale = 1.0 / (d as f64).sqrt();
+
+        let ref_fn = |(q, k, v): (Tensor, Tensor, Tensor)| {
+            let y = flash_attention(&q, &k, &v, true, Some(scale));
+            (&y * &y).mean()
+        };
+        let custom_fn = |(q, k, v): (Tensor, Tensor, Tensor)| {
+            let y = crate::transform::custom_vjp(
+                &(q, k, v),
+                move |(qi, ki, vi)| {
+                    let out = flash_attention(&qi, &ki, &vi, true, Some(scale));
+                    (out.clone(), (qi, ki, vi, out))
+                },
+                move |(qs, ks, vs, out), dout| {
+                    tiled_flash_attention_bwd(&qs, &ks, &vs, &out, &dout, true, scale)
+                },
+            );
+            (&y * &y).mean()
+        };
+
+        let inp = (q, k, v);
+        let (lr, (gqr, gkr, gvr)) = value_and_grad(ref_fn, &inp);
+        let (lc, (gqc, gkc, gvc)) = value_and_grad(custom_fn, &inp);
+        assert!(
+            (lr.to_vec_f32().unwrap()[0] - lc.to_vec_f32().unwrap()[0]).abs() < 1e-5,
+            "forward loss mismatch"
+        );
+        for (name, a, b) in [("dq", gqr, gqc), ("dk", gkr, gkc), ("dv", gvr, gvc)] {
+            let err = a
+                .to_vec_f32()
+                .unwrap()
+                .iter()
+                .zip(b.to_vec_f32().unwrap())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err < 1e-4, "{name} analytical tiled bwd mismatch: {err}");
+        }
+    }
+}

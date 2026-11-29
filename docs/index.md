@@ -241,7 +241,7 @@ Figure::new().title("Loss").plot(&steps, &losses, None)?
 - [Hugging Face](guide/huggingface.md)<span>Pretrained tokenizers, safetensors, and Datasets.</span>
 - [Export and Serving](guide/export.md)<span>Safetensors, ONNX, StableHLO MLIR, and HTTP serving.</span>
 - [Examples](examples/index.md)<span>Complete MLP, CNN, ViT, Mini GPT, and benchmark walkthroughs.</span>
-- [API Reference](api-reference/index.md)<span>Module index, Rustdoc, `llms.txt`, and `llms-full.txt` for AI assistants and coding agents.</span>
+- [API Reference](api-reference/index.md)<span>Complete reference for tensors, transforms, layers, optimizers, runtime, and `llms.txt` / `llms-full.txt`.</span>
 </div>
 
 </div>

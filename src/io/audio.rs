@@ -121,7 +121,6 @@ pub fn load_wav(path: impl AsRef<Path>) -> Result<AudioClip> {
     })
 }
 
-/// Load a 16-bit PCM `.wav` file directly as a `Dtype::I16` tensor without scaling to `f32`.
 pub fn load_wav_i16(path: impl AsRef<Path>) -> Result<AudioClip> {
     let path_str = path.as_ref().to_string_lossy();
     let bytes = fs::read(path.as_ref())?;

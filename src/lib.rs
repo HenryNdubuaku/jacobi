@@ -1,16 +1,4 @@
-//! # Jacobi
-//!
-//! A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs
-//! (CUDA, Metal, ROCm), and TPUs.
-//!
-//! - Zero runtime setup. PJRT plugins download automatically on first use with no
-//!   `protoc` or `libclang` required.
-//! - Composable transforms including [`jit`], [`grad`], [`vmap`], [`for_loop`], and
-//!   [`scan`], with buffer donation, async dispatch, and mixed-precision autocast.
-//! - PyTorch-style ergonomics via `#[module]`, [`nn`] layers, stateful [`optim`]
-//!   optimizers, and implicit device-resident RNG.
-//! - Native Hugging Face integration (`tokenizers`, `safetensors`, `hf-hub`, Datasets)
-//!   plus memory-mapped `.safetensors`/`.npy`, ONNX export, StableHLO export, and HTTP serving.
+#![allow(clippy::missing_safety_doc)]
 
 extern crate self as jacobi;
 

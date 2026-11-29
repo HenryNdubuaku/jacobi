@@ -5,11 +5,6 @@ use crate::ir::trace::{is_tracing, with_active_trace};
 use crate::module::{Module, leaves, unflatten};
 use crate::tensor::Tensor;
 
-/// Fused fixed-count loop compiled to a single `stablehlo.while` op on device.
-///
-/// Inside `grad(...)`, uses compiled reverse-mode differentiation without unrolling: compiled
-/// graph size stays `O(1)` regardless of `steps`, per-step activations are recomputed during
-/// backward, and carried states are stored in a tape of size `O(steps * state)`.
 pub fn for_loop<S: Module>(steps: usize, init: S, body: impl Fn(Tensor, S) -> S) -> S {
     if !is_tracing() {
         return match eval(|| for_loop_traced(steps, init.clone_via_leaves(), &body)) {
@@ -20,10 +15,6 @@ pub fn for_loop<S: Module>(steps: usize, init: S, body: impl Fn(Tensor, S) -> S)
     for_loop_traced(steps, init, &body)
 }
 
-/// Fused sequence scan over axis 0 of `xs` (like `jax.lax.scan`), compiled without unrolling.
-///
-/// Runs `(carry, y_t) = body(carry, x_t)` for `t = 0..T` and returns `(final_carry, ys)` where
-/// every leaf in `ys` has leading dimension `T`. Fully differentiable via checkpointed `for_loop`.
 pub fn scan<S, X, Y>(xs: &X, init: S, body: impl Fn(S, X) -> (S, Y)) -> (S, Y)
 where
     S: Module,
@@ -83,7 +74,6 @@ where
         }
     }
 
-    // Determine output template and shapes from a lightweight dry-run slice at index 0.
     let probe_x_leaves: Vec<Tensor> = x_leaves.iter().map(|t| t.index(0)).collect();
     let probe_x = unflatten(xs, &probe_x_leaves).unwrap();
     let (_, y_probe) = body(init.clone_via_leaves(), probe_x);
@@ -165,9 +155,7 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
     }
     let (grad_depth, region_depth) =
         with_active_trace(|tr| (tr.grad_depth, tr.region_depth)).unwrap();
-    // Higher-order derivatives (grad(grad(...))) and inner loops nested inside a compiled
-    // checkpointed While body unroll cleanly; top-level first-order grad uses a compiled
-    // While VJP with O(1) graph size (no unrolling!).
+
     if grad_depth > 1 || (grad_depth == 1 && region_depth > 0) {
         let mut state = init;
         for k in 0..steps {
@@ -312,7 +300,6 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
             compute_results.push(b.val.id);
         }
 
-        // Capture pure computation nodes (excluding tape bookkeeping and counter increment).
         let compute_body: Vec<usize> = (compute_start..compute_end)
             .filter(|id| {
                 !tr.graph.claimed.contains(id)
@@ -320,7 +307,6 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
             })
             .collect();
 
-        // Emit checkpoint tape updates inside the loop body when checkpointing.
         let mut tape_results = Vec::new();
         if checkpoint {
             let zero_i64 = tr.graph.constant(0.0, Dtype::I64);
@@ -463,7 +449,6 @@ fn for_loop_traced<S: Module>(steps: usize, init: S, body: &dyn Fn(Tensor, S) ->
     }
 }
 
-/// Fused condition-driven loop compiled to a single `stablehlo.while` op on device.
 pub fn while_loop<S: Module>(init: S, cond: impl Fn(&S) -> Tensor, body: impl Fn(S) -> S) -> S {
     if !is_tracing() {
         return match eval(|| while_loop_traced(init.clone_via_leaves(), &cond, &body)) {
@@ -643,11 +628,6 @@ fn while_loop_traced<S: Module>(init: S, cond: &dyn Fn(&S) -> Tensor, body: &dyn
     }
 }
 
-/// Compiled conditional branch (`stablehlo.if`): runs `on_true(operand)` if scalar boolean
-/// `pred` is true, else `on_false(operand)`.
-///
-/// Only the taken branch executes on device. Fully differentiable (including higher-order
-/// gradients) and automatically vectorizes under `vmap` when `pred` is per-element.
 pub fn cond<I: Module, O: Module>(
     pred: &Tensor,
     operand: &I,
@@ -673,7 +653,6 @@ fn cond_traced<I: Module, O: Module>(
     on_true: &dyn Fn(I) -> O,
     on_false: &dyn Fn(I) -> O,
 ) -> O {
-    // If pred is batched inside vmap (bdims > 0), lower to elementwise select over both branches.
     let pred_bdims = with_active_trace(|tr| tr.lift(pred).map(|b| b.bdims))
         .unwrap()
         .unwrap_or(0);
@@ -692,10 +671,6 @@ fn cond_traced<I: Module, O: Module>(
     switch_inner(pred, true, operand, &[on_true, on_false])
 }
 
-/// Compiled N-way branch (`stablehlo.case`): executes `branches[index](operand)` on device
-/// where `index` is a scalar integer tensor (`I32`, clamped to `0..branches.len()`).
-///
-/// Fully differentiable (only the taken branch runs in forward and backward).
 pub fn switch<I: Module, O: Module>(
     index: &Tensor,
     operand: &I,

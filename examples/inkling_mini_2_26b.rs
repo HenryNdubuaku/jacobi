@@ -1,27 +1,3 @@
-//! Distributed **Inkling-2-Mini (26B)** implementation in Jacobi.
-//!
-//! Matches the official `thinkingmachines/Inkling-2-Mini` architecture (`config.json`):
-//! - 24 physical decoder layers executed across **48 logical layer visits** via a 3-pass
-//!   looped middle core (`layers 0..6` -> `layers 6..18 x 3` -> `layers 18..24`) with low-rank
-//!   pass gates (`gate_rank = 64`), compiled without unrolling via `for_loop`.
-//! - Hybrid Sliding-Window (`window = 1024`) + Global GQA (`24` Q heads, `8` KV heads,
-//!   `head_dim = 128`, QK L2 clipping, value RMSNorm, causal depthwise short conv `k = 4`).
-//! - Fine-grained MoE (`128` routed experts, top-8 per token, `intermediate_size = 1152`,
-//!   `route_scale = 8.0`, gate softcap `4.0`, up softcap `25.0`, final logit softcap `30.0`).
-//! - **Distributed Expert + Vocab Parallelism** (`Mesh::new(&["ep"], &[n_devs])`) via `shard_map`:
-//!   each GPU initializes and holds `128 / n_devs` local experts and `vocab / n_devs` vocab rows
-//!   directly in device HBM (~3.4 GB/GPU in BF16 across 16x 24GB GPUs), synchronizing with fused
-//!   StableHLO `all_reduce` collectives (`psum_axis`).
-//!
-//! Run full 26B distributed benchmark across all available GPUs:
-//! ```sh
-//! cargo run --release --example inkling_mini_2_26b
-//! ```
-//! Run a fast small-config smoke test on CPU or a single GPU:
-//! ```sh
-//! cargo run --release --example inkling_mini_2_26b -- --small
-//! ```
-
 use std::time::Instant;
 
 use jacobi::prelude::*;
@@ -52,7 +28,6 @@ struct InklingConfig {
 }
 
 impl InklingConfig {
-    /// Exact `thinkingmachines/Inkling-2-Mini` (~26B physical parameters, 48 logical layer visits).
     fn mini_2_26b(use_fp8: bool) -> Self {
         Self {
             vocab_size: 201_024,
@@ -79,7 +54,6 @@ impl InklingConfig {
         }
     }
 
-    /// Compact smoke-test configuration preserving the exact looped-core + GQA + MoE topology.
     fn small(use_fp8: bool) -> Self {
         Self {
             vocab_size: 2048,
@@ -125,18 +99,13 @@ impl InklingConfig {
     }
 }
 
-/// One GPU's local Expert-Parallel + Vocab-Parallel shard of Inkling-2-Mini.
-///
-/// All 24 physical layers are stacked along axis 0 so the compiled `for_loop` graph stays `O(1)`
-/// in layer count while executing all 48 logical layer visits on device.
 #[module]
 #[derive(Clone)]
 struct InklingShard {
-    // Vocab-sharded embeddings & output head (`[vocab_local, H]` / `[H, vocab_local]`)
     embed_w: Tensor,
     lm_head_w: Tensor,
     final_norm_g: Tensor,
-    // Stacked physical layers `[L, ...]`
+
     attn_norm_g: Tensor,
     wq: Tensor,
     wk: Tensor,
@@ -146,11 +115,11 @@ struct InklingShard {
     mlp_norm_g: Tensor,
     router_w: Tensor,
     router_b: Tensor,
-    // Expert-sharded MoE weights `[L, E_local, ...]`
+
     w_gate: Tensor,
     w_up: Tensor,
     w_down: Tensor,
-    // Per-pass low-rank loop gates `[num_passes, ...]`
+
     loop_gate_down: Tensor,
     loop_gate_up: Tensor,
 }
@@ -179,9 +148,7 @@ fn softcap(x: &Tensor, cap: f64) -> Tensor {
     nn::softcap(x, cap)
 }
 
-/// Causal depthwise short convolution (`kernel = 4`) along sequence axis 1 (`[B, T, H]`).
 fn causal_short_conv(x: &Tensor, w: &Tensor, k: usize) -> Tensor {
-    // x: [B, T, H], w: [k, H] -> pad left by k-1, sum shifted taps
     let shape = x.shape();
     let t = shape[1];
     let padded = x.pad(&[(0, 0), ((k - 1) as i64, 0), (0, 0)], 0.0);
@@ -195,8 +162,6 @@ fn causal_short_conv(x: &Tensor, w: &Tensor, k: usize) -> Tensor {
 }
 
 impl InklingShard {
-    /// Zero-allocation shape/dtype specification for AOT `shard_map::compile_for` before weight
-    /// materialization so XLA autotunes on empty GPU HBM.
     fn spec_local(cfg: &InklingConfig, ep_size: usize) -> Self {
         let h = cfg.hidden_size;
         let l = cfg.num_hidden_layers;
@@ -229,8 +194,6 @@ impl InklingShard {
         }
     }
 
-    /// Initialize one device's local shard directly in device HBM (called inside `shard_map` so
-    /// all GPUs initialize their shards in parallel with zero host-RAM staging).
     fn init_local(cfg: &InklingConfig, ep_size: usize) -> Self {
         let h = cfg.hidden_size;
         let l = cfg.num_hidden_layers;
@@ -268,7 +231,6 @@ impl InklingShard {
         }
     }
 
-    /// Execute one physical decoder layer at dynamic index `layer_idx` (`[B, T, H]` -> `[B, T, H]`).
     fn run_layer(
         &self,
         cfg: &InklingConfig,
@@ -280,7 +242,6 @@ impl InklingShard {
         let shape = x.shape();
         let (b, t, h) = (shape[0], shape[1], shape[2]);
 
-        // Slice layer weights dynamically in O(1) compiled IR.
         let an_g = self.attn_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let wq = self.wq.dynamic_slice(layer_idx, 1).squeeze(0);
         let wk = self.wk.dynamic_slice(layer_idx, 1).squeeze(0);
@@ -288,7 +249,6 @@ impl InklingShard {
         let wo = self.wo.dynamic_slice(layer_idx, 1).squeeze(0);
         let sc = self.sconv_w.dynamic_slice(layer_idx, 1).squeeze(0);
 
-        // 1. Attention block: RMSNorm -> causal short conv -> GQA with QK L2 clip + value norm -> FlashAttention
         let h_norm = rms_norm(x, &an_g, cfg.rms_norm_eps);
         let h_conv = causal_short_conv(&h_norm, &sc, cfg.sconv_kernel_size);
         let h_flat = h_conv.reshape(&[b * t, h]);
@@ -314,21 +274,18 @@ impl InklingShard {
         let attn = lin(&attn_ctx, &wo).reshape(&[b, t, h]);
         let x = x + &attn;
 
-        // 2. Expert-Parallel MoE block (128 experts sharded across EP devices -> 1 fused AllReduce)
         let mn_g = self.mlp_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let rw = self.router_w.dynamic_slice(layer_idx, 1).squeeze(0);
         let rb = self.router_b.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wg = self.w_gate.dynamic_slice(layer_idx, 1).squeeze(0); // [E_local, H, I]
-        let wu = self.w_up.dynamic_slice(layer_idx, 1).squeeze(0); // [E_local, H, I]
-        let wd = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0); // [E_local, I, H]
+        let wg = self.w_gate.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wu = self.w_up.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wd = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0);
 
         let m_in = rms_norm(&x, &mn_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
-        let r_logits = m_in.to_f32().matmul(&rw) + &rb; // [S, E]
+        let r_logits = m_in.to_f32().matmul(&rw) + &rb;
         let (top_vals, top_idx) = r_logits.top_k(cfg.num_experts_per_tok);
-        let r_weights = top_vals.softmax() * cfg.route_scale; // [S, K]
+        let r_weights = top_vals.softmax() * cfg.route_scale;
 
-        // Native token-sharded All-to-All sparse SwiGLU MoE dispatch (O(S_local * K) routing +
-        // 8x independent DP/SP Attention/Norms across EP ranks).
         let moe_cfg =
             MoeDispatchConfig::default().softcap(cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
         let moe_out = moe_swiglu_dispatch_all_to_all(
@@ -347,20 +304,14 @@ impl InklingShard {
         &x + &moe_out
     }
 
-    /// Full 48-visit looped forward pass returning final normalized hidden states `[B_local, T, H]`.
     fn forward_hidden(&self, cfg: &InklingConfig, ep_size: usize, token_ids: &Tensor) -> Tensor {
         let shape = token_ids.shape();
         let (b, t) = (shape[0], shape[1]);
 
-        // Local embedding lookup on this GPU's independent token shard (zero embedding AllReduce).
         let mut h = self.embed_w.take(token_ids);
 
         let rope = RoPE::new(cfg.head_dim, t.max(64));
 
-        // Unified single-level `for_loop` across all 48 logical layer visits (6 prelude +
-        // 3x12 looped core + 6 postlude). Keeping all visits in ONE `for_loop` ensures
-        // `vjp_checkpointed_while` allocates only a single outer weight-gradient accumulator
-        // instead of 5 copies, slashing training HBM and compilation time by >3x.
         let core_len = cfg.core_end - cfg.core_start;
         let tail_len = cfg.num_hidden_layers - cfg.core_end;
         let total_visits = cfg.logical_layers();
@@ -407,7 +358,6 @@ impl InklingShard {
             self.run_layer(cfg, ep_size, &rope, &l_idx, &layer_in)
         });
 
-        // Final RMSNorm -> chunked vocab-parallel LM head -> logit softcap (30.0)
         rms_norm(&h, &self.final_norm_g, cfg.rms_norm_eps)
     }
 
@@ -538,7 +488,6 @@ fn main() -> Result<()> {
     manual_seed(42);
     let mesh = Mesh::new(&["ep"], &[ep_size])?;
 
-    // 1. AOT-compile distributed forward pass before allocating weights (zero HBM autotune overhead)
     let spec_shard = InklingShard::spec_local(&cfg, ep_size);
     let spec_in = (
         spec_shard.clone(),
@@ -565,7 +514,6 @@ fn main() -> Result<()> {
         None
     };
 
-    // Pre-compile train / efficient-train executables AOT before allocating weights when requested
     let train_step = if do_train {
         let cfg_tr = cfg.clone();
         let f = shard_map(
@@ -692,7 +640,6 @@ fn main() -> Result<()> {
         None
     };
 
-    // 2. Parallel on-device sharded initialization (zero host-RAM staging!)
     let t_init = Instant::now();
     let cfg_init = cfg.clone();
     let init_fn = shard_map(
@@ -712,7 +659,6 @@ fn main() -> Result<()> {
         );
     }
 
-    // 3. Benchmark distributed 48-visit forward pass (each GPU processes its own independent batch!)
     let mut rep_ids = Vec::with_capacity(local_shards);
     for d in 0..local_shards {
         let rank_off = (proc_id * local_shards + d) * 1009;
@@ -759,7 +705,6 @@ fn main() -> Result<()> {
         );
     }
 
-    // 4. Verify & benchmark distributed training step (forward + backward + SGD)
     if let Some(train_step) = train_step {
         let t_warm = Instant::now();
         let mut cur_shards = if eff_train_step.is_none() && adamw_step.is_none() {
@@ -809,7 +754,6 @@ fn main() -> Result<()> {
         );
     }
 
-    // 4b. Verify & benchmark full-rank AdamW training step
     if let Some(adamw_step) = adamw_step {
         let mut cur_shards = if eff_train_step.is_none() {
             shards.take().unwrap()
@@ -879,7 +823,6 @@ fn main() -> Result<()> {
         );
     }
 
-    // 5. Verify & benchmark distributed memory-efficient training (`efficient_grad` + `EfficientAdamW`)
     if let Some(eff_step) = eff_train_step {
         let mut cur_shards = shards.take().unwrap();
         let opt_init = shard_map(

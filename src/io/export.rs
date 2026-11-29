@@ -8,10 +8,6 @@ use crate::ir::trace::{with_active_trace, with_new_trace};
 use crate::module::{Module, leaves, named_leaves, unflatten};
 use crate::tensor::Tensor;
 
-/// Export a trained model's forward pass as standalone StableHLO MLIR with weights baked in.
-///
-/// Best for small models. For large models (e.g. LLMs), use [`export_mlir_with_weights`] so
-/// weights stay in binary `.safetensors` instead of ASCII MLIR constants.
 pub fn export_mlir<P, I, O>(
     model: &P,
     example_input: &I,
@@ -28,7 +24,6 @@ where
     Ok(())
 }
 
-/// Trace a trained model's forward pass into a standalone StableHLO MLIR string with baked weights.
 pub fn trace_export_mlir<P, I, O>(
     model: &P,
     example_input: &I,
@@ -100,7 +95,6 @@ where
         out_vals.push(b.val);
     }
 
-    // Replace weight hole nodes with DenseConst values
     for (&hole, host) in weight_holes.iter().zip(&weight_hosts) {
         let node = &mut trace.graph.nodes[hole];
         *node = Node {
@@ -114,12 +108,6 @@ where
     Ok(build_module(&trace.graph.nodes, &trace.params, &out_vals))
 }
 
-/// Trace a model's forward pass into a compact graph-only StableHLO MLIR module with external
-/// weight parameters (no ASCII weight baking), returning `(mlir, ordered_weight_names)`.
-///
-/// The `@main` signature places user inputs first followed by external weights in exact
-/// `ordered_weight_names` order, with a `// jacobi.weights: ...` header comment for
-/// [`crate::io::serve::MlirRunner`] and [`crate::io::serve::serve_mlir_with_weights`].
 pub fn trace_export_mlir_external<P, I, O>(
     model: &P,
     example_input: &I,
@@ -189,11 +177,6 @@ where
     Ok((format!("{}{}", header, body), weight_names))
 }
 
-/// Export a large model as a compact graph-only StableHLO `.mlir` file paired with a native
-/// binary `.safetensors` weight file (preserving `BF16`, `F16`, `FP8`, `I16`, `I8`, `F32`).
-///
-/// Serve directly with [`crate::io::serve::serve_mlir_with_weights`] or run in-process via
-/// [`crate::io::serve::MlirRunner::load_with_weights`].
 pub fn export_mlir_with_weights<P, I, O>(
     model: &P,
     example_input: &I,

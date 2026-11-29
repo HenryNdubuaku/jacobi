@@ -8,20 +8,16 @@ use crate::ir::trace::is_tracing;
 use crate::module::{Module, leaves, unflatten};
 use crate::tensor::Tensor;
 
-/// Configuration for [`efficient_grad_with`] and [`value_and_efficient_grad_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EfficientGradConfig {
-    /// Target low rank `r` for 2D parameter gradients.
     pub rank: usize,
-    /// Number of subspace power iterations (default `1`; `0` is single-pass randomized sketch).
+
     pub power_iters: usize,
-    /// Minimum matrix dimension required to factorize a 2D gradient (default `2 * rank`).
-    /// Matrices where `(m + n) * rank >= m * n` always stay dense so memory is never increased.
+
     pub min_dim: usize,
 }
 
 impl EfficientGradConfig {
-    /// Create a default configuration for the given low rank `r`.
     pub fn new(rank: usize) -> Self {
         Self {
             rank,
@@ -30,37 +26,28 @@ impl EfficientGradConfig {
         }
     }
 
-    /// Set the number of subspace power iterations (`0` for fastest sketch, `1` for near-SVD).
     pub fn power_iters(mut self, iters: usize) -> Self {
         self.power_iters = iters;
         self
     }
 
-    /// Set the minimum side length for a 2D tensor to be compressed into low-rank factors.
     pub fn min_dim(mut self, min_dim: usize) -> Self {
         self.min_dim = min_dim;
         self
     }
 }
 
-/// A single gradient leaf stored either densely (`right == None`) or as a low-rank matrix product
-/// `left @ right` (`left: [m, r]`, `right: Some([r, n])`) to save memory.
-///
-/// The orthonormal basis always lives on the smaller side of the matrix (`left` when `m <= n`,
-/// `right` when `m > n`, indicated by `basis_on_right`).
 #[module]
 #[derive(Debug, Clone)]
 pub struct FactoredTensor {
-    /// Full tensor when dense, or left low-rank factor `[m, r]` when factored.
     pub left: Tensor,
-    /// `None` when dense, or right low-rank factor `[r, n]` when factored (`dense ≈ left @ right`).
+
     pub right: Option<Tensor>,
-    /// `true` when `right` (`[r, n]`) holds the orthonormal basis (because `m > n`).
+
     pub basis_on_right: bool,
 }
 
 impl FactoredTensor {
-    /// Wrap a full-rank dense tensor without factorization.
     pub fn dense(t: Tensor) -> Self {
         Self {
             left: t,
@@ -69,12 +56,10 @@ impl FactoredTensor {
         }
     }
 
-    /// Return `true` if this leaf is stored in low-rank factored form.
     pub fn is_low_rank(&self) -> bool {
         self.right.is_some()
     }
 
-    /// Logical shape of the represented tensor.
     pub fn shape(&self) -> Vec<usize> {
         match &self.right {
             None => self.left.shape(),
@@ -87,12 +72,10 @@ impl FactoredTensor {
         }
     }
 
-    /// Low rank `r` if factored, or `None` if stored densely.
     pub fn rank(&self) -> Option<usize> {
         self.right.as_ref().map(|r| r.shape()[r.ndim() - 2])
     }
 
-    /// Reconstruct the dense tensor (`left @ right` when factored, or `left` when dense).
     pub fn to_dense(&self) -> Tensor {
         match &self.right {
             None => self.left.clone(),
@@ -100,7 +83,6 @@ impl FactoredTensor {
         }
     }
 
-    /// Exact device memory in bytes occupied by this leaf's stored tensors.
     pub fn byte_size(&self) -> usize {
         let l = self.left.numel() * self.left.dtype().byte_size();
         let r = self
@@ -110,13 +92,11 @@ impl FactoredTensor {
         l + r
     }
 
-    /// Dense byte size this leaf would occupy without low-rank compression.
     pub fn dense_byte_size(&self) -> usize {
         let numel: usize = self.shape().iter().product::<usize>().max(1);
         numel * self.left.dtype().byte_size()
     }
 
-    /// Scale the represented gradient by a scalar without expanding to dense form.
     pub fn scale(&self, factor: f64) -> Self {
         match &self.right {
             None => Self::dense(&self.left * factor),
@@ -139,11 +119,6 @@ impl FactoredTensor {
     }
 }
 
-/// Memory-efficient low-rank gradients for a [`Module`] `M`, produced by [`efficient_grad`] or
-/// [`value_and_efficient_grad`].
-///
-/// Implements [`Module`] so it passes cleanly across [`crate::jit`], [`crate::for_loop`], and
-/// [`crate::scan`] boundaries without materializing full-rank gradient matrices.
 #[module]
 #[derive(Debug, Clone)]
 pub struct EfficientGrad<M> {
@@ -153,7 +128,6 @@ pub struct EfficientGrad<M> {
 }
 
 impl<M: Module> EfficientGrad<M> {
-    /// Construct from a vector of factored leaves.
     pub fn from_leaves(leaves: Vec<FactoredTensor>, rank: usize) -> Self {
         Self {
             leaves,
@@ -162,18 +136,15 @@ impl<M: Module> EfficientGrad<M> {
         }
     }
 
-    /// Reconstruct full-rank dense gradients matching `template`'s module structure.
     pub fn to_dense(&self, template: &M) -> M {
         let dense: Vec<Tensor> = self.leaves.iter().map(FactoredTensor::to_dense).collect();
         unflatten(template, &dense).expect("efficient_grad template structure match")
     }
 
-    /// Total device memory in bytes occupied by these factored gradients.
     pub fn memory_bytes(&self) -> usize {
         self.leaves.iter().map(FactoredTensor::byte_size).sum()
     }
 
-    /// Total device memory in bytes that full-rank dense gradients would occupy.
     pub fn dense_memory_bytes(&self) -> usize {
         self.leaves
             .iter()
@@ -181,13 +152,11 @@ impl<M: Module> EfficientGrad<M> {
             .sum()
     }
 
-    /// Compression ratio `dense_bytes / factored_bytes` (`> 1.0` means memory saved).
     pub fn compression_ratio(&self) -> f64 {
         let eff = self.memory_bytes().max(1) as f64;
         self.dense_memory_bytes() as f64 / eff
     }
 
-    /// Scale all gradient leaves by `factor` in low-rank space (useful for microbatch averaging).
     pub fn scale(&self, factor: f64) -> Self {
         Self {
             leaves: self.leaves.iter().map(|l| l.scale(factor)).collect(),
@@ -196,12 +165,6 @@ impl<M: Module> EfficientGrad<M> {
         }
     }
 
-    /// Accumulate another [`EfficientGrad`] into this one in low-rank space without materializing
-    /// full-rank `[m, n]` matrices.
-    ///
-    /// Projects `other` onto `self`'s orthonormal subspace (when sharing a basis this is exact
-    /// addition in `O(r * max(m, n))`; when bases differ it projects via `C = Q_self^T Q_other`
-    /// in `O(min(m, n) * r^2)`).
     pub fn add_in_subspace(&self, other: &Self) -> Self {
         let leaves = self
             .leaves
@@ -211,7 +174,6 @@ impl<M: Module> EfficientGrad<M> {
                 (None, None) => FactoredTensor::dense(&a.left + &b.left),
                 (Some(ar), Some(br)) if a.basis_on_right == b.basis_on_right => {
                     if !a.basis_on_right {
-                        // a ≈ Q_a @ R_a, b ≈ Q_b @ R_b -> Q_a @ (R_a + (Q_a^T @ Q_b) @ R_b)
                         let c = transpose_last2(&a.left).matmul(&b.left);
                         FactoredTensor {
                             left: a.left.clone(),
@@ -219,7 +181,6 @@ impl<M: Module> EfficientGrad<M> {
                             basis_on_right: false,
                         }
                     } else {
-                        // a ≈ L_a @ Q_a^T, b ≈ L_b @ Q_b^T -> (L_a + L_b @ (Q_b^T @ Q_a)) @ Q_a^T
                         let c = br.matmul(&transpose_last2(ar));
                         FactoredTensor {
                             left: &a.left + b.left.matmul(&c),
@@ -279,8 +240,6 @@ pub(crate) fn efficient_sketch_basis_batched(
     }
 }
 
-/// Deterministic orthonormal-like DCT-II sketch matrix `[rows, cols]` compiled purely from tensor
-/// ops (zero RNG state mutation, identical across eager/jit/for_loop and every XLA backend).
 pub(crate) fn deterministic_sketch(rows: usize, cols: usize, dtype: Dtype) -> Tensor {
     let i = Tensor::arange(0.0, rows as f64, 1.0).reshape(&[rows, 1]);
     let j = Tensor::arange(0.0, cols as f64, 1.0).reshape(&[1, cols]);
@@ -295,9 +254,6 @@ pub(crate) fn deterministic_sketch(rows: usize, cols: usize, dtype: Dtype) -> Te
     }
 }
 
-/// Orthonormalize tall matrix `Y: [...batch, m, r]` (`m >= r`) to `Q: [...batch, m, r]`
-/// (`Q^T Q ≈ I_r`) using pure matmuls (hybrid quintic + cubic Newton-Schulz). Portable across CPU,
-/// CUDA, Metal, ROCm, and TPU, and NaN-safe even on zero or rank-deficient matrices.
 pub(crate) fn orthonormalize_columns(y: &Tensor) -> Tensor {
     let orig_dtype = y.dtype();
     let y32 = if orig_dtype == Dtype::F32 {
@@ -318,7 +274,7 @@ pub(crate) fn orthonormalize_columns(y: &Tensor) -> Tensor {
             + 1e-7
     };
     let mut x = &y32 / norm;
-    // 3 quintic steps rapidly lift small singular values toward 1.
+
     const A: f64 = 3.4445;
     const B: f64 = -4.7750;
     const C: f64 = 2.0315;
@@ -327,7 +283,7 @@ pub(crate) fn orthonormalize_columns(y: &Tensor) -> Tensor {
         let gram2 = gram.matmul(&gram);
         x = &x * A + x.matmul(&(&gram * B + &gram2 * C));
     }
-    // 3 cubic steps polish singular values to exact 1.0 (||Q^T Q - I|| < 1e-5).
+
     for _ in 0..3 {
         let gram = transpose_last2(&x).matmul(&x);
         x = &x * 1.5 - x.matmul(&gram) * 0.5;
@@ -357,9 +313,6 @@ pub(crate) fn should_factorize(shape: &[usize], dtype: Dtype, cfg: EfficientGrad
     min_side >= cfg.min_dim.max(cfg.rank + 1) && (m + n) * cfg.rank < m * n
 }
 
-/// Factorize a single gradient tensor `g` (`[...batch, m, n]`) into a [`FactoredTensor`] using
-/// randomized subspace power iteration (or optional warm-started basis `warm_basis`) and
-/// Newton-Schulz orthonormalization.
 fn pmean_over_axes(t: &Tensor, axes: &[&str]) -> Tensor {
     let mut cur = t.clone();
     for &ax in axes {
@@ -376,8 +329,6 @@ pub(crate) fn factorize_grad_tensor(
     factorize_grad_tensor_axes(g, cfg, warm_basis, &[])
 }
 
-/// Factorize a single gradient tensor `g` (`[...batch, m, n]`) into a [`FactoredTensor`],
-/// optionally averaging the tiny low-rank range sketch and projected gradient across `sync_axes`.
 pub(crate) fn factorize_grad_tensor_axes(
     g: &Tensor,
     cfg: EfficientGradConfig,
@@ -397,9 +348,6 @@ pub(crate) fn factorize_grad_tensor_axes(
     let small = m.min(n);
     let large = m.max(n);
 
-    // For large stacked layer tensors (e.g. `[L, E, M, N]` FP8/BF16 MoE experts), stream
-    // range estimation and projection layer-by-layer over axis 0 via `for_loop` so neither
-    // full-stack `BF16` casts nor full-stack transposes are ever materialized in HBM.
     if nd >= 3 && g.numel() >= 67_108_864 {
         let l_dim0 = shape[0];
         let y_shape = append_dims(batch, small, r);
@@ -499,16 +447,13 @@ pub(crate) fn factorize_grad_tensor_axes(
     };
     let g = &g_work;
 
-    // Work on `mat` of shape `[...batch, small, large]` where `small <= large`.
     let mat = if basis_on_right {
         transpose_last2(g)
     } else {
         g.clone()
     };
 
-    // Step 1: form range estimate Y: [...batch, small, r].
     let mut y = if let Some(q_prev) = warm_basis {
-        // Warm-started subspace iteration from previous orthonormal basis Q_prev: [...batch, small, r].
         let q_small = if basis_on_right {
             transpose_last2(q_prev)
         } else {
@@ -534,7 +479,6 @@ pub(crate) fn factorize_grad_tensor_axes(
         y0
     };
 
-    // Extra power iteration when warm-started and power_iters > 1.
     if warm_basis.is_some() && cfg.power_iters > 1 {
         for _ in 1..cfg.power_iters {
             let z = transpose_last2(&mat).matmul(&y);
@@ -542,28 +486,23 @@ pub(crate) fn factorize_grad_tensor_axes(
         }
     }
 
-    // Step 2: synchronize tiny range sketch across sync axes (so all replicas compute identical Q)
-    // and orthonormalize columns of Y -> Q: [...batch, small, r].
     if !sync_axes.is_empty() {
         y = pmean_over_axes(&y, sync_axes);
     }
     let q = orthonormalize_columns(&y);
-    // Step 3: project mat onto Q -> proj = Q^T @ mat: [...batch, r, large], then average in
-    // compressed low-rank space across sync axes (>95% less inter-node traffic than dense DDP).
+
     let mut proj = transpose_last2(&q).matmul(&mat);
     if !sync_axes.is_empty() {
         proj = pmean_over_axes(&proj, sync_axes);
     }
 
     if basis_on_right {
-        // g = mat^T ≈ (Q @ proj)^T = proj^T @ Q^T -> left: [...batch, m, r], right: [...batch, r, n].
         FactoredTensor {
             left: transpose_last2(&proj),
             right: Some(transpose_last2(&q)),
             basis_on_right: true,
         }
     } else {
-        // g ≈ Q @ proj -> left: [...batch, m, r], right: [...batch, r, n].
         FactoredTensor {
             left: q,
             right: Some(proj),
@@ -572,12 +511,6 @@ pub(crate) fn factorize_grad_tensor_axes(
     }
 }
 
-/// Memory-efficient reverse-mode differentiation returning `(loss, EfficientGrad<P>)` where large
-/// 2D parameter gradients are compressed into low-rank factors `left @ right` of rank `rank`.
-///
-/// Works eagerly and inside [`crate::jit`] / [`crate::for_loop`]. Pair with
-/// [`crate::optim::EfficientAdamW`] to also keep first and second optimizer moments in low-rank
-/// space (typically reducing gradient + optimizer RAM by 4x to 30x).
 pub fn value_and_efficient_grad<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -586,8 +519,6 @@ pub fn value_and_efficient_grad<P: Module>(
     value_and_efficient_grad_with(f, params, EfficientGradConfig::new(rank))
 }
 
-/// Memory-efficient counterpart to [`crate::grad`] returning low-rank factored gradients of rank
-/// `rank` for large 2D weight matrices (and exact dense gradients for 1D biases/norms).
 pub fn efficient_grad<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -596,7 +527,6 @@ pub fn efficient_grad<P: Module>(
     value_and_efficient_grad(f, params, rank).1
 }
 
-/// Configurable version of [`value_and_efficient_grad`].
 pub fn value_and_efficient_grad_with<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -629,7 +559,6 @@ pub fn value_and_efficient_grad_with<P: Module>(
     }
 }
 
-/// Configurable version of [`efficient_grad`].
 pub fn efficient_grad_with<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -638,11 +567,6 @@ pub fn efficient_grad_with<P: Module>(
     value_and_efficient_grad_with(f, params, cfg).1
 }
 
-/// Warm-started low-rank `(loss, EfficientGrad<P>)` using an existing slice of orthonormal basis
-/// tensors (e.g. from [`crate::optim::EfficientAdamW::bases`]).
-///
-/// Faster and smoother than stateless sketching because each step refines the previous singular
-/// subspace with one power iteration.
 pub fn value_and_efficient_grad_warm<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -652,9 +576,6 @@ pub fn value_and_efficient_grad_warm<P: Module>(
     value_and_efficient_grad_warm_axes(f, params, bases, cfg, &[], &[])
 }
 
-/// Hybrid DP/EP warm-started `(loss, EfficientGrad<P>)` that averages loss across `loss_axes`
-/// and synchronizes each leaf's compressed low-rank gradient across `leaf_axes[i]` (>95% less
-/// communication volume than dense gradient all-reduce).
 pub(crate) fn value_and_efficient_grad_warm_axes<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -696,8 +617,6 @@ pub(crate) fn value_and_efficient_grad_warm_axes<P: Module>(
     }
 }
 
-/// Project a gradient tensor directly onto a fixed orthonormal basis `q_prev` without
-/// running power iteration or Newton-Schulz (1 low-rank matmul: `O(m n r)`).
 pub(crate) fn project_grad_tensor_axes(
     g: &Tensor,
     cfg: EfficientGradConfig,
@@ -717,7 +636,6 @@ pub(crate) fn project_grad_tensor_axes(
     let basis_on_right = m > n;
     let stream_axis0 = nd >= 3 && g.numel() >= 67_108_864;
     if basis_on_right {
-        // basis is Q^T: [...batch, r, n], left = G @ Q: [...batch, m, r]
         let mut left = if stream_axis0 {
             let l_dim0 = shape[0];
             let r_dim = basis.shape()[nd - 2];
@@ -754,7 +672,6 @@ pub(crate) fn project_grad_tensor_axes(
             basis_on_right: true,
         }
     } else {
-        // basis is Q: [...batch, m, r], right = Q^T @ G: [...batch, r, n]
         let mut right = if stream_axis0 {
             let l_dim0 = shape[0];
             let r_dim = basis.shape()[nd - 1];
@@ -793,7 +710,6 @@ pub(crate) fn project_grad_tensor_axes(
     }
 }
 
-/// Hybrid DP/EP periodic subspace-refresh variant of [`value_and_efficient_grad_warm`].
 pub(crate) fn value_and_efficient_grad_periodic_axes<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -807,8 +723,7 @@ pub(crate) fn value_and_efficient_grad_periodic_axes<P: Module>(
         let (mut loss, dense_grads) = value_and_grad(&f, params);
         loss = pmean_over_axes(&loss, loss_axes);
         let d_leaves = leaves(&dense_grads);
-        // Apply periodic refresh `cond` per factorizable leaf instead of wrapping all leaves in
-        // one branch so XLA can project and immediately free each stacked weight's dense gradient.
+
         let factored_leaves: Vec<FactoredTensor> = d_leaves
             .into_iter()
             .enumerate()

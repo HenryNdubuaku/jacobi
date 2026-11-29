@@ -16,7 +16,6 @@ fn test_devices_and_pmap_collectives() {
         assert!(!d.debug_string.is_empty() || !d.kind.is_empty());
     }
 
-    // Build per-device inputs: device d gets [d + 1.0, (d + 1.0) * 10.0]
     let host_per_dev: Vec<Tensor> = (0..n)
         .map(|d| {
             let v = (d + 1) as f32;
@@ -26,7 +25,6 @@ fn test_devices_and_pmap_collectives() {
         })
         .collect();
 
-    // Test psum, pmean, pmax, pmin, all_gather, and replica_id inside one pmap!
     let f = pmap(|x: Tensor| {
         let s = psum(&x);
         let m = pmean(&x);
@@ -87,7 +85,6 @@ fn test_pmap_data_parallel_training_and_collective_vjp() {
     let _eng = cpu_engine();
     let n = num_devices().expect("num_devices");
 
-    // 1) Verify VJP through psum and all_gather inside pmap.
     let grad_test = pmap(|x: Tensor| {
         grad(
             |v: Tensor| {
@@ -116,8 +113,6 @@ fn test_pmap_data_parallel_training_and_collective_vjp() {
         );
     }
 
-    // 2) Full data-parallel Linear training step using replicate / shard_batch / pmean / unreplicate.
-    // Compare 1 multi-device step against equivalent single-device full-batch step.
     let w_init = Tensor::from_f32(&[0.5, -0.3, 0.2, 0.4], &[2, 2]);
     let b_init = Tensor::from_f32(&[0.1, -0.1], &[2]);
     let model = Linear {
@@ -140,18 +135,15 @@ fn test_pmap_data_parallel_training_and_collective_vjp() {
         nn::mse_loss(&pred, y)
     };
 
-    // Single-device reference step
     let (ref_loss, ref_grads) = eval(|| value_and_grad(|m| loss_fn(&m, &x_full, &y_full), &model))
         .expect("single-device reference");
     let ref_w_grad = ref_grads.w.to_vec_f32().unwrap();
     let ref_b_grad = ref_grads.b.to_vec_f32().unwrap();
 
-    // Multi-device data-parallel step via pmap + pmean
     let replicas = replicate(&model).expect("replicate");
     let x_shards = shard_batch(&x_full).expect("shard_batch x");
     let y_shards = shard_batch(&y_full).expect("shard_batch y");
 
-    // Verify gather_shards round-trip
     let gathered_x = gather_shards(&x_shards).expect("gather_shards");
     assert_eq!(gathered_x.shape(), x_full.shape());
     assert_eq!(gathered_x.to_vec_f32().unwrap(), x_data);
@@ -198,7 +190,6 @@ fn test_pmap_data_parallel_training_and_collective_vjp() {
         next_models.push(nm);
     }
 
-    // All replicas must stay bit-for-bit synchronized after the update.
     let trained = unreplicate(&next_models).expect("unreplicate");
     let w0 = trained.w.to_vec_f32().unwrap();
     for (d, nm) in next_models.iter().enumerate() {
@@ -217,7 +208,6 @@ fn test_spmd_mesh_shard_map_fsdp_and_aot_compile_for() {
     let _eng = cpu_engine();
     let n = num_devices().expect("num_devices");
 
-    // 1) AOT shape-spec pre-compilation with zero device allocation (`Tensor::spec` + `JitFn::compile_for`)
     let f = jit(|(x, w): (Tensor, Tensor)| x.matmul(&w).relu());
     let spec_in = (
         Tensor::spec(&[4, 3], Dtype::F32),
@@ -225,17 +215,15 @@ fn test_spmd_mesh_shard_map_fsdp_and_aot_compile_for() {
     );
     let aot_mlir = f.compile_for(&spec_in).expect("compile_for");
     assert!(aot_mlir.contains("stablehlo.dot_general"));
-    // Real call hits the compiled executable cache cleanly
+
     let rx = Tensor::from_f32(&[1.0; 12], &[4, 3]);
     let rw = Tensor::from_f32(&[0.5; 6], &[3, 2]);
     let rout = f.call((rx, rw)).expect("post-AOT call");
     assert_eq!(rout.shape(), vec![4, 2]);
     assert!((rout.to_vec_f32().unwrap()[0] - 1.5).abs() < 1e-5);
 
-    // 2) Multi-device barrier
     barrier().expect("barrier");
 
-    // 3) Mesh + NamedSharding MHLO sharding strings + with_sharding_constraint MLIR
     if n >= 4 {
         let mesh2d = Mesh::new(&["dp", "tp"], &[2, 2]).expect("2d mesh");
         assert_eq!(
@@ -262,7 +250,6 @@ fn test_spmd_mesh_shard_map_fsdp_and_aot_compile_for() {
             "{devices=[1,2,2]0,2,1,3 last_tile_dim_replicate}"
         );
 
-        // Verify with_sharding_constraint emits custom_call @Sharding and differentiates cleanly
         let sh_for_trace = sh_dp.clone();
         let constrained = jit(move |x: Tensor| {
             let y = with_sharding_constraint(&x, &sh_for_trace);
@@ -277,10 +264,6 @@ fn test_spmd_mesh_shard_map_fsdp_and_aot_compile_for() {
         );
         assert!(c_mlir.contains("mhlo.sharding"), "{c_mlir}");
 
-        // 4) 2D (dp=2, tp=2) Tensor-Parallel + Data-Parallel matmul via shard_map!
-        // X is [4, 6] sharded (dp, tp) -> local [2, 3]
-        // W is [6, 4] sharded (tp, None) -> local [3, 4]
-        // Local matmul gives partial [2, 4]; psum_axis(&out, "tp") yields exact [2, 4] sharded (dp, None)!
         let x_data: Vec<f32> = (0..24).map(|i| (i as f32 + 1.0) * 0.1).collect();
         let w_data: Vec<f32> = (0..24).map(|i| (i as f32 - 10.0) * 0.1).collect();
         let x_global = Tensor::from_f32(&x_data, &[4, 6]);
@@ -323,7 +306,7 @@ fn test_spmd_mesh_shard_map_fsdp_and_aot_compile_for() {
                 "2D TP+DP mismatch: {y_vals:?} vs {ref_y:?}"
             );
         }
-        // Coords grid [dp=2, tp=2] should be [[0, 1], [10, 11]]
+
         assert_eq!(coords_global.shape(), vec![2, 2]);
         assert_eq!(
             coords_global.to_vec_f32().unwrap(),
@@ -331,7 +314,6 @@ fn test_spmd_mesh_shard_map_fsdp_and_aot_compile_for() {
         );
     }
 
-    // 5) 1D FSDP-style parameter all_gather + gradient pmean via shard_map (works on 1 or N devices!)
     let fsdp_mesh = Mesh::data_parallel("fsdp").expect("fsdp mesh");
     let total_batch = 2 * n;
     let in_dim = 4 * n;
@@ -358,7 +340,6 @@ fn test_spmd_mesh_shard_map_fsdp_and_aot_compile_for() {
         ],
         vec![PartitionSpec::by_axis("fsdp")],
         |(x_loc, w_shard): (Tensor, Tensor)| {
-            // FSDP gathers full weight [in_dim, out_dim] on the fly, computes local batch matmul
             let w_full = all_gather_axis(&w_shard, 0, "fsdp");
             x_loc.matmul(&w_full)
         },

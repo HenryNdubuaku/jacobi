@@ -2,16 +2,14 @@ use std::collections::HashSet;
 
 use crate::ir::graph::{Dtype, FftKind, Node, OpKind, Val};
 
-/// Backend code-generation target passed to MLIR emission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitTarget {
-    /// Pure, portable StableHLO (used for `.mlir` export).
     Portable,
-    /// XLA CPU backend (canonicalizes transposed-LHS rank-2 GEMMs for YNNPACK fusion).
+
     Cpu,
-    /// Apple Silicon CPU backend with `Accelerate` + GCD `cblas_sgemm` XLA FFI handlers.
+
     MacOsAccelCpu,
-    /// GPU / TPU accelerator backend (CUDA, Metal, ROCm, TPU).
+
     Accelerator,
 }
 
@@ -1219,8 +1217,6 @@ fn write_dot(s: &mut String, id: usize, nodes: &[Node], target: EmitTarget, inde
 
         if target == EmitTarget::Cpu && lc[0] == 0 && rc[0] == 0 && m >= 256 && n >= 256 && k >= 256
         {
-            // Canonicalize transposed-LHS rank-2 GEMM (`a.T @ b`) into `transpose + barrier +
-            // dot([1]x[0])` so XLA:CPU lowers it to YNNPACK fusion instead of fallback Eigen dot.
             let lt_t = tensor_type(&[lhs_node.shape[1], lhs_node.shape[0]], lhs_node.dtype);
             let prec = match precision.mlir_name() {
                 Some(p) => format!(", precision = [{}, {}]", p, p),
@@ -1298,8 +1294,6 @@ pub fn build_module(nodes: &[Node], params: &[usize], outputs: &[Val]) -> String
     build_module_for_target(nodes, params, outputs, &[], &[], &[], EmitTarget::Portable)
 }
 
-/// Emit a StableHLO MLIR module with optional PJRT buffer donation (`tf.aliasing_output`)
-/// annotations on `(param_index, output_index)` pairs.
 #[allow(dead_code)]
 pub fn build_module_with_aliasing(
     nodes: &[Node],
@@ -1318,8 +1312,6 @@ pub fn build_module_with_aliasing(
     )
 }
 
-/// Emit a StableHLO MLIR module with optional PJRT buffer donation (`tf.aliasing_output`)
-/// and GSPMD sharding (`mhlo.sharding`) annotations on parameters and outputs.
 #[allow(dead_code)]
 pub fn build_module_with_sharding(
     nodes: &[Node],
@@ -1340,7 +1332,6 @@ pub fn build_module_with_sharding(
     )
 }
 
-/// Emit a StableHLO MLIR module with target-aware lowering and dead-code elimination.
 pub fn build_module_for_target(
     nodes: &[Node],
     params: &[usize],

@@ -148,7 +148,6 @@ impl QwenModel {
             .collect()
     }
 
-    /// Run one prefill or decode step (`ids`: `[1, T]`) and return the next greedy token ID (`scalar i32`).
     fn forward_next_token(&self, ids: &Tensor, caches: &mut [KvCache], pos: &Tensor) -> Tensor {
         let seq_len = ids.shape()[1];
         let mask = nn::kv_cache_mask(self.max_seq_len, seq_len, pos);
@@ -225,7 +224,6 @@ fn main() -> Result<()> {
         },
     );
 
-    // Optional external-weight MLIR export of the fixed-shape decode step
     if std::env::var("JACOBI_EXPORT_MLIR").ok().as_deref() == Some("1") {
         let sample_caches = model.new_caches(compute_dtype);
         let sample_in = (
@@ -259,15 +257,12 @@ fn main() -> Result<()> {
     (caches, cur_tok, cur_pos) = prefill_fn.call((prompt_tensor, caches, Tensor::scalar_i64(0)))?;
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
 
-    // Warm up decode compilation on step 1, then run steady-state on-device decode with zero
-    // host->device uploads per token.
     let mut generated_tensors: Vec<Tensor> = vec![cur_tok.clone()];
     let mut decode_start = None;
     let mut timed_tokens = 0usize;
     let steps = max_new_tokens.min(max_seq_len.saturating_sub(prompt_len));
     for step in 1..steps {
         if step == 2 {
-            // Sync warmup token before starting steady-state timer
             let _ = cur_tok.to_host()?;
             decode_start = Some(Instant::now());
         }

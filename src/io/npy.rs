@@ -146,8 +146,6 @@ pub fn load_npy_host(path: impl AsRef<Path>) -> Result<HostTensor> {
     }
 }
 
-/// Memory-map a `.npy` file and upload its raw tensor payload directly onto device memory
-/// without copying through an intermediate Rust heap vector.
 pub fn load_npy(path: impl AsRef<Path>) -> Result<Tensor> {
     let path_str = path.as_ref().to_string_lossy();
     let mapped = MmapFile::open(path.as_ref())?;
@@ -192,7 +190,6 @@ pub fn save_npy_host(host: &HostTensor, path: impl AsRef<Path>) -> Result<()> {
     Ok(())
 }
 
-/// Load gzipped IDX files (the MNIST image/label format) as an `f32` tensor.
 pub fn load_idx_gz(path: impl AsRef<Path>) -> Result<Tensor> {
     let path_str = path.as_ref().to_string_lossy();
     let raw = fs::read(path.as_ref())?;

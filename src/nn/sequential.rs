@@ -9,11 +9,6 @@ use crate::nn::{
 };
 use crate::tensor::Tensor;
 
-/// Unified forward-pass trait for unary neural network layers (PyTorch / Flax style).
-///
-/// Implemented by built-in layers (`Linear`, `LayerNorm`, `RmsNorm`, `GroupNorm`, `Embedding`,
-/// `Conv1d`/`2d`/`3d`, `ConvTranspose1d`/`2d`, `Sequential`) as well as any custom `#[module]`
-/// struct you want to compose inside [`Sequential`].
 pub trait Layer {
     fn forward(&self, x: &Tensor) -> Tensor;
 }
@@ -174,20 +169,6 @@ impl DynLayer for ResidualLayer {
     }
 }
 
-/// Zero-boilerplate sequential layer container (PyTorch `nn.Sequential` + Flax functional feel).
-///
-/// Implements [`Module`] and [`Layer`] directly with no nested generic tuple types, so it works
-/// inside `jit`, `grad`, `value_and_grad`, `vmap`, `pmap`, `AdamW`, `.save()`, and `.export_onnx()`.
-///
-/// ```no_run
-/// use jacobi::prelude::*;
-///
-/// let mlp = Sequential::new()
-///     .add(Linear::new(784, 256))
-///     .add_fn(|x| x.gelu())
-///     .add(LayerNorm::new(256))
-///     .add(Linear::new(256, 10));
-/// ```
 #[derive(Default)]
 pub struct Sequential {
     layers: Vec<Box<dyn DynLayer>>,
@@ -211,41 +192,34 @@ impl Clone for Sequential {
 }
 
 impl Sequential {
-    /// Create an empty `Sequential` container.
     pub fn new() -> Self {
         Self { layers: Vec::new() }
     }
 
-    /// Append a trainable [`Layer`] + [`Module`] (builder style).
     #[allow(clippy::should_implement_trait)]
     pub fn add<L: Layer + Module + Clone + 'static>(mut self, layer: L) -> Self {
         self.push(layer);
         self
     }
 
-    /// Append a trainable [`Layer`] + [`Module`] in place (useful inside `for` loops).
     pub fn push<L: Layer + Module + Clone + 'static>(&mut self, layer: L) {
         self.layers.push(Box::new(ModuleLayer(layer)));
     }
 
-    /// Append a stateless activation or tensor transform closure such as `|x| x.gelu()`.
     pub fn add_fn<F: Fn(&Tensor) -> Tensor + 'static>(mut self, f: F) -> Self {
         self.push_fn(f);
         self
     }
 
-    /// Append a stateless closure in place.
     pub fn push_fn<F: Fn(&Tensor) -> Tensor + 'static>(&mut self, f: F) {
         self.layers.push(Box::new(FnLayer(Rc::new(f))));
     }
 
-    /// Append a residual skip-connected block computing `x + layer.forward(x)`.
     pub fn add_residual<L: Layer + Module + Clone + 'static>(mut self, layer: L) -> Self {
         self.push_residual(layer);
         self
     }
 
-    /// Append a residual skip-connected block in place.
     pub fn push_residual<L: Layer + Module + Clone + 'static>(&mut self, layer: L) {
         self.layers
             .push(Box::new(ResidualLayer(Box::new(ModuleLayer(layer)))));
@@ -259,7 +233,6 @@ impl Sequential {
         self.layers.is_empty()
     }
 
-    /// Run all layers in order on `x`.
     pub fn forward(&self, x: &Tensor) -> Tensor {
         let mut cur = x.clone();
         for layer in &self.layers {

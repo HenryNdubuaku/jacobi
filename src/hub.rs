@@ -1,9 +1,3 @@
-//! Hugging Face Hub integration for models, safetensors checkpoints, tokenizers, and datasets.
-//!
-//! Powered by the official [`hf_hub`], [`tokenizers`], and [`safetensors`] crates.
-//! Files are cached in the standard `~/.cache/huggingface/hub/` directory and automatically
-//! respect `HF_TOKEN` and `HF_ENDPOINT`.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
@@ -23,7 +17,6 @@ fn api() -> Result<Api> {
     Api::new().map_err(|e| Error::msg(format!("cannot initialize Hugging Face Hub client: {}", e)))
 }
 
-/// Download (or retrieve from `~/.cache/huggingface/hub`) a file from a Hugging Face model repo.
 pub fn download(repo_id: &str, filename: &str) -> Result<PathBuf> {
     api()?
         .model(repo_id.to_string())
@@ -36,7 +29,6 @@ pub fn download(repo_id: &str, filename: &str) -> Result<PathBuf> {
         })
 }
 
-/// Download a file from a specific branch/tag/commit of a Hugging Face model repo.
 pub fn download_revision(repo_id: &str, revision: &str, filename: &str) -> Result<PathBuf> {
     let repo = Repo::with_revision(repo_id.to_string(), RepoType::Model, revision.to_string());
     api()?.repo(repo).get(filename).map_err(|e| {
@@ -47,7 +39,6 @@ pub fn download_revision(repo_id: &str, revision: &str, filename: &str) -> Resul
     })
 }
 
-/// Download a file from a Hugging Face dataset repo (e.g. `.jsonl`, `.csv`, `.parquet`, `.txt`).
 pub fn dataset_file(repo_id: &str, filename: &str) -> Result<PathBuf> {
     api()?
         .dataset(repo_id.to_string())
@@ -60,7 +51,6 @@ pub fn dataset_file(repo_id: &str, filename: &str) -> Result<PathBuf> {
         })
 }
 
-/// Download a file from a specific revision of a Hugging Face dataset repo.
 pub fn dataset_file_revision(repo_id: &str, revision: &str, filename: &str) -> Result<PathBuf> {
     let repo = Repo::with_revision(repo_id.to_string(), RepoType::Dataset, revision.to_string());
     api()?.repo(repo).get(filename).map_err(|e| {
@@ -71,12 +61,10 @@ pub fn dataset_file_revision(repo_id: &str, revision: &str, filename: &str) -> R
     })
 }
 
-/// Download and load `tokenizer.json` from a Hugging Face model repository.
 pub fn load_tokenizer(repo_id: &str) -> Result<Tokenizer> {
     Tokenizer::from_pretrained(repo_id)
 }
 
-/// Download and parse `config.json` from a Hugging Face model repository.
 pub fn load_config(repo_id: &str) -> Result<Value> {
     let path = download(repo_id, "config.json")?;
     let raw = fs::read_to_string(&path)?;
@@ -84,10 +72,6 @@ pub fn load_config(repo_id: &str) -> Result<Value> {
         .map_err(|e| Error::msg(format!("invalid config.json in {}: {}", repo_id, e)))
 }
 
-/// Download and load safetensors weights from a Hugging Face model repository.
-///
-/// Automatically supports both single-file checkpoints (`model.safetensors`) and sharded
-/// checkpoints (`model.safetensors.index.json`).
 pub fn load_safetensors(repo_id: &str) -> Result<BTreeMap<String, Tensor>> {
     let model_repo = api()?.model(repo_id.to_string());
     if let Ok(path) = model_repo.get("model.safetensors") {
@@ -122,22 +106,10 @@ pub fn load_safetensors(repo_id: &str) -> Result<BTreeMap<String, Tensor>> {
     Ok(out)
 }
 
-/// Open a lazy, memory-mapped scoped [`WeightLoader`] directly from a Hugging Face model repo ID
-/// (supports both single `model.safetensors` and sharded `model.safetensors.index.json`).
-///
-/// ```no_run
-/// use jacobi::prelude::*;
-///
-/// let w = hub::weights("Qwen/Qwen2.5-0.5B")?.dtype(Dtype::BF16);
-/// let q_proj = w.pp("model.layers").pp(0).linear("self_attn.q_proj")?;
-/// # Ok::<(), jacobi::Error>(())
-/// ```
 pub fn weights(repo_id: &str) -> Result<WeightLoader> {
     weights_impl(repo_id, None)
 }
 
-/// Open a lazy, memory-mapped scoped [`WeightLoader`] from a specific branch, tag, or commit of
-/// a Hugging Face model repository.
 pub fn weights_revision(repo_id: &str, revision: &str) -> Result<WeightLoader> {
     weights_impl(repo_id, Some(revision))
 }
@@ -183,21 +155,11 @@ fn weights_impl(repo_id: &str, revision: Option<&str>) -> Result<WeightLoader> {
     WeightLoader::from_files(&paths)
 }
 
-/// Download safetensors weights from a Hugging Face repo directly into a matching [`Module`].
 pub fn load_into<M: Module>(template: &M, repo_id: &str) -> Result<M> {
     let map = load_safetensors(repo_id)?;
     load_from_map(template, &map)
 }
 
-// ---------------------------------------------------------------------------
-// Hugging Face Datasets client (via official HF Datasets Server API)
-// ---------------------------------------------------------------------------
-
-/// Handle to a Hugging Face dataset split (e.g. `hub::load_dataset("roneneldan/TinyStories", "default", "train")`).
-///
-/// Streams rows on demand via the Hugging Face Datasets Server (`datasets-server.huggingface.co`),
-/// supporting automatic pagination, `HF_TOKEN` auth for gated datasets, and direct conversion to
-/// [`Tensor`]s and tokenized training streams.
 #[derive(Debug, Clone)]
 pub struct Dataset {
     pub repo_id: String,
@@ -205,7 +167,6 @@ pub struct Dataset {
     pub split: String,
 }
 
-/// Open a handle to a Hugging Face dataset split.
 pub fn load_dataset(
     repo_id: impl Into<String>,
     config: impl Into<String>,
@@ -232,7 +193,6 @@ fn url_encode(s: &str) -> String {
 }
 
 impl Dataset {
-    /// Fetch `length` rows starting at `offset` (automatically paginating in chunks of 100).
     pub fn rows(&self, offset: usize, length: usize) -> Result<Vec<Value>> {
         let mut all = Vec::with_capacity(length);
         let mut cur = offset;
@@ -292,7 +252,6 @@ impl Dataset {
         Ok(all)
     }
 
-    /// Fetch a string column across `length` rows starting at `offset`.
     pub fn column_strings(
         &self,
         column: &str,
@@ -315,7 +274,6 @@ impl Dataset {
         Ok(out)
     }
 
-    /// Fetch a numeric column as a 1D `f32` [`Tensor`].
     pub fn column_f32(&self, column: &str, offset: usize, length: usize) -> Result<Tensor> {
         let rows = self.rows(offset, length)?;
         let mut vals = Vec::with_capacity(rows.len());
@@ -335,7 +293,6 @@ impl Dataset {
         Ok(t)
     }
 
-    /// Fetch an integer column as a 1D `i32` [`Tensor`].
     pub fn column_i32(&self, column: &str, offset: usize, length: usize) -> Result<Tensor> {
         let rows = self.rows(offset, length)?;
         let mut vals = Vec::with_capacity(rows.len());
@@ -355,7 +312,6 @@ impl Dataset {
         Ok(t)
     }
 
-    /// Fetch a text column and tokenize all rows into a single contiguous 1D `i32` [`Tensor`].
     pub fn tokenize_column(
         &self,
         tokenizer: &Tokenizer,

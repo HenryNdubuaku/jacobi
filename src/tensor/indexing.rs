@@ -4,11 +4,6 @@ use crate::ir::graph::{BVal, Dtype, OpKind, Val, per_shape};
 use crate::ir::trace::{find_engine, trace_or_eager};
 
 impl Tensor {
-    // ------------------------------------------------------------------
-    // Indexing, Gather, Sort, Argmax, One-Hot, Cumsum
-    // ------------------------------------------------------------------
-
-    /// Gather rows along axis 0 using scalar or 1D vector indices. Differentiable.
     #[track_caller]
     pub fn take(&self, indices: &Tensor) -> Self {
         let eng = match find_engine(&[self, indices]) {
@@ -66,7 +61,6 @@ impl Tensor {
         })
     }
 
-    /// Select a single row along axis 0 by static index (supports negative indices like `-1`).
     #[track_caller]
     pub fn index(&self, idx: isize) -> Self {
         let eng = match find_engine(&[self]) {
@@ -136,7 +130,6 @@ impl Tensor {
         })
     }
 
-    /// Sort elements in ascending order along `axis` for arbitrary-rank tensors.
     pub fn sort_axis(&self, axis: usize) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -202,7 +195,6 @@ impl Tensor {
         })
     }
 
-    /// Return `I32` indices that sort `self` in ascending order along `axis`.
     pub fn argsort_axis(&self, axis: usize) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -239,8 +231,6 @@ impl Tensor {
         })
     }
 
-    /// Return `(values, indices)` of the `k` largest elements along the last axis.
-    /// Differentiable with respect to `self` and works inside `jit` and `vmap`.
     pub fn top_k(&self, k: usize) -> (Self, Self) {
         if let Err(e) = find_engine(&[self]) {
             return (Self::from_error(e.clone()), Self::from_error(e));
@@ -263,7 +253,6 @@ impl Tensor {
         }
     }
 
-    /// Return `(values, indices)` of the `k` largest elements along `axis`.
     pub fn top_k_axis(&self, k: usize, axis: usize) -> (Self, Self) {
         let rank = self.ndim();
         if axis >= rank {
@@ -291,12 +280,10 @@ impl Tensor {
         self.arg_extreme(false, None)
     }
 
-    /// Index of the maximum element along `axis` (returns `I32`, dropping `axis`).
     pub fn argmax_axis(&self, axis: usize) -> Self {
         self.arg_extreme(true, Some(axis))
     }
 
-    /// Index of the minimum element along `axis` (returns `I32`, dropping `axis`).
     pub fn argmin_axis(&self, axis: usize) -> Self {
         self.arg_extreme(false, Some(axis))
     }
@@ -391,10 +378,6 @@ impl Tensor {
         })
     }
 
-    /// General N-D gather along `axis` (PyTorch `torch.gather` semantics).
-    ///
-    /// `indices` must have the same rank as `self` and match `self.shape()` on every axis except `axis`.
-    /// Fully differentiable (including higher-order gradients).
     pub fn gather(&self, axis: usize, indices: &Tensor) -> Self {
         let eng = match find_engine(&[self, indices]) {
             Ok(e) => e,
@@ -446,18 +429,10 @@ impl Tensor {
         })
     }
 
-    /// General N-D additive scatter along `axis` (PyTorch `Tensor::scatter_add` semantics).
-    ///
-    /// Adds `updates` into a copy of `self` at positions given by `indices` along `axis`.
-    /// Fully differentiable with respect to both `self` and `updates`.
     pub fn scatter_add(&self, axis: usize, indices: &Tensor, updates: &Tensor) -> Self {
         self.scatter_nd(axis, indices, updates, true)
     }
 
-    /// General N-D overwrite scatter along `axis` (PyTorch `Tensor::scatter` semantics).
-    ///
-    /// Overwrites positions given by `indices` along `axis` in a copy of `self` with `updates`.
-    /// Differentiable with respect to both `self` and `updates`.
     pub fn scatter_set(&self, axis: usize, indices: &Tensor, updates: &Tensor) -> Self {
         self.scatter_nd(axis, indices, updates, false)
     }
@@ -528,9 +503,6 @@ impl Tensor {
         })
     }
 
-    /// Sum slices of `self` (`[N, ...]`) grouped by integer `segment_ids` (`[N]`) into `[num_segments, ...]`.
-    ///
-    /// Out-of-range segment IDs (negative or `>= num_segments`) are ignored. Differentiable and `vmap`-safe.
     pub fn segment_sum(&self, segment_ids: &Tensor, num_segments: usize) -> Self {
         let eng = match find_engine(&[self, segment_ids]) {
             Ok(e) => e,
@@ -612,9 +584,6 @@ impl Tensor {
         })
     }
 
-    /// Vectorized binary search on a sorted 1D tensor `self`, returning `I32` insertion indices
-    /// matching `values.shape()`. When `right` is `false`, returns the first index `i` where
-    /// `self[i] >= v`; when `right` is `true`, returns the first index `i` where `self[i] > v`.
     pub fn searchsorted(&self, values: &Tensor, right: bool) -> Self {
         let eng = match find_engine(&[self, values]) {
             Ok(e) => e,
@@ -686,10 +655,6 @@ impl Tensor {
         })
     }
 
-    /// Fixed-size sorted unique elements (JAX `jnp.unique(..., size, fill_value)` semantics).
-    ///
-    /// Flattens `self`, returns a 1D tensor of length `size` containing sorted unique values,
-    /// padded with `fill_value` if fewer than `size` unique elements exist. Compilable under `jit`.
     pub fn unique(&self, size: usize, fill_value: f64) -> Self {
         let dtype = self.dtype();
         let flat = self.flatten();
@@ -714,18 +679,14 @@ impl Tensor {
         out.scatter_set(0, &dest, &sorted)
     }
 
-    /// Evaluate Einstein summation notation over one or more tensors.
     pub fn einsum(subscripts: &str, operands: &[&Tensor]) -> Self {
         crate::tensor::einsum::einsum(subscripts, operands)
     }
 
-    /// Evaluate Einstein summation notation with an explicit accumulation and output [`Dtype`].
     pub fn einsum_in(subscripts: &str, operands: &[&Tensor], out_dtype: Dtype) -> Self {
         crate::tensor::einsum::einsum_in(subscripts, operands, out_dtype)
     }
 
-    /// Log-depth work-efficient Blelloch parallel prefix sum (`O(n)` work, `O(log n)` depth)
-    /// along the last axis (or the single axis for 1D vectors). Differentiable and `vmap`-safe.
     pub fn cumsum(&self) -> Self {
         let rank = self.ndim();
         if rank == 0 {
@@ -734,12 +695,10 @@ impl Tensor {
         self.cumsum_axis(rank - 1)
     }
 
-    /// Log-depth work-efficient Blelloch parallel prefix sum along `axis`.
     pub fn cumsum_axis(&self, axis: usize) -> Self {
         self.prefix_scan_axis(axis, ScanOp::Add, "cumsum_axis")
     }
 
-    /// Log-depth work-efficient Blelloch parallel prefix product along the last axis.
     pub fn cumprod(&self) -> Self {
         let rank = self.ndim();
         if rank == 0 {
@@ -748,13 +707,10 @@ impl Tensor {
         self.cumprod_axis(rank - 1)
     }
 
-    /// Log-depth work-efficient Blelloch parallel prefix product along `axis`.
     pub fn cumprod_axis(&self, axis: usize) -> Self {
         self.prefix_scan_axis(axis, ScanOp::Mul, "cumprod_axis")
     }
 
-    /// Numerically stable cumulative log-sum-exp along the last axis (`O(log n)` parallel depth).
-    /// Handles `-inf` safely and is differentiable and `vmap`-safe.
     pub fn cumlogsumexp(&self) -> Self {
         let rank = self.ndim();
         if rank == 0 {
@@ -763,7 +719,6 @@ impl Tensor {
         self.cumlogsumexp_axis(rank - 1)
     }
 
-    /// Numerically stable cumulative log-sum-exp along `axis`.
     pub fn cumlogsumexp_axis(&self, axis: usize) -> Self {
         self.prefix_scan_axis(axis, ScanOp::LogAddExp, "cumlogsumexp_axis")
     }
@@ -894,9 +849,6 @@ impl ScanOp {
             ScanOp::Add => graph.ewise("add", a, b),
             ScanOp::Mul => graph.ewise("multiply", a, b),
             ScanOp::LogAddExp => {
-                // Safe logaddexp(a, b) = m + log(exp(a - m) + exp(b - m)) with m = stop_grad(max(a, b)).
-                // Using stop_grad(max) gives smooth, exact gradients even when a == b, and masking
-                // m == -inf avoids NaN when both inputs are -inf.
                 let m_raw = graph.ewise("maximum", a.clone(), b.clone())?;
                 let m = graph.emit(
                     OpKind::StopGrad,
@@ -947,9 +899,6 @@ fn extreme_init(dtype: Dtype, largest: bool) -> (&'static str, f64) {
     (reducer, init)
 }
 
-/// Work-efficient recursive Blelloch parallel prefix scan (`O(n)` work, `O(log n)` depth)
-/// supporting associative `ScanOp` (`Add`, `Mul`, `LogAddExp`), arbitrary sequence length `n`,
-/// and arbitrary rank/axis.
 fn blelloch_scan(
     graph: &mut crate::ir::graph::Graph,
     x: &Val,
@@ -970,7 +919,6 @@ fn blelloch_scan(
         x.clone()
     };
 
-    // Reshape [..., 2*m, ...] -> [..., m, 2, ...]
     let mut paired_shape = Vec::with_capacity(x.shape.len() + 1);
     paired_shape.extend_from_slice(&x.shape[..axis]);
     paired_shape.push(m);

@@ -16,7 +16,6 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
 
-    // 1. Optional ARM SME2 FP32 FMOPA SGEMM microkernel (runtime-checked on M4/M5+ Apple Silicon).
     let sme_obj = out_dir.join("sme2_sgemm.o");
     let sme_lib = out_dir.join("libjacobi_sme2.a");
     let sme_ok = Command::new("clang")
@@ -60,7 +59,6 @@ fn main() {
         println!("cargo::rustc-link-lib=static=jacobi_sme2");
     }
 
-    // 2. Optional Metal 4 NAX native compute executor (runtime-checked on macOS 26+ / Apple M5+).
     let mtl_obj = out_dir.join("metal_nax.o");
     let mtl_lib = out_dir.join("libjacobi_metal_nax.a");
     let mtl_ok = Command::new("clang++")
