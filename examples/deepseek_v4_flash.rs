@@ -340,12 +340,8 @@ impl DeepSeekV4Shard {
         let s_up = s_both.slice_axis(1, s_inter, 2 * s_inter);
         let shared_out = lin(&(s_gate.silu() * s_up), &sd).reshape(&[b, t, h]);
 
-        let rw = self
-            .router_w
-            .dynamic_slice(layer_idx, 1)
-            .squeeze(0)
-            .to_f32();
-        let r_scores = (m_in.to_f32().matmul(&rw).clamp(-30.0, 30.0).softplus() + 1e-6).sqrt();
+        let rw = self.router_w.dynamic_slice(layer_idx, 1).squeeze(0);
+        let r_scores = (m_in.matmul(&rw).to_f32().clamp(-30.0, 30.0).softplus() + 1e-6).sqrt();
         let (top_vals, top_idx) = r_scores.top_k(cfg.num_experts_per_tok);
         let top_sum = top_vals.sum_axis(1).unsqueeze(1) + 1e-12;
         let r_weights = (&top_vals / &top_sum) * cfg.routed_scaling_factor;

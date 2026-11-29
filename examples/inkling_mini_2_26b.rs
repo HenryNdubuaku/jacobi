@@ -277,7 +277,7 @@ impl InklingShard {
         let wd = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0);
 
         let m_in = rms_norm(&x, &mn_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
-        let r_logits = m_in.to_f32().matmul(&rw) + &rb;
+        let r_logits = m_in.matmul(&rw.to_bf16()).to_f32() + &rb;
         let (top_vals, top_idx) = r_logits.top_k(cfg.num_experts_per_tok);
         let r_weights = top_vals.softmax() * cfg.route_scale;
 

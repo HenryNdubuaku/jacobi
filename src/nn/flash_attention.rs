@@ -264,12 +264,6 @@ pub(crate) fn tiled_flash_attention_bwd(
             None
         };
 
-        let bf16_kv_t = if fp8_cached.is_none() {
-            Some((k.permute(&[0, 1, 3, 2]), v.permute(&[0, 1, 3, 2])))
-        } else {
-            None
-        };
-
         for t in 0..n_tiles {
             let q_start = t * q_tile;
             let k_end = (t + 1) * q_tile;
@@ -363,13 +357,12 @@ pub(crate) fn tiled_flash_attention_bwd(
                 let dot = dout_g
                     .slice_axis(3, q_start, k_end)
                     .reshape(&[b, h_kv, gq, d_v]);
-                let (k_t_all, v_t_all) = bf16_kv_t.as_ref().unwrap();
                 let kt = k.slice_axis(2, 0, k_end);
-                let kt_t = k_t_all.slice_axis(3, 0, k_end);
+                let vt = v.slice_axis(2, 0, k_end);
                 let sc_raw = if dt.is_low_precision() {
-                    qt.matmul_in(&kt_t, dt).to_f32() * scale
+                    crate::tensor::einsum_in("bhgd,bhkd->bhgk", &[&qt, &kt], dt).to_f32() * scale
                 } else {
-                    qt.matmul(&kt_t) * scale
+                    crate::tensor::einsum("bhgd,bhkd->bhgk", &[&qt, &kt]) * scale
                 };
                 let mut sc = sc_raw.reshape(&[b, h_kv, group, q_tile, k_end]);
                 let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
@@ -389,16 +382,15 @@ pub(crate) fn tiled_flash_attention_bwd(
                     p.reshape(&[b, h_kv, gq, k_end])
                 };
                 let dv_t = if dt.is_low_precision() {
-                    p_flat.permute(&[0, 1, 3, 2]).matmul_in(&dot, dt)
+                    crate::tensor::einsum_in("bhgk,bhgd->bhkd", &[&p_flat, &dot], dt)
                 } else {
-                    p_flat.permute(&[0, 1, 3, 2]).matmul(&dot)
+                    crate::tensor::einsum("bhgk,bhgd->bhkd", &[&p_flat, &dot])
                 };
 
-                let vt_t = v_t_all.slice_axis(3, 0, k_end);
                 let dp = if dt.is_low_precision() {
-                    dot.matmul_in(&vt_t, dt).to_f32()
+                    crate::tensor::einsum_in("bhgd,bhkd->bhgk", &[&dot, &vt], dt).to_f32()
                 } else {
-                    dot.matmul(&vt_t)
+                    crate::tensor::einsum("bhgd,bhkd->bhgk", &[&dot, &vt])
                 }
                 .reshape(&[b, h_kv, group, q_tile, k_end]);
                 let ds_f32 = &p * &(dp - &dt_row) * scale;
@@ -414,9 +406,9 @@ pub(crate) fn tiled_flash_attention_bwd(
                 }
                 .reshape(&[b, h_kv, group, q_tile, d]);
                 let dk_t = if dt.is_low_precision() {
-                    ds_flat.permute(&[0, 1, 3, 2]).matmul_in(&qt, dt)
+                    crate::tensor::einsum_in("bhgk,bhgd->bhkd", &[&ds_flat, &qt], dt)
                 } else {
-                    ds_flat.permute(&[0, 1, 3, 2]).matmul(&qt)
+                    crate::tensor::einsum("bhgk,bhgd->bhkd", &[&ds_flat, &qt])
                 };
                 (dq_t, dk_t, dv_t)
             };
@@ -589,11 +581,6 @@ pub fn flash_attention(
                 } else {
                     None
                 };
-                let k_t_all = if fp8_fwd_cached.is_none() {
-                    Some(k_in.permute(&[0, 1, 3, 2]))
-                } else {
-                    None
-                };
                 for t in 0..n_tiles {
                     let q_start = t * q_tile;
                     let k_end = (t + 1) * q_tile;
@@ -644,12 +631,18 @@ pub fn flash_attention(
                         (out_t, lse_t)
                     } else {
                         let qt = q_g.slice_axis(3, q_start, k_end).reshape(&[b, h_kv, gq, d]);
-                        let kt_t = k_t_all.as_ref().unwrap().slice_axis(3, 0, k_end);
+                        let kt_chunk = k_in.slice_axis(2, 0, k_end);
                         let vt_chunk = v_in.slice_axis(2, 0, k_end);
                         let sc_raw = if orig_dtype.is_low_precision() {
-                            qt.matmul_in(&kt_t, orig_dtype).to_f32() * scale_val
+                            crate::tensor::einsum_in(
+                                "bhgd,bhkd->bhgk",
+                                &[&qt, &kt_chunk],
+                                orig_dtype,
+                            )
+                            .to_f32()
+                                * scale_val
                         } else {
-                            qt.matmul(&kt_t) * scale_val
+                            crate::tensor::einsum("bhgd,bhkd->bhgk", &[&qt, &kt_chunk]) * scale_val
                         };
                         let mut sc = sc_raw.reshape(&[b, h_kv, group, q_tile, k_end]);
                         let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
