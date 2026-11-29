@@ -13,6 +13,8 @@ pub struct MoeDispatchConfig {
     pub swiglu_clamp: Option<f64>,
 
     pub native_fp8_dot: bool,
+
+    pub remat_mlp: bool,
 }
 
 impl Default for MoeDispatchConfig {
@@ -26,12 +28,14 @@ impl Default for MoeDispatchConfig {
             .and_then(|v| v.parse::<f64>().ok())
             .map(|cf| cf.max(1.0))
             .unwrap_or(1.25);
+        let remat_mlp = std::env::var("JACOBI_MOE_REMAT_MLP").ok().as_deref() == Some("1");
         Self {
             capacity_factor,
             gate_softcap: None,
             up_softcap: None,
             swiglu_clamp: None,
             native_fp8_dot,
+            remat_mlp,
         }
     }
 }
@@ -55,6 +59,11 @@ impl MoeDispatchConfig {
 
     pub fn native_fp8_dot(mut self, enabled: bool) -> Self {
         self.native_fp8_dot = enabled;
+        self
+    }
+
+    pub fn remat_mlp(mut self, enabled: bool) -> Self {
+        self.remat_mlp = enabled;
         self
     }
 }
@@ -444,12 +453,22 @@ pub fn moe_swiglu_dispatch_all_to_all_fused_tn(
             w_gate_up_tn.dtype(),
             cfg,
             |recv_x| {
-                let gu = moe_dot("ech,eih->eci", recv_x, w_gate_up_tn, cfg.native_fp8_dot);
-                let gate = gu.slice_axis(2, 0, inter);
-                let up = gu.slice_axis(2, inter, two_inter);
-                let (gate, up) = shape_gate_up(gate, up, cfg);
-                let act = gate.silu() * up;
-                moe_dot("eci,ehi->ech", &act, w_down_tn, cfg.native_fp8_dot)
+                let run_mlp = |rx: &Tensor, wgu: &Tensor, wd: &Tensor| {
+                    let gu = moe_dot("ech,eih->eci", rx, wgu, cfg.native_fp8_dot);
+                    let gate = gu.slice_axis(2, 0, inter);
+                    let up = gu.slice_axis(2, inter, two_inter);
+                    let (gate, up) = shape_gate_up(gate, up, cfg);
+                    let act = gate.silu() * up;
+                    moe_dot("eci,ehi->ech", &act, wd, cfg.native_fp8_dot)
+                };
+                if cfg.remat_mlp {
+                    crate::transform::remat(
+                        |(rx, wgu, wd): (Tensor, Tensor, Tensor)| run_mlp(&rx, &wgu, &wd),
+                        &(recv_x.clone(), w_gate_up_tn.clone(), w_down_tn.clone()),
+                    )
+                } else {
+                    run_mlp(recv_x, w_gate_up_tn, w_down_tn)
+                }
             },
         )
     };
@@ -608,6 +627,7 @@ fn moe_all_to_all_dispatch_core(
     let y_recv = expert_mlp(&recv_x);
 
     let y_dt = y_recv.dtype();
+    let tw_dt = top_weights.dtype();
     let use_fp8_combine = ep_size > 1
         && quantize_x
         && y_dt == Dtype::BF16
@@ -616,14 +636,10 @@ fn moe_all_to_all_dispatch_core(
     let ax_comb_bwd = ax_comb_fwd.clone();
     let orig_dest_fwd = orig_dest_idx;
     let packed_assign_bwd = packed_assign;
-    let y_tok_k = custom_vjp(
-        &y_recv,
-        move |yr| {
-            if ep_size <= 1 {
-                let y_pad = yr.reshape(&[total_slots, h]).pad(&[(0, 1), (0, 0)], 0.0);
-                return (y_pad.take(&orig_dest_fwd).reshape(&[s_local, k, h]), ());
-            }
-            if use_fp8_combine {
+    if use_fp8_combine {
+        custom_vjp(
+            &(y_recv, top_weights.clone()),
+            move |(yr, tw)| {
                 let q_dt = Dtype::F8E4M3FN;
                 let q_max = q_dt.max_finite();
                 let y_send_q = yr
@@ -633,42 +649,25 @@ fn moe_all_to_all_dispatch_core(
                     .cast(q_dt);
                 let y_back_q =
                     all_to_all_axis(&y_send_q, &ax_comb_fwd, 0, 0).reshape(&[total_slots, h]);
-                let y_tok = y_back_q
-                    .pad(&[(0, 1), (0, 0)], 0.0)
-                    .take(&orig_dest_fwd)
-                    .reshape(&[s_local, k, h])
-                    .cast(y_dt);
-                (y_tok, ())
-            } else {
-                let y_send = yr
-                    .reshape(&[e_local, ep_size, cap_send, h])
-                    .permute(&[1, 0, 2, 3]);
-                let y_back =
-                    all_to_all_axis(&y_send, &ax_comb_fwd, 0, 0).reshape(&[total_slots, h]);
-                let y_tok = y_back
+                let y_tok_q = y_back_q
                     .pad(&[(0, 1), (0, 0)], 0.0)
                     .take(&orig_dest_fwd)
                     .reshape(&[s_local, k, h]);
-                (y_tok, ())
-            }
-        },
-        move |(), g_tok| {
-            if ep_size <= 1 {
-                let g_cast = if g_tok.dtype() != y_dt {
-                    g_tok.cast(y_dt)
+                let out = (&y_tok_q.cast(y_dt) * &tw.cast(y_dt).unsqueeze(2)).sum_axis(1);
+                (out, (y_tok_q, tw))
+            },
+            move |(y_tok_q, tw), g_out| {
+                let g_cast = if g_out.dtype() != y_dt {
+                    g_out.cast(y_dt)
                 } else {
-                    g_tok
+                    g_out
                 };
-                return g_cast
-                    .reshape(&[n_assign, h])
-                    .pad(&[(0, 1), (0, 0)], 0.0)
-                    .take(&packed_assign_bwd)
-                    .reshape(&[e_local, cap_send, h]);
-            }
-            if use_fp8_combine {
+                let g_exp = g_cast.unsqueeze(1);
+                let d_tw = (g_exp.to_f32() * y_tok_q.to_f32()).sum_axis(2).cast(tw_dt);
+                let g_tok = (&g_exp * &tw.cast(y_dt).unsqueeze(2)).reshape(&[n_assign, h]);
                 let q_dt = Dtype::F8E5M2;
                 let q_max = q_dt.max_finite();
-                let g_flat_f = g_tok.reshape(&[n_assign, h]).to_f32();
+                let g_flat_f = g_tok.to_f32();
                 let local_amax = g_flat_f.abs().max();
                 let global_amax = pmax_axis(&local_amax, &ax_comb_bwd).max_scalar(1e-12);
                 let scale = &Tensor::scalar(q_max) / &global_amax;
@@ -683,13 +682,41 @@ fn moe_all_to_all_dispatch_core(
                     .permute(&[1, 0, 2, 3])
                     .reshape(&[e_local, ep_size * cap_send, h])
                     .cast(y_dt);
-                dy * inv_scale
-            } else {
+                (dy * inv_scale, d_tw)
+            },
+        )
+    } else {
+        let y_tok_k = custom_vjp(
+            &y_recv,
+            move |yr| {
+                if ep_size <= 1 {
+                    let y_pad = yr.reshape(&[total_slots, h]).pad(&[(0, 1), (0, 0)], 0.0);
+                    return (y_pad.take(&orig_dest_fwd).reshape(&[s_local, k, h]), ());
+                }
+                let y_send = yr
+                    .reshape(&[e_local, ep_size, cap_send, h])
+                    .permute(&[1, 0, 2, 3]);
+                let y_back =
+                    all_to_all_axis(&y_send, &ax_comb_fwd, 0, 0).reshape(&[total_slots, h]);
+                let y_tok = y_back
+                    .pad(&[(0, 1), (0, 0)], 0.0)
+                    .take(&orig_dest_fwd)
+                    .reshape(&[s_local, k, h]);
+                (y_tok, ())
+            },
+            move |(), g_tok| {
                 let g_cast = if g_tok.dtype() != y_dt {
                     g_tok.cast(y_dt)
                 } else {
                     g_tok
                 };
+                if ep_size <= 1 {
+                    return g_cast
+                        .reshape(&[n_assign, h])
+                        .pad(&[(0, 1), (0, 0)], 0.0)
+                        .take(&packed_assign_bwd)
+                        .reshape(&[e_local, cap_send, h]);
+                }
                 let g_packed = g_cast
                     .reshape(&[n_assign, h])
                     .pad(&[(0, 1), (0, 0)], 0.0)
@@ -698,8 +725,8 @@ fn moe_all_to_all_dispatch_core(
                 all_to_all_axis(&g_packed, &ax_comb_bwd, 0, 0)
                     .permute(&[1, 0, 2, 3])
                     .reshape(&[e_local, ep_size * cap_send, h])
-            }
-        },
-    );
-    (&y_tok_k * &top_weights.cast(y_dt).unsqueeze(2)).sum_axis(1)
+            },
+        );
+        (&y_tok_k * &top_weights.cast(y_dt).unsqueeze(2)).sum_axis(1)
+    }
 }

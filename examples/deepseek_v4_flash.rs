@@ -126,40 +126,37 @@ fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f64) -> Tensor {
     nn::rms_norm(x, gamma, eps)
 }
 
-fn sinkhorn_doubly_stochastic(logits: &Tensor, iters: usize, eps: f64) -> Tensor {
+fn sinkhorn_doubly_stochastic_batched(logits: &Tensor, iters: usize, eps: f64) -> Tensor {
     let mut p = logits.to_f32().clamp(-20.0, 20.0).exp();
     for _ in 0..iters {
-        let row_sum = p.sum_axis(1).unsqueeze(1) + eps;
+        let row_sum = p.sum_axis(2).unsqueeze(2) + eps;
         p = &p / &row_sum;
-        let col_sum = p.sum_axis(0).unsqueeze(0) + eps;
+        let col_sum = p.sum_axis(1).unsqueeze(1) + eps;
         p = &p / &col_sum;
     }
-    p
+    p.to_bf16()
 }
 
-fn mhc_aggregate(streams: &Tensor, pre_logits: &Tensor) -> Tensor {
+fn mhc_aggregate(streams: &Tensor, pre_w: &Tensor) -> Tensor {
     let m = streams.shape()[2];
-    let w = pre_logits.to_f32().sigmoid().to_bf16();
     let mut acc =
-        streams.slice_axis(2, 0, 1).squeeze(2) * w.slice_axis(0, 0, 1).reshape(&[1, 1, 1]);
+        streams.slice_axis(2, 0, 1).squeeze(2) * pre_w.slice_axis(0, 0, 1).reshape(&[1, 1, 1]);
     for i in 1..m {
         let si = streams.slice_axis(2, i, i + 1).squeeze(2);
-        let wi = w.slice_axis(0, i, i + 1).reshape(&[1, 1, 1]);
+        let wi = pre_w.slice_axis(0, i, i + 1).reshape(&[1, 1, 1]);
         acc = &acc + &(si * wi);
     }
     acc
 }
 
-fn mhc_update(streams: &Tensor, delta: &Tensor, mix: &Tensor, post_logits: &Tensor) -> Tensor {
+fn mhc_update(streams: &Tensor, delta: &Tensor, mix_bf16: &Tensor, post_w: &Tensor) -> Tensor {
     let m = streams.shape()[2];
-    let mix_bf16 = mix.to_bf16();
-    let w_post = (post_logits.to_f32().sigmoid() * 2.0).to_bf16();
     let s_slices: Vec<Tensor> = (0..m)
         .map(|j| streams.slice_axis(2, j, j + 1).squeeze(2))
         .collect();
     let mut out_slices: Vec<Tensor> = Vec::with_capacity(m);
     for i in 0..m {
-        let wp = w_post.slice_axis(0, i, i + 1).reshape(&[1, 1, 1]);
+        let wp = post_w.slice_axis(0, i, i + 1).reshape(&[1, 1, 1]);
         let mut row = delta * &wp;
         for (j, sj) in s_slices.iter().enumerate() {
             let mij = mix_bf16
@@ -265,11 +262,17 @@ impl DeepSeekV4Shard {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_layer(
         &self,
         cfg: &DeepSeekV4FlashConfig,
         ep_size: usize,
         rope: &RoPE,
+        hc_mix_all: &Tensor,
+        hc_pre_a_all: &Tensor,
+        hc_post_a_all: &Tensor,
+        hc_pre_m_all: &Tensor,
+        hc_post_m_all: &Tensor,
         layer_idx: &Tensor,
         streams: &Tensor,
     ) -> Tensor {
@@ -277,10 +280,9 @@ impl DeepSeekV4Shard {
         let (b, t, h) = (shape[0], shape[1], shape[3]);
         let lin = |inp: &Tensor, w: &Tensor| -> Tensor { nn::quantized_linear(inp, w) };
 
-        let hc_logits = self.hc_res_logits.dynamic_slice(layer_idx, 1).squeeze(0);
-        let hc_mix = sinkhorn_doubly_stochastic(&hc_logits, cfg.hc_sinkhorn_iters, cfg.hc_eps);
-        let pre_a = self.hc_pre_attn.dynamic_slice(layer_idx, 1).squeeze(0);
-        let post_a = self.hc_post_attn.dynamic_slice(layer_idx, 1).squeeze(0);
+        let hc_mix = hc_mix_all.dynamic_slice(layer_idx, 1).squeeze(0);
+        let pre_a = hc_pre_a_all.dynamic_slice(layer_idx, 1).squeeze(0);
+        let post_a = hc_post_a_all.dynamic_slice(layer_idx, 1).squeeze(0);
 
         let x_attn = mhc_aggregate(streams, &pre_a);
         let an_g = self.attn_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
@@ -324,8 +326,8 @@ impl DeepSeekV4Shard {
         let attn_out = lin(&o_lat, &wob).reshape(&[b, t, h]);
         let streams = mhc_update(streams, &attn_out, &hc_mix, &post_a);
 
-        let pre_m = self.hc_pre_moe.dynamic_slice(layer_idx, 1).squeeze(0);
-        let post_m = self.hc_post_moe.dynamic_slice(layer_idx, 1).squeeze(0);
+        let pre_m = hc_pre_m_all.dynamic_slice(layer_idx, 1).squeeze(0);
+        let post_m = hc_post_m_all.dynamic_slice(layer_idx, 1).squeeze(0);
         let mn_g = self.moe_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let x_moe = mhc_aggregate(&streams, &pre_m);
         let m_in = rms_norm(&x_moe, &mn_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
@@ -384,6 +386,16 @@ impl DeepSeekV4Shard {
             .broadcast_to(&[b, t, cfg.hc_mult, cfg.hidden_size]);
         let rope = RoPE::new(cfg.qk_rope_head_dim, t.max(64));
 
+        let hc_mix_all = sinkhorn_doubly_stochastic_batched(
+            &self.hc_res_logits,
+            cfg.hc_sinkhorn_iters,
+            cfg.hc_eps,
+        );
+        let hc_pre_a_all = self.hc_pre_attn.to_f32().sigmoid().to_bf16();
+        let hc_post_a_all = (self.hc_post_attn.to_f32().sigmoid() * 2.0).to_bf16();
+        let hc_pre_m_all = self.hc_pre_moe.to_f32().sigmoid().to_bf16();
+        let hc_post_m_all = (self.hc_post_moe.to_f32().sigmoid() * 2.0).to_bf16();
+
         let ckpt_layers = std::env::var("JACOBI_CKPT_LAYERS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -393,7 +405,20 @@ impl DeepSeekV4Shard {
             cfg.num_hidden_layers,
             ckpt_layers,
             streams0,
-            |layer_idx, st| self.run_layer(cfg, ep_size, &rope, &layer_idx, &st),
+            |layer_idx, st| {
+                self.run_layer(
+                    cfg,
+                    ep_size,
+                    &rope,
+                    &hc_mix_all,
+                    &hc_pre_a_all,
+                    &hc_post_a_all,
+                    &hc_pre_m_all,
+                    &hc_post_m_all,
+                    &layer_idx,
+                    &st,
+                )
+            },
         );
 
         let h_final = streams.to_f32().mean_axis(2).to_bf16();
@@ -408,7 +433,12 @@ impl DeepSeekV4Shard {
         squared: bool,
     ) -> Tensor {
         let h_norm = self.forward_hidden(cfg, ep_size, token_ids);
-        chunked_lm_head_loss(&h_norm, &self.lm_head_w, 2048, |logits| {
+        let lm_chunk: usize = std::env::var("JACOBI_LM_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 256)
+            .unwrap_or(2048);
+        chunked_lm_head_loss(&h_norm, &self.lm_head_w, lm_chunk, |logits| {
             let l = logits.to_f32();
             if squared { (&l * &l).mean() } else { l.mean() }
         })

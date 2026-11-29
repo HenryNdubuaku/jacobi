@@ -368,7 +368,12 @@ impl InklingShard {
     ) -> Tensor {
         let h_out = self.forward_hidden(cfg, ep_size, token_ids);
         let cap = cfg.final_logit_softcapping;
-        chunked_lm_head_loss(&h_out, &self.lm_head_w, 2048, |logits| {
+        let lm_chunk: usize = std::env::var("JACOBI_LM_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 256)
+            .unwrap_or(2048);
+        chunked_lm_head_loss(&h_out, &self.lm_head_w, lm_chunk, |logits| {
             let l = softcap(&logits, cap).to_f32();
             if squared { (&l * &l).mean() } else { l.mean() }
         })
