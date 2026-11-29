@@ -494,7 +494,8 @@ mod tests {
     #[test]
     fn http_handler_rejects_oversized_and_invalid_content_length() -> Result<()> {
         let mlir = "module {\n  func.func @main(%0: tensor<2xf32>) -> (tensor<2xf32>) {\n    return %0 : tensor<2xf32>\n  }\n}\n";
-        let tmp = std::env::temp_dir().join(format!("jacobi_serve_test_{}.mlir", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("jacobi_serve_test_{}.mlir", std::process::id()));
         fs::write(&tmp, mlir)?;
         let runner = MlirRunner::load_standalone(&tmp)?;
         let _ = fs::remove_file(&tmp);

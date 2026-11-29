@@ -53,7 +53,13 @@ set_engine(engine);
 | `JACOBI_SEED` | Set the initial default RNG seed |
 | `JACOBI_LOGS=1` | Show verbose XLA runtime logs |
 | `JACOBI_DEBUG_NANS=1` | Fail immediately when any floating-point output contains `NaN` or `Inf` |
-| `JACOBI_CUDNN_FMHA=1` | Lower `nn::flash_attention` on CUDA directly to cuDNN `__cudnn$fmha` |
+| `JACOBI_CUDNN_FMHA=0` | Disable automatic cuDNN FlashAttention-2/3 (`__cudnn$fmhaSoftmax`) on CUDA and use portable tiled SDPA |
+| `JACOBI_CUDNN_FMHA_BWD_256=1` | Force cuDNN backward for head dim `128 < D <= 256` (Hopper only, Blackwell uses analytical tiled backward by default) |
+| `JACOBI_FP8_BWD` | Override dynamic per-tensor FP8 backward GEMMs (`1` or `0`; auto-enabled on Blackwell and TPU, `BF16` default on Hopper) |
+| `JACOBI_FP8_GRAD_ACC=0` | Disable scaled `F8E5M2` outer gradient accumulation for large FP8 weights inside checkpointed `for_loop` backward |
+| `JACOBI_COORDINATOR_ADDR` | Multi-node PJRT coordinator `host:port` for distributed training via `init_distributed` |
+| `JACOBI_NUM_PROCESSES` | Total process (node) count in a multi-node PJRT job |
+| `JACOBI_PROCESS_ID` | Zero-based process (node) rank in a multi-node PJRT job |
 | `JACOBI_GPU_MEMORY_FRACTION` | Fraction of GPU memory reserved by PJRT BFC allocator (e.g. `0.90`, falls back to `XLA_PYTHON_CLIENT_MEM_FRACTION`) |
 | `JACOBI_GPU_PREALLOCATE` | Enable or disable PJRT GPU memory preallocation (`true` or `false`, falls back to `XLA_PYTHON_CLIENT_PREALLOCATE`) |
 | `JACOBI_GPU_ALLOCATOR` | Override PJRT GPU allocator (`bfc`, `cuda_async`, or `platform`, falls back to `XLA_PYTHON_CLIENT_ALLOCATOR`) |

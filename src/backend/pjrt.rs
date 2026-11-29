@@ -16,10 +16,6 @@ use std::sync::{Mutex, OnceLock};
 use crate::backend::distributed::{DistributedConfig, KvError, KvStoreClient};
 use crate::error::{Error, Result};
 
-// ---------------------------------------------------------------------------
-// Dynamic library loading (zero external dependencies)
-// ---------------------------------------------------------------------------
-
 #[cfg(unix)]
 mod dl {
     use super::*;
@@ -293,8 +289,7 @@ const PJRT_ERROR_CODE_DEADLINE_EXCEEDED: c_uint = 4;
 const PJRT_ERROR_CODE_NOT_FOUND: c_uint = 5;
 const PJRT_ERROR_CODE_INTERNAL: c_uint = 13;
 
-type PJRT_CallbackError =
-    unsafe extern "C" fn(c_uint, *const c_char, usize) -> *mut PJRT_Error;
+type PJRT_CallbackError = unsafe extern "C" fn(c_uint, *const c_char, usize) -> *mut PJRT_Error;
 type PJRT_KeyValueValueDeleter = unsafe extern "C" fn(*mut c_char);
 
 #[repr(C)]
@@ -1338,7 +1333,12 @@ impl Api {
             let prealloc = std::env::var("JACOBI_GPU_PREALLOCATE")
                 .or_else(|_| std::env::var("XLA_PYTHON_CLIENT_PREALLOCATE"))
                 .ok()
-                .map(|s| !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"));
+                .map(|s| {
+                    !matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no" | "off"
+                    )
+                });
             let allocator = std::env::var("JACOBI_GPU_ALLOCATOR")
                 .or_else(|_| std::env::var("XLA_PYTHON_CLIENT_ALLOCATOR"))
                 .ok()

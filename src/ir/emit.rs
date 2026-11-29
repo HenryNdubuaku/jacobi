@@ -1166,13 +1166,7 @@ fn compute_live_nodes(nodes: &[Node], outputs: &[Val]) -> Vec<bool> {
     live
 }
 
-fn write_dot(
-    s: &mut String,
-    id: usize,
-    nodes: &[Node],
-    target: EmitTarget,
-    indent: usize,
-) {
+fn write_dot(s: &mut String, id: usize, nodes: &[Node], target: EmitTarget, indent: usize) {
     let node = &nodes[id];
     let OpKind::Dot(lb, rb, lc, rc, precision) = &node.kind else {
         unreachable!()
@@ -1223,12 +1217,7 @@ fn write_dot(
             }
         }
 
-        if target == EmitTarget::Cpu
-            && lc[0] == 0
-            && rc[0] == 0
-            && m >= 256
-            && n >= 256
-            && k >= 256
+        if target == EmitTarget::Cpu && lc[0] == 0 && rc[0] == 0 && m >= 256 && n >= 256 && k >= 256
         {
             // Canonicalize transposed-LHS rank-2 GEMM (`a.T @ b`) into `transpose + barrier +
             // dot([1]x[0])` so XLA:CPU lowers it to YNNPACK fusion instead of fallback Eigen dot.
@@ -1318,7 +1307,15 @@ pub fn build_module_with_aliasing(
     outputs: &[Val],
     aliases: &[(usize, usize)],
 ) -> String {
-    build_module_for_target(nodes, params, outputs, aliases, &[], &[], EmitTarget::Portable)
+    build_module_for_target(
+        nodes,
+        params,
+        outputs,
+        aliases,
+        &[],
+        &[],
+        EmitTarget::Portable,
+    )
 }
 
 /// Emit a StableHLO MLIR module with optional PJRT buffer donation (`tf.aliasing_output`)

@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+
+{% block extrahead %}
+  {{ super() }}
+  <link rel="alternate" type="text/plain" title="Jacobi LLMs.txt" href="https://henryndubuaku.github.io/jacobi/llms.txt">
+  <link rel="alternate" type="text/plain" title="Jacobi Full LLM Documentation" href="https://henryndubuaku.github.io/jacobi/llms-full.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Jacobi">
+  <meta property="og:title" content="{% if page and page.title %}{{ page.title }} - {{ config.site_name }}{% else %}{{ config.site_name }}{% endif %}">
+  <meta property="og:description" content="{{ config.site_description }}">
+  {% if page and page.canonical_url %}<meta property="og:url" content="{{ page.canonical_url }}">{% endif %}
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="{% if page and page.title %}{{ page.title }} - {{ config.site_name }}{% else %}{{ config.site_name }}{% endif %}">
+  <meta name="twitter:description" content="{{ config.site_description }}">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "Jacobi",
+    "description": "A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.",
+    "programmingLanguage": "Rust",
+    "runtimePlatform": "XLA / PJRT (CPU, CUDA, Metal, ROCm, TPU)",
+    "codeRepository": "https://github.com/HenryNdubuaku/jacobi",
+    "url": "https://henryndubuaku.github.io/jacobi/",
+    "license": "https://opensource.org/licenses/Apache-2.0",
+    "author": {
+      "@type": "Person",
+      "name": "Henry Ndubuaku",
+      "url": "https://henryndubuaku.fyi/"
+    }
+  }
+  </script>
+{% endblock %}

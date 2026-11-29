@@ -201,11 +201,11 @@ impl Graph {
         let mut outer_seen = HashSet::new();
         let mut outer_ids: Vec<usize> = Vec::new();
         let collect_outer = |inp: usize,
-                                 nodes: &[crate::ir::graph::Node],
-                                 body_set: &HashSet<usize>,
-                                 iter_set: &HashSet<usize>,
-                                 outer_seen: &mut HashSet<usize>,
-                                 outer_ids: &mut Vec<usize>| {
+                             nodes: &[crate::ir::graph::Node],
+                             body_set: &HashSet<usize>,
+                             iter_set: &HashSet<usize>,
+                             outer_seen: &mut HashSet<usize>,
+                             outer_ids: &mut Vec<usize>| {
             if !body_set.contains(&inp)
                 && !iter_set.contains(&inp)
                 && nodes[inp].dtype.is_float()
@@ -1965,9 +1965,7 @@ impl Graph {
                 if ins.len() == 3 && self.is_zero_val(ins[0]) {
                     let idx_shape = &self.nodes[ins[1]].shape;
                     let upd_shape = &self.nodes[ins[2]].shape;
-                    if idx_shape.len() == 1
-                        && !upd_shape.is_empty()
-                        && upd_shape[0] == idx_shape[0]
+                    if idx_shape.len() == 1 && !upd_shape.is_empty() && upd_shape[0] == idx_shape[0]
                     {
                         return Some(vec![(ins[1], ins[2])]);
                     }

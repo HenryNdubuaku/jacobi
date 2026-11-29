@@ -57,15 +57,29 @@ let y = net.forward(&x);
 | `ConvTranspose1d` / `ConvTranspose2d` | `ConvTranspose2d::new(in_ch, out_ch, k).stride(2).padding(1).output_padding(1)` |
 | `BatchNorm2d` | `BatchNorm2d::new(channels)` with functional `forward_train`, `apply_stats`, and `forward_eval` |
 | `GroupNorm` | `GroupNorm::new(num_groups, num_channels).eps(1e-5)` (channels-last `[B, ..., C]`) |
-| `LayerNorm` / `RmsNorm` | `LayerNorm::new(dim)` / `RmsNorm::new(dim)` |
+| `LayerNorm` / `RmsNorm` | `LayerNorm::new(dim)` / `RmsNorm::new(dim)` (functional `nn::layer_norm`, `nn::rms_norm`) |
 | `Embedding` | `Embedding::new(vocab_size, embed_dim)` |
 | `RoPE` | `RoPE::new(head_dim, max_seq_len)` or `RoPE::with_base(...)` with `.apply` and `.apply_dynamic` |
 | `MultiheadAttention` | `MultiheadAttention::new(dim, heads)` or `MultiheadAttention::gqa(dim, heads, kv_heads)` |
 | `KvCache` | `KvCache::new(batch, kv_heads, max_seq, head_dim)` with `.append(&k, &v)` and `.reset()` |
 | `Dropout` / `nn::dropout` | `nn::dropout(&x, 0.1)` |
-| Activations | `relu`, `leaky_relu`, `elu`, `softplus`, `mish`, `swiglu`, `gelu`, `silu`, `sigmoid`, `log_sigmoid`, `softmax`, `log_softmax` |
-| Attention & Sampling | `nn::scaled_dot_product_attention`, `nn::causal_mask`, `nn::sample`, `nn::sample_top_k`, `nn::sample_top_p` |
-| Losses | `mse_loss`, `l1_loss`, `smooth_l1_loss`, `huber_loss`, `bce_with_logits`, `kl_div`, `cosine_similarity`, `cross_entropy`, `cross_entropy_with_options` |
+| Activations and Norms | `relu`, `leaky_relu`, `elu`, `softplus`, `mish`, `swiglu`, `softcap`, `gelu`, `silu`, `sigmoid`, `log_sigmoid`, `softmax`, `log_softmax`, `rms_norm`, `layer_norm` |
+| Attention and Sampling | `nn::flash_attention`, `nn::flash_attention_varlen`, `nn::scaled_dot_product_attention`, `nn::causal_mask`, `nn::kv_cache_mask`, `nn::sample`, `nn::sample_top_k`, `nn::sample_top_p` |
+| MoE and Large Vocab | `nn::moe_swiglu_dispatch`, `nn::moe_swiglu_dispatch_local`, `nn::moe_swiglu_dispatch_all_to_all`, `MoeDispatchConfig`, `nn::chunked_lm_head_loss`, `nn::chunked_cross_entropy` |
+| Losses | `mse_loss`, `l1_loss`, `smooth_l1_loss`, `huber_loss`, `bce_with_logits`, `kl_div`, `cosine_similarity`, `cross_entropy`, `cross_entropy_with_options`, `chunked_cross_entropy`, `chunked_lm_head_loss` |
+
+## Large-Scale LLM Primitives (FlashAttention, Sparse MoE, and Chunked LM Head)
+
+For 4K+ context and large-vocabulary LLMs, Jacobi provides native differentiable primitives that absorb HBM and routing complexity directly inside `nn`.
+
+- `nn::flash_attention(&q, &k, &v, causal, scale)` automatically dispatches to cuDNN FlashAttention-2/3 on CUDA (`BF16`/`F16`, `16 <= D <= 256`) and causal lower-triangular block-tiled FlashAttention for larger head dims or other backends.
+- `nn::moe_swiglu_dispatch_all_to_all` and `nn::moe_swiglu_dispatch` implement O(SK) capacity-bounded sparse SwiGLU MoE routing for both `[S, H]` and `[B, T, H]` inputs, with automatic backend FP8 Tensor Core detection via `MoeDispatchConfig::default()`.
+- `nn::chunked_cross_entropy(&hidden, &lm_head_w, &targets, chunk_tokens)` and `nn::chunked_lm_head_loss(&hidden, &lm_head_w, chunk_tokens, loss_fn)` stream large vocabularies (128k to 262k+) through a checkpointed `for_loop` without materializing `[B * T, V]` logits in HBM (handling non-divisible token counts automatically).
+
+```rust
+// Constant-HBM cross-entropy over a 262k vocabulary at 4K context
+let loss = nn::chunked_cross_entropy(&hidden, &lm_head_w, &targets, 2048);
+```
 
 ## Transformers, RoPE, and KV Caching
 
@@ -104,7 +118,16 @@ for step in 0..100 {
 }
 ```
 
-Available optimizers are `Sgd` (with optional momentum and weight decay), `Adam`, `AdamW`, `RMSprop`, and `Muon` (Newton-Schulz orthogonalized momentum for 2D matrix weights). Use `.no_decay_1d(&model)` or `.weight_decay_filter(&model, |name, t| ...)` on `Adam` and `AdamW` to skip weight decay on biases and normalization scales. `Ema` tracks exponential moving averages of any `#[module]`.
+Available optimizers are `Sgd` (with optional momentum and weight decay), `Adam`, `AdamW`, `EfficientAdamW` (low-rank subspace AdamW cutting optimizer HBM by 96% to 98.7% with layer-streamed projections and updates, periodic basis refresh via `.update_proj_gap(k)`, and distributed low-rank gradient sync via `.value_and_grad_dp` / `.value_and_grad_hybrid`), `RMSprop`, and `Muon` (Newton-Schulz orthogonalized momentum for 2D matrix weights). Use `.no_decay_1d(&model)` or `.weight_decay_filter(&model, |name, t| ...)` on `Adam` and `AdamW` to skip weight decay on biases and normalization scales, and `Adam::spec_for` / `AdamW::spec_for` / `EfficientAdamW::spec_for` for zero-HBM AOT compilation. `Ema` tracks exponential moving averages of any `#[module]`.
+
+```rust
+// Low-rank memory-efficient AdamW (rank 32)
+let mut opt = EfficientAdamW::new(&model, 1e-3, 32)
+    .weight_decay(1e-2)
+    .update_proj_gap(10);
+let (loss, eff_grads) = opt.value_and_grad(|p| p.loss(&x, &y), &model);
+opt.step(&mut model, &eff_grads);
+```
 
 Gradient utilities include `optim::clip_grad_norm`, `optim::clip_grad_value`, and `optim::global_norm`. Built-in schedules are `optim::linear_warmup`, `optim::step_decay`, `optim::one_cycle`, `optim::cosine_decay`, `optim::warmup_cosine`, and `optim::wsd_schedule`.
 

@@ -52,6 +52,15 @@ let d2 = grad(|t| grad(|u| &u * &u * &u, &t), &x); // 15.0
 
 Call `x.detach()` anywhere to stop gradients from flowing through a tensor. For 1D vector functions, `jacobian(|x| f(x), &x)` returns the full reverse-mode Jacobian matrix.
 
+## Memory-Efficient Low-Rank Gradients (`efficient_grad`, `value_and_efficient_grad`)
+
+Compress 2D and batched 3D/4D parameter gradients into orthonormal low-rank factors `left @ right` (`EfficientGrad<P>`) via randomized subspace iteration and Newton-Schulz orthogonalization. Pair with `EfficientAdamW` to keep both gradients and optimizer moments in low-rank space (`value_and_efficient_grad`, `efficient_grad`, `value_and_efficient_grad_with`, `value_and_efficient_grad_warm`).
+
+```rust
+let (loss, eff_grads) = value_and_efficient_grad(|m| m.loss(&x, &y), &model, 32);
+println!("compression {:.1}x", eff_grads.compression_ratio());
+```
+
 ## Forward-Mode Autodiff (`jvp`, `jacfwd`, and `hvp`)
 
 Use `jvp` to compute a Jacobian-vector product in a single forward pass across any `#[module]` input and output. `jacfwd` computes full forward-mode Jacobians (ideal when output dimension exceeds input dimension), and `hvp` computes Hessian-vector products via forward-over-reverse autodiff in constant passes regardless of parameter count.
@@ -107,7 +116,7 @@ let trained = for_loop(100, model, |_step, mut m| {
 });
 ```
 
-Inside `grad`, `for_loop` uses compiled reverse-mode differentiation without unrolling. Compiled graph size stays `O(1)` regardless of step count, per-step internal activations are recomputed during the reverse `stablehlo.while` pass, and carried states are recorded in a tape of size `O(steps * state)`.
+Inside `grad`, `for_loop` uses compiled reverse-mode differentiation without unrolling. Compiled graph size stays `O(1)` regardless of step count, per-step internal activations are recomputed during the reverse `stablehlo.while` pass, carried states are recorded in a tape of size `O(steps * state)`, stacked per-layer weights accumulate via O(1) in-place scatter-add instead of full-stack tensor additions, and large FP8 stacked weights automatically accumulate outer gradients in scaled 1-byte `F8E5M2` (cutting loop gradient HBM in half).
 
 For sequence recurrences that consume a leading axis `[T, ...]` and collect per-step outputs `[T, ...]`, use `scan`.
 

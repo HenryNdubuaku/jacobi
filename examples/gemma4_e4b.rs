@@ -40,11 +40,10 @@ struct Gemma4Config {
     rms_norm_eps: f64,
     final_logit_softcapping: f64,
     use_fp8: bool,
-    native_fp8_dot: bool,
 }
 
 impl Gemma4Config {
-    fn e4b(use_fp8: bool, native_fp8_dot: bool) -> Self {
+    fn e4b(use_fp8: bool) -> Self {
         Self {
             vocab_size: 262_144,
             hidden_size: 2560,
@@ -57,11 +56,10 @@ impl Gemma4Config {
             rms_norm_eps: 1e-6,
             final_logit_softcapping: 30.0,
             use_fp8,
-            native_fp8_dot,
         }
     }
 
-    fn small(use_fp8: bool, native_fp8_dot: bool) -> Self {
+    fn small(use_fp8: bool) -> Self {
         Self {
             vocab_size: 4096,
             hidden_size: 256,
@@ -74,7 +72,6 @@ impl Gemma4Config {
             rms_norm_eps: 1e-6,
             final_logit_softcapping: 30.0,
             use_fp8,
-            native_fp8_dot,
         }
     }
 
@@ -92,7 +89,8 @@ impl Gemma4Config {
     }
 
     fn total_params(&self) -> u64 {
-        let ple_table = self.vocab_size as u64 * self.num_hidden_layers as u64 * self.ple_dim as u64;
+        let ple_table =
+            self.vocab_size as u64 * self.num_hidden_layers as u64 * self.ple_dim as u64;
         self.effective_params() + ple_table
     }
 }
@@ -127,16 +125,11 @@ struct Gemma4Model {
 }
 
 fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f64) -> Tensor {
-    let xf = x.to_f32();
-    let last = xf.ndim() - 1;
-    let var = (&xf * &xf).mean_axis(last).unsqueeze(last);
-    let normed = &xf * (var + eps).rsqrt();
-    (&normed * gamma).cast(x.dtype())
+    nn::rms_norm(x, gamma, eps)
 }
 
 fn softcap(x: &Tensor, cap: f64) -> Tensor {
-    let xf = x.to_f32();
-    ((&xf / cap).tanh() * cap).cast(x.dtype())
+    nn::softcap(x, cap)
 }
 
 impl Gemma4Model {
@@ -145,7 +138,11 @@ impl Gemma4Model {
         let l = cfg.num_hidden_layers;
         let qd = cfg.num_attention_heads * cfg.head_dim;
         let kvd = cfg.num_key_value_heads * cfg.head_dim;
-        let w_dt = if cfg.use_fp8 { Dtype::F8E4M3FN } else { Dtype::BF16 };
+        let w_dt = if cfg.use_fp8 {
+            Dtype::F8E4M3FN
+        } else {
+            Dtype::BF16
+        };
 
         Self {
             embed_w: Tensor::spec(&[cfg.vocab_size, h], Dtype::BF16),
@@ -180,7 +177,11 @@ impl Gemma4Model {
         let scale = 1.0 / (h as f64).sqrt();
         let mlp_scale = 1.0 / (cfg.intermediate_size as f64).sqrt();
         let ple_scale = 1.0 / (cfg.ple_dim as f64).sqrt();
-        let w_dt = if cfg.use_fp8 { Dtype::F8E4M3FN } else { Dtype::BF16 };
+        let w_dt = if cfg.use_fp8 {
+            Dtype::F8E4M3FN
+        } else {
+            Dtype::BF16
+        };
 
         Self {
             embed_w: (Tensor::randn(&[cfg.vocab_size, h]) * 0.02).to_bf16(),
@@ -207,17 +208,8 @@ impl Gemma4Model {
         }
     }
 
-    fn lin(&self, cfg: &Gemma4Config, inp: &Tensor, w: &Tensor) -> Tensor {
-        if cfg.use_fp8 && cfg.native_fp8_dot {
-            let lim = Dtype::F8E4M3FN.max_finite();
-            inp.clamp(-lim, lim)
-                .cast(Dtype::F8E4M3FN)
-                .matmul_in(w, Dtype::BF16)
-        } else if cfg.use_fp8 {
-            inp.matmul(&w.to_bf16())
-        } else {
-            inp.matmul(w)
-        }
+    fn lin(&self, _cfg: &Gemma4Config, inp: &Tensor, w: &Tensor) -> Tensor {
+        nn::quantized_matmul(inp, w)
     }
 
     fn run_layer(
@@ -285,7 +277,9 @@ impl Gemma4Model {
         let ple_l = ple_all.dynamic_slice(layer_idx, 1).squeeze(0); // [B * T, ple_dim]
         let x_flat = x.reshape(&[b * t, h]);
         let ple_gate = self.lin(cfg, &x_flat, &ple_g).gelu();
-        let ple_out = self.lin(cfg, &(ple_gate * ple_l), &ple_p).reshape(&[b, t, h]);
+        let ple_out = self
+            .lin(cfg, &(ple_gate * ple_l), &ple_p)
+            .reshape(&[b, t, h]);
         &x + &rms_norm(&ple_out, &ple_n, cfg.rms_norm_eps)
     }
 
@@ -363,11 +357,10 @@ fn main() -> Result<()> {
         .unwrap_or(5);
 
     let bname = backend_name()?;
-    let native_fp8_dot = matches!(bname.as_str(), "cuda" | "tpu");
     let cfg = if small {
-        Gemma4Config::small(use_fp8, native_fp8_dot)
+        Gemma4Config::small(use_fp8)
     } else {
-        Gemma4Config::e4b(use_fp8, native_fp8_dot)
+        Gemma4Config::e4b(use_fp8)
     };
 
     let eff_p = cfg.effective_params();
@@ -418,7 +411,8 @@ fn main() -> Result<()> {
     let train_fn = if do_train {
         let cfg_t = cfg.clone();
         let f = jit(move |(m, ids): (Gemma4Model, Tensor)| {
-            let (loss, grads) = value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids, true), &m);
+            let (loss, grads) =
+                value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids, true), &m);
             let next = jacobi::module_zip_map(&m, &grads, |p, g| {
                 let p_dt = p.dtype();
                 let u = p.to_f32() - g.to_f32() * 1e-4;
@@ -445,11 +439,14 @@ fn main() -> Result<()> {
 
     let adamw_fn = if do_adamw {
         let cfg_t = cfg.clone();
-        let f = jit(move |(mut m, mut opt, ids): (Gemma4Model, AdamW<Gemma4Model>, Tensor)| {
-            let (loss, grads) = value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids, true), &m);
-            opt.step(&mut m, &grads);
-            (m, opt, loss)
-        });
+        let f = jit(
+            move |(mut m, mut opt, ids): (Gemma4Model, AdamW<Gemma4Model>, Tensor)| {
+                let (loss, grads) =
+                    value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids, true), &m);
+                opt.step(&mut m, &grads);
+                (m, opt, loss)
+            },
+        );
         let t0 = Instant::now();
         let opt_spec = AdamW::spec_for(&spec_model);
         let _ = f.compile_for(&(spec_model.clone(), opt_spec, spec_ids.clone()))?;
@@ -626,7 +623,10 @@ fn main() -> Result<()> {
         let t_warm = Instant::now();
         let (nm, no, lt) = eff_fn.call((cur_m, cur_opt, ids.clone()))?;
         let loss0 = lt.item_f32()?;
-        assert!(loss0.is_finite(), "non-finite efficient train loss: {loss0}");
+        assert!(
+            loss0.is_finite(),
+            "non-finite efficient train loss: {loss0}"
+        );
         cur_m = nm;
         cur_opt = no;
         println!(

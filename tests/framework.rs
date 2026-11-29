@@ -3114,11 +3114,17 @@ fn max_min_tie_gradients_vjp_and_jvp() -> Result<()> {
     // Elementwise maximum/minimum split ties symmetrically 0.5 / 0.5
     let a = Tensor::from_f32(&[2.0, 3.0, 1.0], &[3]);
     let b = Tensor::from_f32(&[2.0, 1.0, 4.0], &[3]);
-    let (da_max, db_max) = grad(|(u, v): (Tensor, Tensor)| u.maximum(&v).sum(), &(a.clone(), b.clone()));
+    let (da_max, db_max) = grad(
+        |(u, v): (Tensor, Tensor)| u.maximum(&v).sum(),
+        &(a.clone(), b.clone()),
+    );
     assert_close(&da_max.to_vec_f32()?, &[0.5, 1.0, 0.0], 1e-6);
     assert_close(&db_max.to_vec_f32()?, &[0.5, 0.0, 1.0], 1e-6);
 
-    let (da_min, db_min) = grad(|(u, v): (Tensor, Tensor)| u.minimum(&v).sum(), &(a.clone(), b.clone()));
+    let (da_min, db_min) = grad(
+        |(u, v): (Tensor, Tensor)| u.minimum(&v).sum(),
+        &(a.clone(), b.clone()),
+    );
     assert_close(&da_min.to_vec_f32()?, &[0.5, 0.0, 1.0], 1e-6);
     assert_close(&db_min.to_vec_f32()?, &[0.5, 1.0, 0.0], 1e-6);
 
@@ -3130,11 +3136,7 @@ fn max_min_tie_gradients_vjp_and_jvp() -> Result<()> {
 
     let ta = Tensor::from_f32(&[4.0, 10.0, 100.0], &[3]);
     let tb = Tensor::from_f32(&[6.0, 20.0, 200.0], &[3]);
-    let (_, dy_emax) = jvp(
-        |(u, v): (Tensor, Tensor)| u.maximum(&v),
-        &(a, b),
-        &(ta, tb),
-    );
+    let (_, dy_emax) = jvp(|(u, v): (Tensor, Tensor)| u.maximum(&v), &(a, b), &(ta, tb));
     assert_close(&dy_emax.to_vec_f32()?, &[5.0, 10.0, 200.0], 1e-6);
     Ok(())
 }
@@ -3231,10 +3233,8 @@ fn bounded_exec_cache_and_disk_cache_eviction() -> Result<()> {
     assert_eq!(eng.exec_cache_len(), 3);
 
     // 2. Bounded disk cache evicts oldest .exec/.mlir pairs when exceeding cap.
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "jacobi_disk_cache_evict_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("jacobi_disk_cache_evict_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let eng_disk = jacobi::Engine::with_config(
         jacobi::EngineConfig::default()
@@ -3293,10 +3293,7 @@ fn rng_state_preserved_across_failed_execution() -> Result<()> {
 fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()> {
     // 1. Varying Rust f64 scalars (e.g. learning rate schedule) must NOT recompile on every step
     //    and must NOT write transient micro-graphs to the on-disk cache.
-    let tmp_disk = std::env::temp_dir().join(format!(
-        "jacobi_lazy_no_disk_{}",
-        std::process::id()
-    ));
+    let tmp_disk = std::env::temp_dir().join(format!("jacobi_lazy_no_disk_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_disk);
     let eng1 = jacobi::Engine::with_config(
         jacobi::EngineConfig::default()
@@ -3382,8 +3379,14 @@ fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()>
     let p2 = Tensor::from_f32(&[3.0, 4.0], &[2]) + 5.0;
     assert_close(&p1.to_vec_f32()?, &[20.0, 40.0], 1e-6);
     assert_close(&p2.to_vec_f32()?, &[8.0, 9.0], 1e-6);
-    assert_eq!(p1.engine().as_ref().map(jacobi::Engine::id), Some(eng1.id()));
-    assert_eq!(p2.engine().as_ref().map(jacobi::Engine::id), Some(eng2.id()));
+    assert_eq!(
+        p1.engine().as_ref().map(jacobi::Engine::id),
+        Some(eng1.id())
+    );
+    assert_eq!(
+        p2.engine().as_ref().map(jacobi::Engine::id),
+        Some(eng2.id())
+    );
     Ok(())
 }
 
@@ -3392,10 +3395,7 @@ fn nd_take_one_hot_and_nested_for_loop_vjp() -> Result<()> {
     init_cpu();
 
     // 1. N-D `take` (2D [B, T] indices into [V, H] table) + VJP gradient
-    let table = Tensor::from_f32(
-        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
-        &[4, 2],
-    );
+    let table = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[4, 2]);
     let idx_2d = Tensor::from_i32(&[0, 2, 3, 2, 1, 0], &[2, 3]);
     let gathered = table.take(&idx_2d);
     assert_eq!(gathered.shape(), vec![2, 3, 2]);
@@ -3477,7 +3477,10 @@ fn efficient_grad_and_low_rank_adamw() -> Result<()> {
     let rec = eg.to_dense(&w0);
     let err = (&rec - &target_g).powf(2.0).sum().sqrt().item()?
         / target_g.powf(2.0).sum().sqrt().item()?;
-    assert!(err < 1e-3, "low-rank recovery relative error too large: {err}");
+    assert!(
+        err < 1e-3,
+        "low-rank recovery relative error too large: {err}"
+    );
 
     // 2. Subspace accumulation preserves sum of two gradients in low-rank form.
     let eg2 = eg.add_in_subspace(&eg);
@@ -3490,11 +3493,7 @@ fn efficient_grad_and_low_rank_adamw() -> Result<()> {
     // 3. Full jit + for_loop training with EfficientAdamW (factorized + subspace variance).
     let x = Tensor::linspace(-std::f64::consts::PI, std::f64::consts::PI, 128).reshape(&[128, 1]);
     let y = x.sin();
-    let model0 = (
-        Linear::new(1, 64),
-        Linear::new(64, 64),
-        Linear::new(64, 1),
-    );
+    let model0 = (Linear::new(1, 64), Linear::new(64, 64), Linear::new(64, 1));
     let loss_fn = |(l1, l2, l3): &(Linear, Linear, Linear)| -> Tensor {
         let h1 = l1.forward(&x).tanh();
         let h2 = l2.forward(&h1).tanh();
@@ -3519,9 +3518,18 @@ fn efficient_grad_and_low_rank_adamw() -> Result<()> {
             })
         });
         let m_copy = (
-            Linear { w: model0.0.w.clone(), b: model0.0.b.clone() },
-            Linear { w: model0.1.w.clone(), b: model0.1.b.clone() },
-            Linear { w: model0.2.w.clone(), b: model0.2.b.clone() },
+            Linear {
+                w: model0.0.w.clone(),
+                b: model0.0.b.clone(),
+            },
+            Linear {
+                w: model0.1.w.clone(),
+                b: model0.1.b.clone(),
+            },
+            Linear {
+                w: model0.2.w.clone(),
+                b: model0.2.b.clone(),
+            },
         );
         let (trained, _) = train.call((m_copy, opt))?;
         let final_loss = loss_fn(&trained).item()?;
@@ -3563,7 +3571,9 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
         1e-5,
     );
     assert_close(
-        &Tensor::from_f32(&[1.0, 2.0, 8.0], &[3]).log2().to_vec_f32()?,
+        &Tensor::from_f32(&[1.0, 2.0, 8.0], &[3])
+            .log2()
+            .to_vec_f32()?,
         &[0.0, 1.0, 3.0],
         1e-5,
     );
@@ -3586,14 +3596,19 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
     assert_eq!(xx.shape(), vec![2, 3]);
     assert_eq!(yy.shape(), vec![2, 3]);
     assert_close(&xx.to_vec_f32()?, &[0.0, 1.0, 2.0, 0.0, 1.0, 2.0], 1e-6);
-    assert_close(&yy.to_vec_f32()?, &[10.0, 10.0, 10.0, 20.0, 20.0, 20.0], 1e-6);
+    assert_close(
+        &yy.to_vec_f32()?,
+        &[10.0, 10.0, 10.0, 20.0, 20.0, 20.0],
+        1e-6,
+    );
 
     // 2. dot, outer, cross, kron, trace
     let a = Tensor::from_f32(&[1.0, 2.0, 3.0], &[3]);
     let b = Tensor::from_f32(&[4.0, 5.0, 6.0], &[3]);
     assert!((a.dot(&b).item()? - 32.0).abs() < 1e-5);
     assert_close(
-        &a.outer(&Tensor::from_f32(&[2.0, -1.0], &[2])).to_vec_f32()?,
+        &a.outer(&Tensor::from_f32(&[2.0, -1.0], &[2]))
+            .to_vec_f32()?,
         &[2.0, -1.0, 4.0, -2.0, 6.0, -3.0],
         1e-5,
     );
@@ -3605,14 +3620,18 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
     assert_close(
         &kr.to_vec_f32()?,
         &[
-            0.0, 1.0, 0.0, 0.0,
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, -1.0,
-            0.0, 0.0, -1.0, 0.0,
+            0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0,
         ],
         1e-6,
     );
-    assert!((Tensor::from_f32(&[3.0, 1.0, 2.0, 5.0], &[2, 2]).trace().item()? - 8.0).abs() < 1e-5);
+    assert!(
+        (Tensor::from_f32(&[3.0, 1.0, 2.0, 5.0], &[2, 2])
+            .trace()
+            .item()?
+            - 8.0)
+            .abs()
+            < 1e-5
+    );
 
     // 3. qr, inv, det (including negative determinant & differentiability)
     let m = Tensor::from_f32(&[1.0, 2.0, 3.0, 0.0, 1.0, 4.0, 5.0, 6.0, 0.0], &[3, 3]);
@@ -3691,14 +3710,29 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
     assert!(ang.sin().asin().allclose(&ang, 1e-4, 1e-4)?);
     assert!(ang.cos().acos().allclose(&ang.abs(), 1e-4, 1e-4)?);
     assert!(ang.tan().atan().allclose(&ang, 1e-4, 1e-4)?);
-    assert!((ang.cosh().powf(2.0) - ang.sinh().powf(2.0)).allclose(&Tensor::ones(&[3]), 1e-4, 1e-4)?);
+    assert!((ang.cosh().powf(2.0) - ang.sinh().powf(2.0)).allclose(
+        &Tensor::ones(&[3]),
+        1e-4,
+        1e-4
+    )?);
     assert_eq!(tall.matrix_rank()?, 2);
     let pinv_t = tall.pinv();
     assert!(pinv_t.matmul(&tall).allclose(&Tensor::eye(2), 1e-3, 1e-3)?);
-    let h = hessian(|v: Tensor| v.index(0).powf(2.0) * 3.0 + v.index(1).powf(2.0) * 5.0, &Tensor::from_f32(&[1.0, 2.0], &[2]));
-    assert!(h.allclose(&Tensor::from_f32(&[6.0, 0.0, 0.0, 10.0], &[2, 2]), 1e-3, 1e-3)?);
+    let h = hessian(
+        |v: Tensor| v.index(0).powf(2.0) * 3.0 + v.index(1).powf(2.0) * 5.0,
+        &Tensor::from_f32(&[1.0, 2.0], &[2]),
+    );
+    assert!(h.allclose(
+        &Tensor::from_f32(&[6.0, 0.0, 0.0, 10.0], &[2, 2]),
+        1e-3,
+        1e-3
+    )?);
     let ints = Tensor::from_i32(&[-5, -1, 0, 1, 5], &[5]);
-    assert_eq!(ints.modulo(&Tensor::from_i32(&[3, 3, 3, 3, 3], &[5])).to_vec_i32()?, vec![1, 2, 0, 1, 2]);
+    assert_eq!(
+        ints.modulo(&Tensor::from_i32(&[3, 3, 3, 3, 3], &[5]))
+            .to_vec_i32()?,
+        vec![1, 2, 0, 1, 2]
+    );
     let b1 = Tensor::from_bool(&[true, false, true], &[3]);
     let b2 = Tensor::from_bool(&[true, true, false], &[3]);
     assert_eq!(b1.eq_tensor(&b2).to_vec_i32()?, vec![1, 0, 0]);

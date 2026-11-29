@@ -302,7 +302,11 @@ fn lazy_max_nodes() -> usize {
         .unwrap_or(DEFAULT_LAZY_MAX_NODES)
 }
 
-fn upload_scalar_arg(engine: &Engine, value: f64, dtype: Dtype) -> Result<crate::backend::pjrt::Buffer> {
+fn upload_scalar_arg(
+    engine: &Engine,
+    value: f64,
+    dtype: Dtype,
+) -> Result<crate::backend::pjrt::Buffer> {
     use crate::runtime::HostTensor;
     let host = match dtype {
         Dtype::F32 => HostTensor::scalar_f32(value as f32),
@@ -323,7 +327,10 @@ fn upload_scalar_arg(engine: &Engine, value: f64, dtype: Dtype) -> Result<crate:
 struct LazyGraph {
     engine: Engine,
     trace: ActiveTrace,
-    handles: Vec<(&'static std::panic::Location<'static>, Weak<RefCell<LazySlot>>)>,
+    handles: Vec<(
+        &'static std::panic::Location<'static>,
+        Weak<RefCell<LazySlot>>,
+    )>,
 }
 
 thread_local! {
@@ -451,9 +458,8 @@ pub fn flush_lazy_graph() {
             }
         }
     }
-    let mut buf_refs: Vec<&crate::backend::pjrt::Buffer> = Vec::with_capacity(
-        trace.captured.len() + scalar_bufs.len() + usize::from(uses_rng),
-    );
+    let mut buf_refs: Vec<&crate::backend::pjrt::Buffer> =
+        Vec::with_capacity(trace.captured.len() + scalar_bufs.len() + usize::from(uses_rng));
     for (_, c) in &trace.captured {
         buf_refs.push(&c.buffer);
     }

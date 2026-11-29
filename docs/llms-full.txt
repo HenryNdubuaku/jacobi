@@ -1,0 +1,228 @@
+# Jacobi Complete Documentation (llms-full.txt)
+
+> Jacobi is a machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs. Zero C++ build tools, `protoc`, or `libclang` required.
+
+Repository: https://github.com/HenryNdubuaku/jacobi
+Documentation: https://henryndubuaku.github.io/jacobi/
+Concise index: https://henryndubuaku.github.io/jacobi/llms.txt
+License: Apache-2.0
+Crate: `jacobi` v0.1.0 (Rust edition 2024, MSRV 1.85)
+
+---
+
+## 1. Quick Start and Core Conventions
+
+Install with `cargo add jacobi` (or `jacobi = { version = "0.1", default-features = false }` for a minimal build without Hugging Face `tokenizers` and `hf-hub`).
+
+Always import `use jacobi::prelude::*;`.
+
+Key rules to avoid PyTorch, Burn, or Candle hallucinations:
+1. Annotate model structs with `#[module]`. It derives `Clone` and implements `Module`. Plain config fields (`usize`, `f64`, `bool`, `String`, arrays, tuples, `Option<T>`, `Vec<T>`) pass through automatically.
+2. Never write `loss.backward()` or `opt.zero_grad()`. Use `let (loss, grads) = value_and_grad(|p| p.loss(&x, &y), &model); opt.step(&mut model, &grads);`.
+3. `jit` takes a single argument implementing `Module` (group multiple items into a tuple `(model, opt)`) and executes via `.call(...)` or `.call_async(...)?.wait()?`.
+4. Tensor operations never panic mid-expression. Errors propagate lazily and surface as `Result` on `.item()?`, `.to_vec_f32()?`, `.to_host()?`, `.check()?`, or `jit.call(...)?`.
+5. Slicing uses `t.slice_axis(axis, start, end)` (never `.slice(...)`), `t.index(-1)`, `t.dynamic_slice(&start, size)`, `t.dynamic_update_slice_axis(&upd, axis, &start)`, `t.take(&ids)`, `t.gather(axis, &idx)`, and `t.scatter_add(axis, &idx, &upd)`.
+6. Convolutions (`Conv1d`, `Conv2d`, `Conv3d`) use channels-last layout (`[B, L, C]`, `[B, H, W, C]`, `[B, D, H, W, C]`).
+7. RNG is implicit on device (`manual_seed(42)`, `Tensor::randn`, `Tensor::randperm`, `nn::dropout`, `logits.sample()`).
+
+### Minimal Compiled Training Loop
+
+```rust
+use jacobi::prelude::*;
+
+#[module]
+struct Net {
+    l1: Linear,
+    ln: LayerNorm,
+    l2: Linear,
+}
+
+impl Net {
+    fn new(in_dim: usize, hidden: usize, out_dim: usize) -> Self {
+        Self {
+            l1: Linear::new(in_dim, hidden),
+            ln: LayerNorm::new(hidden),
+            l2: Linear::new(hidden, out_dim),
+        }
+    }
+
+    fn forward(&self, x: &Tensor) -> Tensor {
+        self.l2.forward(&self.ln.forward(&self.l1.forward(x)).gelu())
+    }
+}
+
+fn main() -> Result<()> {
+    manual_seed(42);
+    let x = Tensor::randn(&[32, 4]);
+    let y = Tensor::randn(&[32, 2]);
+
+    let mut model = Net::new(4, 32, 2);
+    let mut opt = AdamW::new(&model, 1e-3).weight_decay(1e-2);
+
+    let step = jit_autocast(Dtype::BF16, move |(mut m, mut o): (Net, AdamW<Net>)| {
+        let (loss, mut grads) = value_and_grad(|p| nn::mse_loss(&p.forward(&x), &y), &m);
+        optim::clip_grad_norm(&mut grads, 1.0);
+        o.step(&mut m, &grads);
+        (m, o, loss)
+    });
+
+    for i in 0..50 {
+        opt.set_lr(optim::warmup_cosine(1e-3, i, 5, 50));
+        let loss;
+        (model, opt, loss) = step.call((model, opt))?;
+        if i % 10 == 0 {
+            println!("step {i:2} loss = {:.4}", loss.item()?);
+        }
+    }
+
+    model.save("net.safetensors")?;
+    let sample_x = Tensor::randn(&[1, 4]);
+    model.export_onnx(&sample_x, |m, x| m.forward(&x), "net.onnx")?;
+    Ok(())
+}
+```
+
+---
+
+## 2. Large-Scale LLM and MoE Training Primitives
+
+Jacobi includes native, differentiable StableHLO primitives designed to absorb distributed and long-context LLM complexity:
+
+- **Automatic cuDNN FlashAttention-2/3 (`nn::flash_attention`)**: On CUDA GPUs (`BF16`/`F16`, `16 <= D <= 256` multiple of 8, `S >= 64`), `nn::flash_attention(&q, &k, &v, causal, scale)` automatically emits `__cudnn$fmhaSoftmax` forward and `__cudnn$fmhaSoftmaxBackward` backward via `custom_vjp` (using exact analytical lower-triangular tiled FlashAttention-2 backward for `128 < D <= 256` on Blackwell where cuDNN 9 restricts backward to `D <= 128`). For `D > 256` (such as `D = 512`), CPU, Metal, TPU, or `F32`, it automatically runs causal lower-triangular block-tiled FlashAttention (`Q_TILE = 512` with `remat`). Set `JACOBI_CUDNN_FMHA=0` to disable cuDNN dispatch.
+- **Token-Sharded All-to-All Sparse MoE (`nn::moe_swiglu_dispatch_all_to_all`)**: Uses O(S_local * K) `argsort` + prefix-sum slot packing (zero dense `[E, S]` one-hot matrices) and two `all_to_all_axis` collectives (dispatch + combine) so each EP GPU runs independent sequences through Attention, Norms, Embeddings, Shared Experts, and LM Head. Accepts `[S, H]` or `[B, T, H]`. `MoeDispatchConfig::default()` auto-detects CUDA/TPU FP8 Tensor Cores.
+- **Constant-HBM Chunked LM Head (`nn::chunked_cross_entropy`, `nn::chunked_lm_head_loss`)**: Streams `chunk_tokens` tokens at a time through `lm_head_w` inside a checkpointed `for_loop` (handling non-divisible token counts with exact token weighting), eliminating `[B * T, V]` logit HBM spikes on 128k to 262k+ vocabularies.
+- **Checkpointed `for_loop` with O(1) Scatter and `F8E5M2` Gradient Accumulation**: Stacked `[L, ...]` layer weights inside `for_loop(L, ...)` compile in O(1) graph size, accumulate gradients via O(1) in-place scatter-add per layer (avoiding full-stack additions), and automatically accumulate large FP8 outer weight gradients in scaled 1-byte `F8E5M2` (cutting FP8 loop gradient HBM in half; opt out with `JACOBI_FP8_GRAD_ACC=0`).
+- **Native FP8 Weight Storage and Hardware-Aware Backward (`nn::quantized_matmul`)**: Keeps weights natively in `Dtype::F8E4M3FN` (1 byte/param), runs native FP8 Tensor Core matmuls on CUDA/TPU with automatic BF16 fallback on CPU/Metal, and automatically enables dynamic per-tensor scaled FP8 backward GEMMs on Blackwell (`sm_100`) and TPU while keeping faster BF16 backward on Hopper (`sm_90`) (override with `JACOBI_FP8_BWD=0|1`).
+- **Low-Rank Subspace Optimizer (`EfficientAdamW`)**: Cuts optimizer state HBM by 96% to 98.7%, streams large stacked `[L, E, M, N]` low-rank projections and weight updates layer-by-layer, supports periodic subspace refresh (`.update_proj_gap(10)`), and synchronizes compressed low-rank gradients across data-parallel or hybrid DP/EP axes (`value_and_grad_dp`, `value_and_grad_hybrid`).
+
+### Multi-Node Hybrid DP + EP Sparse MoE Pattern
+
+```rust
+use jacobi::prelude::*;
+
+fn run_distributed_moe() -> Result<()> {
+    // Multi-node PJRT init (or set JACOBI_COORDINATOR_ADDR / JACOBI_NUM_PROCESSES / JACOBI_PROCESS_ID)
+    if let (Ok(addr), Ok(np), Ok(pid)) = (
+        std::env::var("JACOBI_COORDINATOR_ADDR"),
+        std::env::var("JACOBI_NUM_PROCESSES"),
+        std::env::var("JACOBI_PROCESS_ID"),
+    ) {
+        init_distributed(&addr, np.parse().unwrap(), pid.parse().unwrap())?;
+    }
+
+    // Intra-node NVLink Expert Parallel ("ep") + inter-node Data Parallel ("dp")
+    let mesh = Mesh::hybrid_dp_ep()?;
+    let ep_size = mesh.axis_size("ep")?;
+
+    // Inside shard_map(mesh, ...):
+    // 1. Attention uses nn::flash_attention(&q, &k, &v, true, Some(scale))
+    // 2. MoE uses nn::moe_swiglu_dispatch_all_to_all(&h, &top_idx, &top_w, &wg, &wu, &wd, n_experts, ep_size, Some("ep"), MoeDispatchConfig::default())
+    // 3. LM head uses nn::chunked_cross_entropy(&h_final, &lm_head_w, &targets, 2048)
+    // 4. Optimizer syncs replicated weights across ["ep", "dp"] and sharded experts across ["dp"]:
+    //    let (loss, grads) = opt.value_and_grad_hybrid(|p| p.loss(&toks), &shard, &["ep", "dp"], |name| {
+    //        if name.starts_with("w_gate") || name.starts_with("w_up") || name.starts_with("w_down") {
+    //            vec!["dp"]
+    //        } else {
+    //            vec!["ep", "dp"]
+    //        }
+    //    });
+    //    opt.step(&mut shard, &grads);
+    let _ = ep_size;
+    Ok(())
+}
+```
+
+---
+
+## 3. Transforms, Control Flow, and Autodiff
+
+- `jit(f)` / `jit_autocast(Dtype::BF16, f)` / `jit_on(&engine, f)`: traces once per `(engine, precision, autocast, shapes, dtypes)`, caches in LRU + disk (`~/.jacobi/cache`), donates uniquely owned buffers automatically (`.donate(false)` to disable), pre-compiles with zero HBM via `.compile_for(&spec)?`, and supports async overlap via `.call_async(x)?.wait()?`.
+- `eval(f)` compiles and executes a one-off closure; `eval_shape(&inp, f)` infers output `Vec<TensorSpec>` with zero allocation.
+- Reverse-mode autodiff: `grad(f, &p)`, `value_and_grad(f, &p)`, `jacobian(f, &x)`, `efficient_grad(f, &p, rank)`, `value_and_efficient_grad(f, &p, rank)`.
+- Forward-mode and higher-order autodiff: `jvp(f, &primals, &tangents)`, `jacfwd(f, &x)`, `hvp(f, &primals, &tangents)`, `hessian(f, &x)`.
+- Checkpointing and custom VJP: `checkpoint(f, &x)` (alias `remat(f, &x)`), `custom_vjp(&x, fwd, bwd)`.
+- Vectorization: `vmap(f, &inputs)` maps across axis 0 and composes with `grad` and `jit`.
+- Compiled control flow: `for_loop(steps, init, body)`, `scan(&xs, init, step)`, `while_loop(init, cond, body)`, `cond(&pred, &operand, on_true, on_false)`, `switch(&index, &operand, &[...])`.
+
+---
+
+## 4. Hugging Face, LoRA, Export, Interop, and Serving
+
+### Loading Pretrained Hugging Face Weights + LoRA + Export
+
+```rust
+use jacobi::prelude::*;
+
+fn load_and_export() -> Result<()> {
+    let tok = Tokenizer::from_pretrained("Qwen/Qwen2.5-0.5B")?;
+    let ids = tok.encode_tensor("Explain XLA compilation.")?;
+
+    // Lazy memory-mapped safetensors loader
+    let loader = hub::weights("Qwen/Qwen2.5-0.5B")?.dtype(Dtype::BF16);
+    let q_proj = loader.pp("model.layers.0.self_attn.q_proj").linear(896, 896)?;
+    let lora = LoraLinear::from_linear(q_proj, 16, 32.0);
+    let merged = lora.merge();
+
+    // Export back to Hugging Face / Candle / vLLM safetensors format
+    HfExporter::new()
+        .dtype(Dtype::BF16)
+        .add_linear("model.layers.0.self_attn.q_proj", &merged)
+        .save_safetensors("merged.safetensors")?;
+
+    let _ = ids;
+    Ok(())
+}
+```
+
+### DLPack, XLA FFI, ONNX, StableHLO, and Serving
+
+- **DLPack**: `let cap = t.to_dlpack()?; let t2 = Tensor::from_dlpack(cap)?;` (zero-copy when supported by PJRT).
+- **XLA FFI**: `register_ffi_handler("name", fn_ptr)?`, `ffi_call_one(...)`, `ffi_call_with_vjp(...)`.
+- **Export**: `model.save("m.safetensors")?`, `model.load("m.safetensors")?`, `model.export(&sample_x, |m, x| m.forward(&x), "m.mlir")?`, `model.export_onnx(&sample_x, |m, x| m.forward(&x), "m.onnx")?`.
+- **HTTP Serving**: `jacobi::io::serve::serve_mlir("m.mlir", 8080)?` (binds `127.0.0.1` by default).
+
+---
+
+## 5. Hardware Backends and Environment Variables
+
+Select backend with `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal | Backend::Tpu | Backend::Rocm | Backend::OneApi | Backend::Auto | Backend::PluginPath(p))?`.
+
+| Environment Variable | Effect |
+| --- | --- |
+| `JACOBI_BACKEND` | Force `cpu`, `cuda`, `metal`, `tpu`, `rocm`, or `oneapi` |
+| `PJRT_PLUGIN_PATH` | Load a specific PJRT `.so` or `.dylib` directly |
+| `JACOBI_GPU_MEMORY_FRACTION` | PJRT GPU allocator fraction (e.g. `0.95`) |
+| `JACOBI_CUDNN_FMHA=0` | Disable automatic cuDNN FlashAttention-2/3 on CUDA |
+| `JACOBI_CUDNN_FMHA_BWD_256=1` | Force cuDNN backward for `128 < D <= 256` (Hopper only) |
+| `JACOBI_FP8_BWD=0\|1` | Override dynamic FP8 backward GEMMs (auto ON on Blackwell/TPU, OFF on Hopper) |
+| `JACOBI_FP8_GRAD_ACC=0` | Disable scaled `F8E5M2` outer loop gradient accumulation |
+| `JACOBI_COORDINATOR_ADDR` | Multi-node coordinator `host:port` |
+| `JACOBI_NUM_PROCESSES` | Multi-node process count |
+| `JACOBI_PROCESS_ID` | Zero-based multi-node process rank |
+| `JACOBI_DEBUG_NANS=1` | Error immediately on any `NaN` or `Inf` output |
+| `JACOBI_OFFLINE=1` | Disable automatic PJRT plugin downloads |
+| `HF_TOKEN` | Hugging Face authentication token |
+
+---
+
+## 6. Verified Production Benchmarks (4,096 Context, FP8)
+
+| Model | Hardware | Parallelism | Mode | Batch (4k Context) | Peak RAM | Throughput | BF16 MFU (Causal / PaLM) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Gemma-4-E4B (7.4B, 4.61B active) | 1x B200 180GB | Single GPU | Forward | 400 | 135.64 GB | 157,371.9 tok/s | N/A |
+| Gemma-4-E4B (7.4B, 4.61B active) | 1x B200 180GB | Single GPU | Train (Full AdamW / EfficientAdamW) | 48 / 64 (up to 80) | 139.03 GB / 142.24 GB | 30,923.6 / 30,847.9 tok/s | 40.9% / 43.8% |
+| Inkling-2-Mini (26B, 4.45B active) | 8x H200 141GB | Expert Parallel | Forward | 256 | 178.88 GB | 175,064.6 tok/s | N/A |
+| Inkling-2-Mini (26B, 4.45B active) | 8x H200 141GB | Expert Parallel | Train (Full AdamW / EfficientAdamW) | 192 / 256 (up to 320) | 775.36 GB / 810.24 GB | 53,765.1 / 51,897.5 tok/s | 20.6% / 23.1% |
+| DeepSeek-V4-Flash (283B, 11.58B active) | 16x H200 141GB | Data + Expert Parallel | Forward | 256 | 1,520.96 GB | 146,888.0 tok/s | N/A |
+| DeepSeek-V4-Flash (283B, 11.58B active) | 16x H200 141GB | Data + Expert Parallel | Train (EfficientAdamW rank 32) | 16 | 2,219.20 GB | 22,023.3 tok/s | 14.5% / 19.3% |
+
+Source examples:
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/gemma4_e4b.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/efficient_grad.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/qwen.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/gpt.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/vit.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/cnn.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/mlp.rs

@@ -331,7 +331,8 @@ impl<M: Module> EfficientAdamW<M> {
                     } else {
                         crate::transform::append_dims(batch, small, rank)
                     };
-                    let m_buf = Tensor::spec(&crate::transform::append_dims(batch, rank, large), dt);
+                    let m_buf =
+                        Tensor::spec(&crate::transform::append_dims(batch, rank, large), dt);
                     if factorized_var {
                         EfficientAdamLeaf {
                             basis: Some(Tensor::spec(&basis_shape, dt)),
@@ -406,9 +407,8 @@ impl<M: Module> EfficientAdamW<M> {
                     } else {
                         q0
                     };
-                    let m_buf =
-                        Tensor::zeros(&crate::transform::append_dims(batch, rank, large))
-                            .to_dtype(dt);
+                    let m_buf = Tensor::zeros(&crate::transform::append_dims(batch, rank, large))
+                        .to_dtype(dt);
                     if factorized_var {
                         EfficientAdamLeaf {
                             basis: Some(basis),
@@ -625,7 +625,8 @@ impl<M: Module> EfficientAdamW<M> {
                     let m_rot = rot.matmul(&st.m);
                     let next_m_f = &m_rot.to_f32() * b1 + &r_grad.to_f32() * (1.0 - b1);
 
-                    let (next_v_f, next_v_col_f, upd_sub_f) = if let Some(ref v_col_old) = st.v_col {
+                    let (next_v_f, next_v_col_f, upd_sub_f) = if let Some(ref v_col_old) = st.v_col
+                    {
                         // Ultra-low-RAM rank-1 factorized variance: v [...batch, r, 1], v_col [...batch, 1, large].
                         let rg32 = r_grad.to_f32();
                         let g2 = &rg32 * &rg32;

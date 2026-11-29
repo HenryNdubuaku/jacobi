@@ -41,7 +41,10 @@ fn main() {
             .unwrap_or(false);
 
     if sme_ok {
-        if let Ok(out) = Command::new("clang").arg("--print-libgcc-file-name").output() {
+        if let Ok(out) = Command::new("clang")
+            .arg("--print-libgcc-file-name")
+            .output()
+        {
             if out.status.success() {
                 let rt_path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
                 if let (Some(dir), Some(file)) = (rt_path.parent(), rt_path.file_stem()) {

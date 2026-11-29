@@ -135,6 +135,50 @@ pub fn layer_norm(x: &Tensor, gain: &Tensor, bias: &Tensor, eps: f64) -> Tensor 
     }
 }
 
+/// Root mean square layer normalization (`RMSNorm`) over the last axis of any tensor.
+/// Computes statistics in `f32` automatically when inputs are low-precision (`bf16`/`f16`).
+pub fn rms_norm(x: &Tensor, gain: &Tensor, eps: f64) -> Tensor {
+    let rank = x.ndim();
+    if rank == 0 {
+        return x * gain;
+    }
+    let orig_dtype = x.dtype();
+    let x32 = if orig_dtype.is_low_precision() {
+        x.to_f32()
+    } else {
+        x.clone()
+    };
+    let g32 = if gain.dtype().is_low_precision() {
+        gain.to_f32()
+    } else {
+        gain.clone()
+    };
+    let last = rank - 1;
+    let ms = (&x32 * &x32).mean_axis(last).unsqueeze(last);
+    let out = x32 * (ms + eps).rsqrt() * g32;
+    if orig_dtype.is_low_precision() {
+        out.to_dtype(orig_dtype)
+    } else {
+        out
+    }
+}
+
+/// Symmetric tanh softcap (`cap * tanh(x / cap)`), computed in `f32` and cast back to `x.dtype()`.
+pub fn softcap(x: &Tensor, cap: f64) -> Tensor {
+    let orig_dtype = x.dtype();
+    let xf = if orig_dtype.is_low_precision() {
+        x.to_f32()
+    } else {
+        x.clone()
+    };
+    let out = (&xf / cap).tanh() * cap;
+    if orig_dtype.is_low_precision() {
+        out.cast(orig_dtype)
+    } else {
+        out
+    }
+}
+
 /// Mean squared error loss.
 pub fn mse(pred: &Tensor, target: &Tensor) -> Tensor {
     let d = pred - target;
@@ -407,8 +451,8 @@ pub fn cudnn_fmha_custom_call(
         "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{{shared_cfg}, \"bmm1_grad_gemm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"2\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm1_grad_gemm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_grad_gemm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"2\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_grad_gemm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"3\"], \"lhs_batch_dimensions\": [\"0\", \"2\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": 0, \"max_seg_per_batch\": 1, \"is_paged_attention\": false}}}}"
     );
 
-    let use_cudnn_bwd = d <= 128
-        || std::env::var("JACOBI_CUDNN_FMHA_BWD_256").ok().as_deref() == Some("1");
+    let use_cudnn_bwd =
+        d <= 128 || std::env::var("JACOBI_CUDNN_FMHA_BWD_256").ok().as_deref() == Some("1");
 
     crate::transform::custom_vjp(
         &(q.clone(), k.clone(), v.clone()),
@@ -777,8 +821,7 @@ pub fn flash_attention(
                     };
                     let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
                         .reshape(&[1, 1, Q_TILE, 1]);
-                    let k_pos =
-                        Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, k_end]);
+                    let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, k_end]);
                     let m = k_pos.le(&q_pos).where_scalars(0.0, -1e9);
                     sc = sc + m;
                     let probs = sc.softmax();
@@ -823,8 +866,9 @@ pub fn flash_attention(
 
 /// Memory-efficient chunked LM-head projection and loss (`[..., H] x [H, V] -> scalar`).
 ///
-/// Streams `chunk_tokens` tokens at a time through `lm_head_w` inside a checkpointed `for_loop`,
-/// avoiding materialization of `[B * T, V]` logits in HBM (16x to 150x less peak memory on large
+/// Streams `chunk_tokens` tokens at a time through `lm_head_w` inside a checkpointed `for_loop`
+/// (handling any non-divisible remainder with exact token-count weighting), avoiding
+/// materialization of `[B * T, V]` logits in HBM (16x to 150x less peak memory on large
 /// vocabularies at 4K+ context) while preserving exact forward outputs and exact gradients.
 pub fn chunked_lm_head_loss(
     hidden: &Tensor,
@@ -836,23 +880,36 @@ pub fn chunked_lm_head_loss(
     let h = *shape.last().unwrap_or(&1);
     let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
     let h_flat = hidden.reshape(&[total_tokens, h]);
-    if chunk_tokens == 0 || total_tokens <= chunk_tokens || total_tokens % chunk_tokens != 0 {
+    if chunk_tokens == 0 || total_tokens <= chunk_tokens {
         return chunk_loss_fn(h_flat.matmul(lm_head_w)).to_f32();
     }
     let n_chunks = total_tokens / chunk_tokens;
-    let h_chunks = h_flat.reshape(&[n_chunks, chunk_tokens, h]);
-    let total_loss = crate::transform::for_loop(n_chunks, Tensor::scalar(0.0), |c, acc| {
+    let rem = total_tokens % chunk_tokens;
+    let main_tokens = n_chunks * chunk_tokens;
+    let h_main = if rem == 0 {
+        h_flat.clone()
+    } else {
+        h_flat.slice_axis(0, 0, main_tokens)
+    };
+    let h_chunks = h_main.reshape(&[n_chunks, chunk_tokens, h]);
+    let main_sum = crate::transform::for_loop(n_chunks, Tensor::scalar(0.0), |c, acc| {
         let hc = h_chunks.dynamic_slice(&c, 1).squeeze(0);
         let logits_c = hc.matmul(lm_head_w);
         acc + chunk_loss_fn(logits_c).to_f32()
     });
-    total_loss * (1.0 / n_chunks as f64)
+    if rem == 0 {
+        main_sum * (1.0 / n_chunks as f64)
+    } else {
+        let h_rem = h_flat.slice_axis(0, main_tokens, total_tokens);
+        let rem_loss = chunk_loss_fn(h_rem.matmul(lm_head_w)).to_f32();
+        (main_sum * (chunk_tokens as f64) + rem_loss * (rem as f64)) * (1.0 / total_tokens as f64)
+    }
 }
 
 /// Memory-efficient chunked cross-entropy loss (`[..., H] x [H, V]`, integer `targets` -> scalar).
 ///
 /// Equivalent to `cross_entropy(&hidden.matmul(lm_head_w), targets)` while keeping only
-/// `[chunk_tokens, V]` logits live in HBM at a time.
+/// `[chunk_tokens, V]` logits live in HBM at a time (including non-divisible sequence lengths).
 pub fn chunked_cross_entropy(
     hidden: &Tensor,
     lm_head_w: &Tensor,
@@ -864,19 +921,36 @@ pub fn chunked_cross_entropy(
     let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
     let h_flat = hidden.reshape(&[total_tokens, h]);
     let t_flat = targets.reshape(&[total_tokens]);
-    if chunk_tokens == 0 || total_tokens <= chunk_tokens || total_tokens % chunk_tokens != 0 {
+    if chunk_tokens == 0 || total_tokens <= chunk_tokens {
         return cross_entropy(&h_flat.matmul(lm_head_w).to_f32(), &t_flat);
     }
     let n_chunks = total_tokens / chunk_tokens;
-    let h_chunks = h_flat.reshape(&[n_chunks, chunk_tokens, h]);
-    let t_chunks = t_flat.reshape(&[n_chunks, chunk_tokens]);
-    let total_loss = crate::transform::for_loop(n_chunks, Tensor::scalar(0.0), |c, acc| {
+    let rem = total_tokens % chunk_tokens;
+    let main_tokens = n_chunks * chunk_tokens;
+    let (h_main, t_main) = if rem == 0 {
+        (h_flat.clone(), t_flat.clone())
+    } else {
+        (
+            h_flat.slice_axis(0, 0, main_tokens),
+            t_flat.slice_axis(0, 0, main_tokens),
+        )
+    };
+    let h_chunks = h_main.reshape(&[n_chunks, chunk_tokens, h]);
+    let t_chunks = t_main.reshape(&[n_chunks, chunk_tokens]);
+    let main_sum = crate::transform::for_loop(n_chunks, Tensor::scalar(0.0), |c, acc| {
         let hc = h_chunks.dynamic_slice(&c, 1).squeeze(0);
         let tc = t_chunks.dynamic_slice(&c, 1).squeeze(0);
         let logits_c = hc.matmul(lm_head_w).to_f32();
         acc + cross_entropy(&logits_c, &tc)
     });
-    total_loss * (1.0 / n_chunks as f64)
+    if rem == 0 {
+        main_sum * (1.0 / n_chunks as f64)
+    } else {
+        let h_rem = h_flat.slice_axis(0, main_tokens, total_tokens);
+        let t_rem = t_flat.slice_axis(0, main_tokens, total_tokens);
+        let rem_loss = cross_entropy(&h_rem.matmul(lm_head_w).to_f32(), &t_rem);
+        (main_sum * (chunk_tokens as f64) + rem_loss * (rem as f64)) * (1.0 / total_tokens as f64)
+    }
 }
 
 /// Variable-length FlashAttention over padded batches `[B, H, S, D]` with per-sequence valid
@@ -1048,6 +1122,32 @@ pub fn fp8_linear(linear: &Linear, x: &Tensor) -> Tensor {
 /// FP4 linear projection (`y = fp4_matmul(x, linear.w) + linear.b`).
 pub fn fp4_linear(linear: &Linear, x: &Tensor) -> Tensor {
     fp4_matmul(x, &linear.w) + &linear.b
+}
+
+/// Matrix multiplication against a weight tensor stored natively in `FP8` (`F8E4M3FN`/`F8E5M2`),
+/// `FP4` (`F4E2M1FN`), or floating-point (`BF16`/`F16`/`F32`).
+///
+/// When `w` is stored in `FP8`/`FP4`, automatically uses native Tensor Core `matmul_in` on CUDA
+/// and TPU (clamping activations to `w.dtype().max_finite()` and accumulating into `BF16`) and
+/// upcasts `w` to `BF16` on CPU and Metal. When `w` is already `BF16`/`F16`/`F32`, runs standard
+/// `x.matmul(w)`.
+pub fn quantized_matmul(x: &Tensor, w: &Tensor) -> Tensor {
+    let w_dt = w.dtype();
+    if !w_dt.is_fp8_or_fp4() {
+        return x.matmul(w);
+    }
+    let native_dot = matches!(
+        crate::runtime::backend_name().ok().as_deref(),
+        Some("cuda" | "tpu")
+    );
+    if native_dot {
+        let lim = w_dt.max_finite();
+        x.clamp(-lim, lim)
+            .cast(w_dt)
+            .matmul_in(w, crate::ir::graph::Dtype::BF16)
+    } else {
+        x.matmul(&w.to_bf16())
+    }
 }
 
 #[cfg(test)]

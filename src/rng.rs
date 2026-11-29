@@ -245,7 +245,8 @@ pub fn sample_top_k(logits: &Tensor, k: usize, temperature: f64) -> Tensor {
         let vocab = *shape.last().unwrap();
         let batch: usize = shape[..shape.len() - 1].iter().product();
         let flat = logits.reshape(&[batch, vocab]);
-        let sampled = crate::transform::vmap(|row: Tensor| sample_top_k(&row, k, temperature), &flat);
+        let sampled =
+            crate::transform::vmap(|row: Tensor| sample_top_k(&row, k, temperature), &flat);
         return sampled.reshape(&shape[..shape.len() - 1]);
     }
     if temperature <= 0.0 {
@@ -277,7 +278,8 @@ pub fn sample_top_p(logits: &Tensor, p: f64, temperature: f64) -> Tensor {
         let vocab = *shape.last().unwrap();
         let batch: usize = shape[..shape.len() - 1].iter().product();
         let flat = logits.reshape(&[batch, vocab]);
-        let sampled = crate::transform::vmap(|row: Tensor| sample_top_p(&row, p, temperature), &flat);
+        let sampled =
+            crate::transform::vmap(|row: Tensor| sample_top_p(&row, p, temperature), &flat);
         return sampled.reshape(&shape[..shape.len() - 1]);
     }
     if temperature <= 0.0 || p <= 0.0 {

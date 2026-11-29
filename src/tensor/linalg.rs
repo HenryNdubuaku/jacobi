@@ -316,9 +316,7 @@ impl Tensor {
             let vt_sub = vt.matmul(&sub);
             let upd = sub - v.matmul(&vt_sub) * &beta;
             let right_part = if k > 0 {
-                let top_right = r
-                    .slice_axis(row_axis, 0, k)
-                    .slice_axis(col_axis, k, n_cols);
+                let top_right = r.slice_axis(row_axis, 0, k).slice_axis(col_axis, k, n_cols);
                 Tensor::concat(&[&top_right, &upd], row_axis)
             } else {
                 upd
@@ -368,9 +366,7 @@ impl Tensor {
         let batch_shape = &shape[..rank - 2];
         let mut sign = Tensor::full(batch_shape, 1.0, dtype);
         for k in 0..n.saturating_sub(1) {
-            let sub = r
-                .slice_axis(row_axis, k, n)
-                .slice_axis(col_axis, k, n);
+            let sub = r.slice_axis(row_axis, k, n).slice_axis(col_axis, k, n);
             let x = sub.slice_axis(col_axis, 0, 1);
             let norm_x = (&x * &x)
                 .sum_axis(row_axis)

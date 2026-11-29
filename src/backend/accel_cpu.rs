@@ -63,8 +63,16 @@ mod imp {
     unsafe extern "C" fn gemm_worker(ctx: *mut c_void, idx: usize) {
         unsafe {
             let t = &*(ctx as *const GemmTask);
-            let op_a = if t.trans_a { CBLAS_TRANS } else { CBLAS_NO_TRANS };
-            let op_b = if t.trans_b { CBLAS_TRANS } else { CBLAS_NO_TRANS };
+            let op_a = if t.trans_a {
+                CBLAS_TRANS
+            } else {
+                CBLAS_NO_TRANS
+            };
+            let op_b = if t.trans_b {
+                CBLAS_TRANS
+            } else {
+                CBLAS_NO_TRANS
+            };
             if t.split_m {
                 let base = t.m / t.chunks;
                 let rem = t.m % t.chunks;
@@ -211,7 +219,12 @@ mod imp {
                 gemm_worker(&mut task as *mut GemmTask as *mut c_void, 0);
             } else {
                 let q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
-                dispatch_apply_f(chunks, q, &mut task as *mut GemmTask as *mut c_void, gemm_worker);
+                dispatch_apply_f(
+                    chunks,
+                    q,
+                    &mut task as *mut GemmTask as *mut c_void,
+                    gemm_worker,
+                );
             }
             std::ptr::null_mut()
         }
@@ -245,16 +258,36 @@ mod imp {
             return false;
         }
         engine
-            .register_ffi_handler_for_platform("jacobi$sgemm_nn", "Host", sgemm_nn as *mut c_void, 0)
+            .register_ffi_handler_for_platform(
+                "jacobi$sgemm_nn",
+                "Host",
+                sgemm_nn as *mut c_void,
+                0,
+            )
             .is_ok()
             && engine
-                .register_ffi_handler_for_platform("jacobi$sgemm_nt", "Host", sgemm_nt as *mut c_void, 0)
+                .register_ffi_handler_for_platform(
+                    "jacobi$sgemm_nt",
+                    "Host",
+                    sgemm_nt as *mut c_void,
+                    0,
+                )
                 .is_ok()
             && engine
-                .register_ffi_handler_for_platform("jacobi$sgemm_tn", "Host", sgemm_tn as *mut c_void, 0)
+                .register_ffi_handler_for_platform(
+                    "jacobi$sgemm_tn",
+                    "Host",
+                    sgemm_tn as *mut c_void,
+                    0,
+                )
                 .is_ok()
             && engine
-                .register_ffi_handler_for_platform("jacobi$sgemm_tt", "Host", sgemm_tt as *mut c_void, 0)
+                .register_ffi_handler_for_platform(
+                    "jacobi$sgemm_tt",
+                    "Host",
+                    sgemm_tt as *mut c_void,
+                    0,
+                )
                 .is_ok()
     }
 }

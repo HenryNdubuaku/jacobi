@@ -120,7 +120,10 @@ fn test_gqa_4d_flash_attention_matches_reference() {
 
     let lf_v = lf.to_vec_f32().unwrap()[0];
     let lr_v = lr.to_vec_f32().unwrap()[0];
-    assert!((lf_v - lr_v).abs() < 1e-5, "loss mismatch: {lf_v} vs {lr_v}");
+    assert!(
+        (lf_v - lr_v).abs() < 1e-5,
+        "loss mismatch: {lf_v} vs {lr_v}"
+    );
     for (name, a, b) in [("dq", gqf, gqr), ("dk", gkf, gkr), ("dv", gvf, gvr)] {
         let max_err = a
             .to_vec_f32()
@@ -165,7 +168,10 @@ fn test_efficient_adamw_dp_sync_and_hybrid_mesh() {
     // Verify Mesh::hybrid_dp_ep builds a valid 2D mesh with axes ["dp", "ep"].
     let hybrid = Mesh::hybrid_dp_ep().expect("hybrid_dp_ep");
     assert_eq!(hybrid.axis_names(), &["dp", "ep"]);
-    assert_eq!(hybrid.axis_size("dp").unwrap() * hybrid.axis_size("ep").unwrap(), n);
+    assert_eq!(
+        hybrid.axis_size("dp").unwrap() * hybrid.axis_size("ep").unwrap(),
+        n
+    );
 
     // Build a 2D mesh where dp=n, ep=1 so every CPU device is a DP replica with distinct input.
     let mesh = Mesh::new(&["dp", "ep"], &[n, 1]).unwrap();
@@ -262,7 +268,10 @@ fn test_causal_block_tiled_flash_attention_1024_exact() {
 
     let lf_v = lf.to_vec_f32().unwrap()[0];
     let lr_v = lr.to_vec_f32().unwrap()[0];
-    assert!((lf_v - lr_v).abs() < 1e-5, "loss mismatch: {lf_v} vs {lr_v}");
+    assert!(
+        (lf_v - lr_v).abs() < 1e-5,
+        "loss mismatch: {lf_v} vs {lr_v}"
+    );
     for (name, a, b) in [("dq", gqf, gqr), ("dk", gkf, gkr), ("dv", gvf, gvr)] {
         let max_err = a
             .to_vec_f32()
@@ -354,10 +363,7 @@ fn test_remat_tiled_flash_attention_inside_for_loop_plus_chunked_lm_head() {
         |(x, wp, lmw): (Tensor, Tensor, Tensor)| {
             let h_out = for_loop(2, x, |layer_idx, st| {
                 let w = wp.dynamic_slice(&layer_idx, 1).squeeze(0);
-                let q = st
-                    .reshape(&[b * s, h])
-                    .matmul(&w)
-                    .reshape(&[b, 1, s, h]);
+                let q = st.reshape(&[b * s, h]).matmul(&w).reshape(&[b, 1, s, h]);
                 let attn = nn::flash_attention(&q, &q, &q, true, None).reshape(&[b, s, h]);
                 st + attn
             });
@@ -369,7 +375,10 @@ fn test_remat_tiled_flash_attention_inside_for_loop_plus_chunked_lm_head() {
     assert!(lv.is_finite() && lv > 0.0, "bad loss: {lv}");
     for (name, g) in [("gx", gx), ("gw", gw), ("glm", glm)] {
         let vals = g.to_vec_f32().unwrap();
-        assert!(vals.iter().all(|v| v.is_finite()), "{name} had non-finite grad");
+        assert!(
+            vals.iter().all(|v| v.is_finite()),
+            "{name} had non-finite grad"
+        );
         let norm: f32 = vals.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!(norm > 0.0, "{name} grad was zero");
     }
@@ -616,4 +625,127 @@ fn test_for_loop_inplace_scatter_outer_grad_exact() {
             .fold(0.0f32, f32::max);
         assert!(err < 1e-5, "{name} mismatch: {err}");
     }
+}
+
+#[test]
+fn test_generalized_nn_primitives_non_divisible_chunks_and_3d_moe() {
+    let _eng = cpu_engine();
+    manual_seed(321);
+
+    // 1. Non-divisible chunked LM-head & cross-entropy (30 tokens with chunk_tokens = 8 -> 3*8 + 6)
+    let (b, t, h, v) = (2, 15, 8, 24);
+    let hidden = randn(&[b, t, h]) * 0.2;
+    let lm_w = randn(&[h, v]) * 0.2;
+    let targets = Tensor::from_i32(
+        &(0..(b * t)).map(|i| (i % v) as i32).collect::<Vec<_>>(),
+        &[b, t],
+    );
+
+    let (lc, (ghc, gwc)) = value_and_grad(
+        |(hd, w): (Tensor, Tensor)| {
+            chunked_lm_head_loss(&hd, &w, 8, |logits| {
+                let s = nn::softcap(&logits, 30.0);
+                (&s * &s).mean()
+            })
+        },
+        &(hidden.clone(), lm_w.clone()),
+    );
+    let (lr, (ghr, gwr)) = value_and_grad(
+        |(hd, w): (Tensor, Tensor)| {
+            let logits = nn::softcap(&hd.reshape(&[b * t, h]).matmul(&w), 30.0);
+            (&logits * &logits).mean()
+        },
+        &(hidden.clone(), lm_w.clone()),
+    );
+    assert!((lc.to_vec_f32().unwrap()[0] - lr.to_vec_f32().unwrap()[0]).abs() < 1e-5);
+    for (name, a, b) in [("dh", ghc, ghr), ("dw", gwc, gwr)] {
+        let err = a
+            .to_vec_f32()
+            .unwrap()
+            .iter()
+            .zip(b.to_vec_f32().unwrap())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            err < 1e-4,
+            "non-divisible chunked_lm_head_loss {name}: {err}"
+        );
+    }
+
+    let (cec, (gh_cec, gw_cec)) = value_and_grad(
+        |(hd, w): (Tensor, Tensor)| chunked_cross_entropy(&hd, &w, &targets, 8),
+        &(hidden.clone(), lm_w.clone()),
+    );
+    let (cer, (gh_cer, gw_cer)) = value_and_grad(
+        |(hd, w): (Tensor, Tensor)| {
+            nn::cross_entropy(
+                &hd.reshape(&[b * t, h]).matmul(&w),
+                &targets.reshape(&[b * t]),
+            )
+        },
+        &(hidden.clone(), lm_w.clone()),
+    );
+    assert!((cec.to_vec_f32().unwrap()[0] - cer.to_vec_f32().unwrap()[0]).abs() < 1e-5);
+    for (name, a, b) in [("dh", gh_cec, gh_cer), ("dw", gw_cec, gw_cer)] {
+        let err = a
+            .to_vec_f32()
+            .unwrap()
+            .iter()
+            .zip(b.to_vec_f32().unwrap())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            err < 1e-4,
+            "non-divisible chunked_cross_entropy {name}: {err}"
+        );
+    }
+
+    // 2. nn::rms_norm matches RmsNorm::forward and nn::quantized_matmul handles FP8 & BF16 weights
+    let rn = RmsNorm::new(h).eps(1e-6);
+    let y_layer = rn.forward(&hidden).to_vec_f32().unwrap();
+    let y_fn = nn::rms_norm(&hidden, &rn.gain, 1e-6).to_vec_f32().unwrap();
+    let rn_err = y_layer
+        .iter()
+        .zip(&y_fn)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(rn_err < 1e-6, "nn::rms_norm mismatch: {rn_err}");
+
+    let w_fp8 = (randn(&[h, h]) * 0.2).cast(Dtype::F8E4M3FN);
+    let q_out = nn::quantized_matmul(&hidden.to_bf16(), &w_fp8);
+    assert_eq!(q_out.shape(), vec![b, t, h]);
+    q_out.check().unwrap();
+
+    // 3. 3D [B, T, H] moe_swiglu_dispatch_all_to_all matches flattened 2D [B*T, H]
+    let (e, k, inter) = (4, 2, 12);
+    let x3 = randn(&[b, t, h]) * 0.2;
+    let r_logits = x3.matmul(&(randn(&[h, e]) * 0.2));
+    let (tv, ti) = r_logits.top_k(k);
+    let tw = tv.softmax();
+    let wg = randn(&[e, h, inter]) * 0.2;
+    let wu = randn(&[e, h, inter]) * 0.2;
+    let wd = randn(&[e, inter, h]) * 0.2;
+    let cfg = MoeDispatchConfig::default().capacity_factor(4.0);
+    let y3 = moe_swiglu_dispatch_all_to_all(&x3, &ti, &tw, &wg, &wu, &wd, e, 1, None, cfg);
+    assert_eq!(y3.shape(), vec![b, t, h]);
+    let y2 = moe_swiglu_dispatch_all_to_all(
+        &x3.reshape(&[b * t, h]),
+        &ti.reshape(&[b * t, k]),
+        &tw.reshape(&[b * t, k]),
+        &wg,
+        &wu,
+        &wd,
+        e,
+        1,
+        None,
+        cfg,
+    );
+    let moe_err = y3
+        .to_vec_f32()
+        .unwrap()
+        .iter()
+        .zip(y2.to_vec_f32().unwrap())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(moe_err < 1e-5, "3D vs 2D MoE mismatch: {moe_err}");
 }

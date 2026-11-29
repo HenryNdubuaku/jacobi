@@ -190,29 +190,7 @@ impl RmsNorm {
     }
 
     pub fn forward(&self, x: &Tensor) -> Tensor {
-        let rank = x.ndim();
-        if rank == 0 {
-            return x * &self.gain;
-        }
-        let orig_dtype = x.dtype();
-        let x32 = if orig_dtype.is_low_precision() {
-            x.to_f32()
-        } else {
-            x.clone()
-        };
-        let g32 = if self.gain.dtype().is_low_precision() {
-            self.gain.to_f32()
-        } else {
-            self.gain.clone()
-        };
-        let last = rank - 1;
-        let ms = (&x32 * &x32).mean_axis(last).unsqueeze(last);
-        let out = x32 * (ms + self.eps).rsqrt() * g32;
-        if orig_dtype.is_low_precision() {
-            out.to_dtype(orig_dtype)
-        } else {
-            out
-        }
+        super::rms_norm(x, &self.gain, self.eps)
     }
 }
 

@@ -49,12 +49,11 @@ struct InklingConfig {
     qk_l2_clip: f64,
     rms_norm_eps: f64,
     use_fp8: bool,
-    native_fp8_dot: bool,
 }
 
 impl InklingConfig {
     /// Exact `thinkingmachines/Inkling-2-Mini` (~26B physical parameters, 48 logical layer visits).
-    fn mini_2_26b(use_fp8: bool, native_fp8_dot: bool) -> Self {
+    fn mini_2_26b(use_fp8: bool) -> Self {
         Self {
             vocab_size: 201_024,
             hidden_size: 2304,
@@ -77,12 +76,11 @@ impl InklingConfig {
             qk_l2_clip: 22.627_417,
             rms_norm_eps: 1e-6,
             use_fp8,
-            native_fp8_dot,
         }
     }
 
     /// Compact smoke-test configuration preserving the exact looped-core + GQA + MoE topology.
-    fn small(use_fp8: bool, native_fp8_dot: bool) -> Self {
+    fn small(use_fp8: bool) -> Self {
         Self {
             vocab_size: 2048,
             hidden_size: 256,
@@ -105,7 +103,6 @@ impl InklingConfig {
             qk_l2_clip: 22.627_417,
             rms_norm_eps: 1e-6,
             use_fp8,
-            native_fp8_dot,
         }
     }
 
@@ -159,15 +156,14 @@ struct InklingShard {
 }
 
 fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f64) -> Tensor {
-    let xf = x.to_f32();
-    let var = (&xf * &xf).mean_axis(xf.ndim() - 1).unsqueeze(xf.ndim() - 1);
-    let normed = &xf * (var + eps).rsqrt();
-    (&normed * gamma).cast(x.dtype())
+    nn::rms_norm(x, gamma, eps)
 }
 
 fn rms_norm_no_gamma(x: &Tensor, eps: f64) -> Tensor {
     let xf = x.to_f32();
-    let var = (&xf * &xf).mean_axis(xf.ndim() - 1).unsqueeze(xf.ndim() - 1);
+    let var = (&xf * &xf)
+        .mean_axis(xf.ndim() - 1)
+        .unsqueeze(xf.ndim() - 1);
     (&xf * (var + eps).rsqrt()).cast(x.dtype())
 }
 
@@ -180,8 +176,7 @@ fn l2_clip(x: &Tensor, max_norm: f64) -> Tensor {
 }
 
 fn softcap(x: &Tensor, cap: f64) -> Tensor {
-    let xf = x.to_f32();
-    ((&xf / cap).tanh() * cap).cast(x.dtype())
+    nn::softcap(x, cap)
 }
 
 /// Causal depthwise short convolution (`kernel = 4`) along sequence axis 1 (`[B, T, H]`).
@@ -208,7 +203,11 @@ impl InklingShard {
         let qd = cfg.num_attention_heads * cfg.head_dim;
         let kvd = cfg.num_key_value_heads * cfg.head_dim;
         let e_local = cfg.n_routed_experts / ep_size;
-        let w_dt = if cfg.use_fp8 { Dtype::F8E4M3FN } else { Dtype::BF16 };
+        let w_dt = if cfg.use_fp8 {
+            Dtype::F8E4M3FN
+        } else {
+            Dtype::BF16
+        };
         Self {
             embed_w: Tensor::spec(&[cfg.vocab_size, h], Dtype::BF16),
             lm_head_w: Tensor::spec(&[h, cfg.vocab_size], Dtype::BF16),
@@ -240,7 +239,11 @@ impl InklingShard {
         let e_local = cfg.n_routed_experts / ep_size;
         let scale = 1.0 / (h as f64).sqrt();
         let moe_scale = 1.0 / (cfg.intermediate_size as f64).sqrt();
-        let w_dt = if cfg.use_fp8 { Dtype::F8E4M3FN } else { Dtype::BF16 };
+        let w_dt = if cfg.use_fp8 {
+            Dtype::F8E4M3FN
+        } else {
+            Dtype::BF16
+        };
 
         Self {
             embed_w: (Tensor::randn(&[cfg.vocab_size, h]) * 0.02).to_bf16(),
@@ -266,7 +269,14 @@ impl InklingShard {
     }
 
     /// Execute one physical decoder layer at dynamic index `layer_idx` (`[B, T, H]` -> `[B, T, H]`).
-    fn run_layer(&self, cfg: &InklingConfig, ep_size: usize, rope: &RoPE, layer_idx: &Tensor, x: &Tensor) -> Tensor {
+    fn run_layer(
+        &self,
+        cfg: &InklingConfig,
+        ep_size: usize,
+        rope: &RoPE,
+        layer_idx: &Tensor,
+        x: &Tensor,
+    ) -> Tensor {
         let shape = x.shape();
         let (b, t, h) = (shape[0], shape[1], shape[2]);
 
@@ -282,18 +292,7 @@ impl InklingShard {
         let h_norm = rms_norm(x, &an_g, cfg.rms_norm_eps);
         let h_conv = causal_short_conv(&h_norm, &sc, cfg.sconv_kernel_size);
         let h_flat = h_conv.reshape(&[b * t, h]);
-        let lin = |inp: &Tensor, w: &Tensor| -> Tensor {
-            if cfg.use_fp8 && cfg.native_fp8_dot {
-                let lim = Dtype::F8E4M3FN.max_finite();
-                inp.clamp(-lim, lim)
-                    .cast(Dtype::F8E4M3FN)
-                    .matmul_in(w, Dtype::BF16)
-            } else if cfg.use_fp8 {
-                inp.matmul(&w.to_bf16())
-            } else {
-                inp.matmul(w)
-            }
-        };
+        let lin = |inp: &Tensor, w: &Tensor| -> Tensor { nn::quantized_matmul(inp, w) };
         let q = lin(&h_flat, &wq)
             .reshape(&[b, t, cfg.num_attention_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
@@ -330,9 +329,8 @@ impl InklingShard {
 
         // Native token-sharded All-to-All sparse SwiGLU MoE dispatch (O(S_local * K) routing +
         // 8x independent DP/SP Attention/Norms across EP ranks).
-        let moe_cfg = MoeDispatchConfig::default()
-            .softcap(cfg.mlp_gate_softcap, cfg.mlp_up_softcap)
-            .native_fp8_dot(cfg.use_fp8 && cfg.native_fp8_dot);
+        let moe_cfg =
+            MoeDispatchConfig::default().softcap(cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
         let moe_out = moe_swiglu_dispatch_all_to_all(
             &m_in,
             &top_idx,
@@ -398,12 +396,12 @@ impl InklingShard {
             let gd = self.loop_gate_down.dynamic_slice(&p_idx, 1).squeeze(0);
             let gu = self.loop_gate_up.dynamic_slice(&p_idx, 1).squeeze(0);
             let flat = st.reshape(&[b * t, cfg.hidden_size]);
-            let gate = flat
-                .matmul(&gd)
-                .silu()
-                .matmul(&gu)
-                .sigmoid()
-                .reshape(&[b, t, cfg.hidden_size]);
+            let gate =
+                flat.matmul(&gd)
+                    .silu()
+                    .matmul(&gu)
+                    .sigmoid()
+                    .reshape(&[b, t, cfg.hidden_size]);
             let gated = &st * &(gate + 0.5);
             let layer_in = &st + &(&(&gated - &st) * &g_flag);
             self.run_layer(cfg, ep_size, &rope, &l_idx, &layer_in)
@@ -480,11 +478,10 @@ fn main() -> Result<()> {
         .unwrap_or(5);
 
     let bname = backend_name()?;
-    let native_fp8_dot = matches!(bname.as_str(), "cuda" | "tpu");
     let cfg = if small {
-        InklingConfig::small(use_fp8, native_fp8_dot)
+        InklingConfig::small(use_fp8)
     } else {
-        InklingConfig::mini_2_26b(use_fp8, native_fp8_dot)
+        InklingConfig::mini_2_26b(use_fp8)
     };
 
     let local_avail = num_devices()?;
@@ -579,7 +576,11 @@ fn main() -> Result<()> {
                 let (mut loss, grads) = value_and_grad(
                     |p: InklingShard| {
                         let l = p.forward_loss(&cfg_tr, ep_size, &ids, true);
-                        if ep_size > 1 { l * (1.0 / ep_size as f64) } else { l }
+                        if ep_size > 1 {
+                            l * (1.0 / ep_size as f64)
+                        } else {
+                            l
+                        }
                     },
                     &shard,
                 );
@@ -615,7 +616,11 @@ fn main() -> Result<()> {
                 let (mut loss, grads) = value_and_grad(
                     |p: InklingShard| {
                         let l = p.forward_loss(&cfg_tr, ep_size, &ids, true);
-                        if ep_size > 1 { l * (1.0 / ep_size as f64) } else { l }
+                        if ep_size > 1 {
+                            l * (1.0 / ep_size as f64)
+                        } else {
+                            l
+                        }
                     },
                     &shard,
                 );
@@ -649,7 +654,11 @@ fn main() -> Result<()> {
             mesh.clone(),
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
-            move |(mut shard, mut opt, ids): (InklingShard, EfficientAdamW<InklingShard>, Tensor)| {
+            move |(mut shard, mut opt, ids): (
+                InklingShard,
+                EfficientAdamW<InklingShard>,
+                Tensor,
+            )| {
                 let loss_fn = |p: InklingShard| p.forward_loss(&cfg_tr, ep_size, &ids, true);
                 let (loss, grads) = if ep_size > 1 {
                     opt.value_and_grad_hybrid(loss_fn, &shard, &["ep"], |name| {
@@ -897,7 +906,10 @@ fn main() -> Result<()> {
             .collect();
         let warm_out = eff_step.call_sharded(warm_inp)?;
         let loss0 = warm_out[0].2.item_f32()?;
-        assert!(loss0.is_finite(), "non-finite efficient train loss: {loss0}");
+        assert!(
+            loss0.is_finite(),
+            "non-finite efficient train loss: {loss0}"
+        );
         cur_shards = Vec::with_capacity(ep_size);
         cur_opts = Vec::with_capacity(ep_size);
         for (s, o, _) in warm_out {

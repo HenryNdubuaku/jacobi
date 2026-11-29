@@ -66,9 +66,7 @@ impl DistributedConfig {
             return Ok(None);
         }
         let proc_str = std::env::var("JACOBI_PROCESS_ID").map_err(|_| {
-            Error::msg(
-                "JACOBI_PROCESS_ID must be set when JACOBI_NUM_PROCESSES > 1",
-            )
+            Error::msg("JACOBI_PROCESS_ID must be set when JACOBI_NUM_PROCESSES > 1")
         })?;
         let process_id: usize = proc_str.trim().parse().map_err(|_| {
             Error::msg(format!(
@@ -278,9 +276,11 @@ impl KvStoreClient {
             coordinator_addr: cfg.coordinator_addr.clone(),
         };
         // Verify coordinator reachability before entering PJRT_Client_Create.
-        let _ = client.connect_with_retry(Duration::from_secs(60)).map_err(|e| {
-            Error::msg(format!("distributed coordinator handshake failed: {:?}", e))
-        })?;
+        let _ = client
+            .connect_with_retry(Duration::from_secs(60))
+            .map_err(|e| {
+                Error::msg(format!("distributed coordinator handshake failed: {:?}", e))
+            })?;
         Ok(client)
     }
 

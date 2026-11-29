@@ -30,6 +30,7 @@ A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs (C
   <a href="guide/">User guide</a>
   <a href="examples/">Examples</a>
   <a href="api-reference/">API reference</a>
+  <a href="llms.txt">llms.txt</a>
   <a href="https://henryndubuaku.github.io/cognition-compendium/">Learn ML with Jacobi</a>
   <a href="https://henryndubuaku.fyi/">About author</a>
 </div>
@@ -240,7 +241,7 @@ Figure::new().title("Loss").plot(&steps, &losses, None)?
 - [Hugging Face](guide/huggingface.md)<span>Pretrained tokenizers, safetensors, and Datasets.</span>
 - [Export and Serving](guide/export.md)<span>Safetensors, ONNX, StableHLO MLIR, and HTTP serving.</span>
 - [Examples](examples/index.md)<span>Complete MLP, CNN, ViT, Mini GPT, and benchmark walkthroughs.</span>
-- [API Reference](api-reference/index.md)<span>Module index, Rustdoc, and `llms.txt` for coding agents.</span>
+- [API Reference](api-reference/index.md)<span>Module index, Rustdoc, `llms.txt`, and `llms-full.txt` for AI assistants and coding agents.</span>
 </div>
 
 </div>

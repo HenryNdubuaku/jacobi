@@ -48,9 +48,9 @@ replicas = outputs.into_iter().map(|(m, _)| m).collect();
 let trained = unreplicate(&replicas)?;
 ```
 
-## SPMD Sharding (`Mesh`, `NamedSharding`, `shard_map`)
+## SPMD Sharding (`Mesh`, `NamedSharding`, `shard_map`, `all_to_all_axis`)
 
-Define multi-dimensional device grids with `Mesh`, describe tensor layouts with `PartitionSpec` and `NamedSharding`, and run explicit local-shard SPMD computations with `shard_map`. Named-axis collectives (`psum_axis`, `pmean_axis`, `pmax_axis`, `pmin_axis`, `all_gather_axis`, and `axis_index`) operate along any mesh dimension for FSDP, data parallelism, and 2D tensor parallelism.
+Define multi-dimensional device grids with `Mesh`, describe tensor layouts with `PartitionSpec` and `NamedSharding`, and run explicit local-shard SPMD computations with `shard_map`. Named-axis collectives (`psum_axis`, `pmean_axis`, `pmax_axis`, `pmin_axis`, `all_gather_axis`, `all_to_all_axis`, and `axis_index`) operate along any mesh dimension for FSDP, data parallelism, tensor parallelism, and token-sharded expert parallelism.
 
 ```rust
 // 2D data-parallel + tensor-parallel matmul across 4 devices
@@ -74,9 +74,46 @@ let y = tp_dp.call((x_global, w_global))?;
 
 Annotate tensors inside traced functions with `with_sharding_constraint(&t, &named_sharding)` to emit `stablehlo.custom_call @Sharding` hints for XLA GSPMD. Call `barrier()` to synchronize all participating devices.
 
+## Multi-Node Training and Hybrid Expert Parallelism
+
+Initialize multi-node PJRT jobs with `init_distributed(addr, num_processes, process_id)?` (or set `JACOBI_COORDINATOR_ADDR`, `JACOBI_NUM_PROCESSES`, and `JACOBI_PROCESS_ID` in the environment). Query global topology with `num_global_devices()`, `num_processes()`, and `process_index()`.
+
+Use `Mesh::hybrid_dp_ep()` to build a topology-aware 2D `["dp", "ep"]` mesh that keeps high-frequency MoE `all_to_all_axis` communication inside intra-node NVLink while placing data-parallel gradient synchronization across inter-node links. Combine with `nn::moe_swiglu_dispatch_all_to_all` and `EfficientAdamW::value_and_grad_hybrid` to synchronize replicated attention weights across `["ep", "dp"]` and sharded expert weights across `["dp"]` in compressed low-rank space.
+
+```rust
+// Topology-aware 2D mesh (intra-node EP + inter-node DP)
+let mesh = Mesh::hybrid_dp_ep()?;
+let moe_out = nn::moe_swiglu_dispatch_all_to_all(
+    &x_local,
+    &top_idx,
+    &top_weights,
+    &w_gate_local,
+    &w_up_local,
+    &w_down_local,
+    n_experts_total,
+    mesh.axis_size("ep")?,
+    Some("ep"),
+    MoeDispatchConfig::default(),
+);
+
+// Per-leaf hybrid low-rank gradient sync
+let (loss, eff_grads) = opt.value_and_grad_hybrid(
+    |p| p.loss(&tokens_local),
+    &shard,
+    &["ep", "dp"],
+    |name| {
+        if name.starts_with("w_gate") || name.starts_with("w_up") || name.starts_with("w_down") {
+            vec!["dp"]
+        } else {
+            vec!["ep", "dp"]
+        }
+    },
+);
+```
+
 ## Ahead-of-Time Pre-Compilation (`Tensor::spec` and `compile_for`)
 
-Pre-compile a `JitFn` or `ShardMapFn` before real data arrives using zero-allocation `Tensor::spec(&shape, dtype)` placeholders. Subsequent calls with matching shapes and dtypes hit the compiled executable cache immediately.
+Pre-compile a `JitFn` or `ShardMapFn` before real data arrives using zero-allocation `Tensor::spec(&shape, dtype)` placeholders (and `Adam::spec_for`, `AdamW::spec_for`, or `EfficientAdamW::spec_for` for optimizers). Subsequent calls with matching shapes and dtypes hit the compiled executable cache immediately without double-allocating device HBM.
 
 ```rust
 let f = jit(|(x, w): (Tensor, Tensor)| x.matmul(&w).relu());
@@ -88,7 +125,7 @@ let _mlir = f.compile_for(&(
 
 ## FlashAttention and Custom Kernels (`nn::flash_attention`, `ffi_call`)
 
-Use `nn::flash_attention(&q, &k, &v, causal, scale)` for GQA/MQA causal attention and `nn::flash_attention_varlen(&q, &k, &v, &q_lens, &kv_lens, causal, scale)` for padded variable-length batches. On CUDA with `JACOBI_CUDNN_FMHA=1` and `F16`/`BF16` inputs (or directly via `nn::cudnn_fmha_custom_call`), attention lowers to cuDNN's `__cudnn$fmha` custom call.
+Use `nn::flash_attention(&q, &k, &v, causal, scale)` for MHA, GQA, and MQA attention and `nn::flash_attention_varlen(&q, &k, &v, &q_lens, &kv_lens, causal, scale)` for padded variable-length batches. On CUDA with `BF16` or `F16` inputs (`16 <= D <= 256` multiple of 8, `S >= 64`), `nn::flash_attention` automatically dispatches to NVIDIA cuDNN FlashAttention-2/3 (`__cudnn$fmhaSoftmax` forward and `__cudnn$fmhaSoftmaxBackward` backward via `custom_vjp`, falling back cleanly to exact analytical lower-triangular tiled FlashAttention-2 backward for `128 < D <= 256` on Blackwell; set `JACOBI_CUDNN_FMHA=0` to disable). On larger head dims (such as `D = 512`), CPU, Metal, TPU, or `F32`, it runs causal lower-triangular block-tiled FlashAttention with `remat` for `S >= 1024`.
 
 Register custom Rust, C++, CUDA, or PTX kernels directly with the loaded PJRT plugin via `PJRT_FFI_Extension` and invoke them inside `jit` with zero host copies.
 

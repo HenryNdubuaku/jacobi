@@ -55,12 +55,11 @@ struct DeepSeekV4FlashConfig {
     swiglu_limit: f64,
     rms_norm_eps: f64,
     use_fp8_experts: bool,
-    native_fp8_dot: bool,
 }
 
 impl DeepSeekV4FlashConfig {
     /// Exact `deepseek-ai/DeepSeek-V4-Flash` (~284B total parameters, ~13B active per token).
-    fn v4_flash_284b(use_fp8_experts: bool, native_fp8_dot: bool) -> Self {
+    fn v4_flash_284b(use_fp8_experts: bool) -> Self {
         Self {
             vocab_size: 129_280,
             hidden_size: 4096,
@@ -81,12 +80,11 @@ impl DeepSeekV4FlashConfig {
             swiglu_limit: 10.0,
             rms_norm_eps: 1e-6,
             use_fp8_experts,
-            native_fp8_dot,
         }
     }
 
     /// Compact smoke-test configuration preserving mHC, low-rank MQA, and sqrtsoftplus MoE.
-    fn small(use_fp8_experts: bool, native_fp8_dot: bool) -> Self {
+    fn small(use_fp8_experts: bool) -> Self {
         Self {
             vocab_size: 2048,
             hidden_size: 256,
@@ -107,7 +105,6 @@ impl DeepSeekV4FlashConfig {
             swiglu_limit: 10.0,
             rms_norm_eps: 1e-6,
             use_fp8_experts,
-            native_fp8_dot,
         }
     }
 
@@ -164,11 +161,7 @@ struct DeepSeekV4Shard {
 }
 
 fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f64) -> Tensor {
-    let xf = x.to_f32();
-    let last = xf.ndim() - 1;
-    let var = (&xf * &xf).mean_axis(last).unsqueeze(last);
-    let normed = &xf * (var + eps).rsqrt();
-    (&normed * gamma).cast(x.dtype())
+    nn::rms_norm(x, gamma, eps)
 }
 
 /// Sinkhorn-Knopp projection onto the Birkhoff polytope (doubly stochastic `[M, M]` matrix).
@@ -262,10 +255,11 @@ impl DeepSeekV4Shard {
         };
 
         // Initialize mHC logits near identity (`eye * 4.0`) for clean residual signal flow
-        let eye_l = Tensor::eye(cfg.hc_mult)
-            .unsqueeze(0)
-            .broadcast_to(&[l, cfg.hc_mult, cfg.hc_mult])
-            * 4.0;
+        let eye_l =
+            Tensor::eye(cfg.hc_mult)
+                .unsqueeze(0)
+                .broadcast_to(&[l, cfg.hc_mult, cfg.hc_mult])
+                * 4.0;
 
         Self {
             embed_w: (Tensor::randn(&[cfg.vocab_size, h]) * 0.02).to_bf16(),
@@ -279,19 +273,27 @@ impl DeepSeekV4Shard {
             attn_norm_g: Tensor::ones(&[l, h]),
             wq_a: (Tensor::randn(&[l, h, cfg.q_lora_rank]) * scale).cast(exp_dt),
             q_norm_g: Tensor::ones(&[l, cfg.q_lora_rank]),
-            wq_b: (Tensor::randn(&[l, cfg.q_lora_rank, q_out]) * (1.0 / (cfg.q_lora_rank as f64).sqrt())).cast(exp_dt),
+            wq_b: (Tensor::randn(&[l, cfg.q_lora_rank, q_out])
+                * (1.0 / (cfg.q_lora_rank as f64).sqrt()))
+            .cast(exp_dt),
             wk: (Tensor::randn(&[l, h, kv_out]) * scale).cast(exp_dt),
             wv: (Tensor::randn(&[l, h, kv_out]) * scale).cast(exp_dt),
-            wo_a: (Tensor::randn(&[l, q_out, cfg.o_lora_rank]) * (1.0 / (q_out as f64).sqrt())).cast(exp_dt),
-            wo_b: (Tensor::randn(&[l, cfg.o_lora_rank, h]) * (1.0 / (cfg.o_lora_rank as f64).sqrt())).cast(exp_dt),
+            wo_a: (Tensor::randn(&[l, q_out, cfg.o_lora_rank]) * (1.0 / (q_out as f64).sqrt()))
+                .cast(exp_dt),
+            wo_b: (Tensor::randn(&[l, cfg.o_lora_rank, h])
+                * (1.0 / (cfg.o_lora_rank as f64).sqrt()))
+            .cast(exp_dt),
             moe_norm_g: Tensor::ones(&[l, h]),
             shared_gate: (Tensor::randn(&[l, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
             shared_up: (Tensor::randn(&[l, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
-            shared_down: (Tensor::randn(&[l, cfg.moe_intermediate_size, h]) * moe_scale).cast(exp_dt),
+            shared_down: (Tensor::randn(&[l, cfg.moe_intermediate_size, h]) * moe_scale)
+                .cast(exp_dt),
             router_w: (Tensor::randn(&[l, h, cfg.n_routed_experts]) * 0.02).to_bf16(),
-            w_gate: (Tensor::randn(&[l, e_local, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
+            w_gate: (Tensor::randn(&[l, e_local, h, cfg.moe_intermediate_size]) * scale)
+                .cast(exp_dt),
             w_up: (Tensor::randn(&[l, e_local, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
-            w_down: (Tensor::randn(&[l, e_local, cfg.moe_intermediate_size, h]) * moe_scale).cast(exp_dt),
+            w_down: (Tensor::randn(&[l, e_local, cfg.moe_intermediate_size, h]) * moe_scale)
+                .cast(exp_dt),
         }
     }
 
@@ -305,19 +307,7 @@ impl DeepSeekV4Shard {
     ) -> Tensor {
         let shape = streams.shape();
         let (b, t, h) = (shape[0], shape[1], shape[3]);
-        let lin = |inp: &Tensor, w: &Tensor| -> Tensor {
-            if cfg.use_fp8_experts && cfg.native_fp8_dot && w.dtype().is_fp8_or_fp4() {
-                let lim = w.dtype().max_finite();
-                inp.to_f32()
-                    .clamp(-lim, lim)
-                    .cast(w.dtype())
-                    .matmul_in(w, Dtype::BF16)
-            } else if w.dtype().is_fp8_or_fp4() {
-                inp.matmul(&w.to_bf16())
-            } else {
-                inp.matmul(w)
-            }
-        };
+        let lin = |inp: &Tensor, w: &Tensor| -> Tensor { nn::quantized_matmul(inp, w) };
 
         // 1. mHC doubly-stochastic mixing matrix via 20-step Sinkhorn-Knopp
         let hc_logits = self.hc_res_logits.dynamic_slice(layer_idx, 1).squeeze(0);
@@ -382,7 +372,11 @@ impl DeepSeekV4Shard {
         let shared_out = lin(&(s_gate.silu() * s_up), &sd).reshape(&[b, t, h]);
 
         // Router with DeepSeek-V4 `sqrtsoftplus` scoring + normalized top-6 weights * 1.5
-        let rw = self.router_w.dynamic_slice(layer_idx, 1).squeeze(0).to_f32();
+        let rw = self
+            .router_w
+            .dynamic_slice(layer_idx, 1)
+            .squeeze(0)
+            .to_f32();
         let r_scores = (m_in.to_f32().matmul(&rw).clamp(-30.0, 30.0).softplus() + 1e-6).sqrt();
         let (top_vals, top_idx) = r_scores.top_k(cfg.num_experts_per_tok);
         let top_sum = top_vals.sum_axis(1).unsqueeze(1) + 1e-12;
@@ -392,9 +386,7 @@ impl DeepSeekV4Shard {
         let wu_l = self.w_up.dynamic_slice(layer_idx, 1).squeeze(0);
         let wd_l = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0);
 
-        let moe_cfg = MoeDispatchConfig::default()
-            .swiglu_clamp(cfg.swiglu_limit)
-            .native_fp8_dot(cfg.use_fp8_experts && cfg.native_fp8_dot);
+        let moe_cfg = MoeDispatchConfig::default().swiglu_clamp(cfg.swiglu_limit);
         let routed_out = moe_swiglu_dispatch_all_to_all(
             &m_in,
             &top_idx,
@@ -521,12 +513,10 @@ fn main() -> Result<()> {
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(if small { 1e-4 } else { 1e-5 });
 
-    let bname = backend_name()?;
-    let native_fp8_dot = matches!(bname.as_str(), "cuda" | "tpu");
     let mut cfg = if small {
-        DeepSeekV4FlashConfig::small(args.iter().any(|a| a == "--fp8"), native_fp8_dot)
+        DeepSeekV4FlashConfig::small(args.iter().any(|a| a == "--fp8"))
     } else {
-        DeepSeekV4FlashConfig::v4_flash_284b(use_fp8, native_fp8_dot)
+        DeepSeekV4FlashConfig::v4_flash_284b(use_fp8)
     };
     if let Some(layers) = args
         .windows(2)
@@ -587,7 +577,11 @@ fn main() -> Result<()> {
             "DeepSeek-V4-Flash ({}, {} layers, {}) on {} x {} ({})",
             if small { "small" } else { "284B-spec" },
             cfg.num_hidden_layers,
-            if cfg.use_fp8_experts { "FP8 experts + BF16 dense" } else { "BF16" },
+            if cfg.use_fp8_experts {
+                "FP8 experts + BF16 dense"
+            } else {
+                "BF16"
+            },
             total_devs,
             backend_name()?,
             topo
@@ -655,7 +649,11 @@ fn main() -> Result<()> {
                 let (mut loss, g) = value_and_grad(
                     |s: DeepSeekV4Shard| {
                         let l = s.forward_loss(&cfg_tr, ep_size, &ids, true);
-                        if ep_size > 1 { l * (1.0 / ep_size as f64) } else { l }
+                        if ep_size > 1 {
+                            l * (1.0 / ep_size as f64)
+                        } else {
+                            l
+                        }
                     },
                     &shard,
                 );
@@ -690,15 +688,15 @@ fn main() -> Result<()> {
             mesh.clone(),
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
-            move |(mut shard, mut opt, ids): (
-                DeepSeekV4Shard,
-                AdamW<DeepSeekV4Shard>,
-                Tensor,
-            )| {
+            move |(mut shard, mut opt, ids): (DeepSeekV4Shard, AdamW<DeepSeekV4Shard>, Tensor)| {
                 let (mut loss, g) = value_and_grad(
                     |s: DeepSeekV4Shard| {
                         let l = s.forward_loss(&cfg_tr, ep_size, &ids, true);
-                        if ep_size > 1 { l * (1.0 / ep_size as f64) } else { l }
+                        if ep_size > 1 {
+                            l * (1.0 / ep_size as f64)
+                        } else {
+                            l
+                        }
                     },
                     &shard,
                 );
@@ -855,12 +853,8 @@ fn main() -> Result<()> {
         } else {
             shards.as_ref().unwrap().clone()
         };
-        let warm_tr = train_fn.call_sharded(
-            tr_shards
-                .into_iter()
-                .zip(rep_ids.iter().cloned())
-                .collect(),
-        )?;
+        let warm_tr =
+            train_fn.call_sharded(tr_shards.into_iter().zip(rep_ids.iter().cloned()).collect())?;
         let loss0 = warm_tr[0].1.item_f32()?;
         assert!(loss0.is_finite(), "non-finite train loss: {loss0}");
         tr_shards = warm_tr.into_iter().map(|(s, _)| s).collect();
@@ -868,10 +862,8 @@ fn main() -> Result<()> {
         let mut tr_times = Vec::with_capacity(runs);
         let mut last_loss = loss0;
         for _ in 0..runs {
-            let inp: Vec<(DeepSeekV4Shard, Tensor)> = tr_shards
-                .into_iter()
-                .zip(rep_ids.iter().cloned())
-                .collect();
+            let inp: Vec<(DeepSeekV4Shard, Tensor)> =
+                tr_shards.into_iter().zip(rep_ids.iter().cloned()).collect();
             barrier()?;
             let t0 = Instant::now();
             let out = train_fn.call_sharded(inp)?;
@@ -988,7 +980,10 @@ fn main() -> Result<()> {
             .collect();
         let warm_out = eff_fn.call_sharded(warm_inp)?;
         let loss0 = warm_out[0].2.item_f32()?;
-        assert!(loss0.is_finite(), "non-finite efficient train loss: {loss0}");
+        assert!(
+            loss0.is_finite(),
+            "non-finite efficient train loss: {loss0}"
+        );
         cur_shards = Vec::with_capacity(local_shards);
         cur_opts = Vec::with_capacity(local_shards);
         for (s, o, _) in warm_out {

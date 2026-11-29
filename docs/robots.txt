@@ -1,0 +1,51 @@
+# Allow all search engines and AI/LLM crawlers full access to Jacobi documentation
+# Machine-readable LLM indexes:
+#   https://henryndubuaku.github.io/jacobi/llms.txt
+#   https://henryndubuaku.github.io/jacobi/llms-full.txt
+
+User-agent: *
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-Web
+Allow: /
+
+User-agent: anthropic-ai
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: Googlebot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Applebot-Extended
+Allow: /
+
+User-agent: xAI-Bot
+Allow: /
+
+User-agent: Grok
+Allow: /
+
+User-agent: Meta-ExternalAgent
+Allow: /
+
+User-agent: CCBot
+Allow: /
+
+Sitemap: https://henryndubuaku.github.io/jacobi/sitemap.xml

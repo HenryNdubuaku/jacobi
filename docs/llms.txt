@@ -2,7 +2,7 @@
 
 > A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs. Zero C++ build tools, `protoc`, or `libclang` required.
 
-Use this file as the exact ground truth when writing Rust code with `jacobi` (v0.1.0, Rust edition 2024). Never invent PyTorch, Burn, or Candle method names that do not appear below.
+Use this file as the exact ground truth when writing Rust code with `jacobi` (v0.1.0, Rust edition 2024). For full runnable multi-GPU, FP8, MoE, Hugging Face, and export recipes in a single file, fetch [llms-full.txt](https://henryndubuaku.github.io/jacobi/llms-full.txt). Never invent PyTorch, Burn, or Candle method names that do not appear below.
 
 ## 1. Cargo Setup and Prelude
 
@@ -13,19 +13,17 @@ jacobi = "0.1"
 # jacobi = { version = "0.1", default-features = false }
 ```
 
-Always start files with:
-
-```rust
-use jacobi::prelude::*;
-```
+Always start files with `use jacobi::prelude::*;`.
 
 `jacobi::prelude` exports:
-`Error`, `Result`, `Dtype`, `Precision`, `with_autocast`, `with_precision`, `set_default_precision`, `Module`, `#[module]`, `Tensor`, `einsum`, `einsum_in`, `SentencePiece`,
-`nn` (`Linear`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`, `BatchNorm2d`, `BatchNormStats`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `RoPE`, `MultiheadAttention`, `KvCache`),
-`optim` (`Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema`),
+`Error`, `Result`, `Dtype`, `Precision`, `with_autocast`, `with_precision`, `set_default_precision`, `sync`, `debug_print`, `set_debug_nans`, `debug_nans_enabled`, `with_debug_nans`, `with_debug_print_capture`, `Module`, `#[module]`, `Unravel`, `ravel_module`, `Tensor`, `einsum`, `einsum_in`, `SentencePiece`, `WeightLoader`, `HfExporter`, `DlPackCapsule`, `to_dlpack`, `from_dlpack`, `custom_call`, `ffi_call`, `ffi_call_one`, `ffi_call_with_vjp`, `register_ffi_handler`,
+`nn` (`Linear`, `LoraLinear`, `Sequential`, `Layer`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`, `BatchNorm2d`, `BatchNormStats`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `RoPE`, `MultiheadAttention`, `KvCache`, `MoeDispatchConfig`, `moe_swiglu_dispatch`, `moe_swiglu_dispatch_local`, `moe_swiglu_dispatch_all_to_all`, `chunked_lm_head_loss`, `chunked_cross_entropy`),
+`optim` (`Sgd`, `Adam`, `AdamW`, `EfficientAdamW`, `RMSprop`, `Muon`, `Ema`),
 `manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`, `bernoulli`, `truncated_normal`, `kaiming_normal`, `kaiming_uniform`, `sample_top_k`, `sample_top_p`,
-`Backend`, `HostTensor`, `Prefetcher`, `Dataset`, `DataLoader`, `use_backend`, `backend_name`,
-`jit`, `jit_autocast`, `eval`, `eval_shape`, `TensorSpec`, `ravel_module`, `Unravel`, `checkpoint`, `remat`, `custom_vjp`, `grad`, `value_and_grad`, `jvp`, `jacfwd`, `hvp`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `cond`, `switch`, `JitFn`, `PendingCall`,
+`Backend`, `DeviceInfo`, `HostTensor`, `MemoryStats`, `Prefetcher`, `Dataset`, `DataLoader`, `use_backend`, `backend_name`, `devices`, `num_devices`, `num_global_devices`, `num_processes`, `process_index`, `init_distributed`, `memory_stats`, `memory_stats_on`, `all_memory_stats`,
+`jit`, `jit_autocast`, `jit_on`, `eval`, `eval_shape`, `TensorSpec`, `JitFn`, `PendingCall`, `checkpoint`, `remat`, `custom_vjp`, `grad`, `value_and_grad`, `efficient_grad`, `efficient_grad_with`, `value_and_efficient_grad`, `value_and_efficient_grad_with`, `value_and_efficient_grad_warm`, `EfficientGrad`, `EfficientGradConfig`, `FactoredTensor`, `jvp`, `jacfwd`, `hvp`, `hessian`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `cond`, `switch`,
+`pmap`, `pmap_on`, `PmapFn`, `replicate`, `replicate_n`, `unreplicate`, `shard_batch`, `shard_batch_n`, `gather_shards`, `psum`, `pmean`, `pmax`, `pmin`, `all_gather`, `replica_id`,
+`Mesh`, `PartitionSpec`, `NamedSharding`, `ShardMapFn`, `shard_map`, `shard_map_on`, `with_sharding_constraint`, `axis_index`, `psum_axis`, `pmean_axis`, `pmax_axis`, `pmin_axis`, `all_gather_axis`, `all_to_all_axis`, `barrier`, `barrier_on`,
 and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ## 2. Hard Rules (Avoid PyTorch / Burn / Candle Hallucinations)
@@ -35,12 +33,13 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 3. `jit` takes ONE argument implementing `Module` (pass tuples like `jit(move |(mut m, mut o): (Net, AdamW<Net>)| { ... (m, o, loss) })`) and runs with `.call((model, opt))?` or `.call_async(...)?.wait()?`.
 4. `Tensor` ops return `Tensor` and never panic mid-expression. Errors propagate lazily and return `Result` at `.item()?`, `.item_f64()?`, `.to_vec_f32()?`, `.to_vec_f64()?`, `.to_host()?`, `.check()?`, or `jit.call(...)?`.
 5. Scalar operators take `f64` (`&x * 2.0 + 1.0`). Use `t.powf(2.0)` for scalar exponents and `t.pow(&other)` for tensor exponents.
-6. Slicing and indexing methods are `t.index(-1)` (static axis-0 row), `t.slice_axis(axis, start, end)` (NOT `.slice(...)`), `t.dynamic_slice(&start, size)`, `t.take(&ids)`, `t.gather(axis, &indices)`, and `t.scatter_add(axis, &indices, &updates)`.
+6. Slicing and indexing methods are `t.index(-1)` (static axis-0 row), `t.slice_axis(axis, start, end)` (NOT `.slice(...)`), `t.dynamic_slice(&start, size)`, `t.dynamic_update_slice_axis(&upd, axis, &start)`, `t.take(&ids)`, `t.gather(axis, &indices)`, and `t.scatter_add(axis, &indices, &updates)`.
 7. Convolutions (`Conv1d`, `Conv2d`, `Conv3d`) use channels-last layout (`[B, L, C]`, `[B, H, W, C]`, `[B, D, H, W, C]`) and PyTorch constructor order (`Conv2d::new(in_ch, out_ch, kernel)`).
 8. RNG is implicit on device (`manual_seed(42)`, `Tensor::rand`, `Tensor::randn`, `Tensor::randint`, `Tensor::randperm`, `nn::dropout`, `logits.sample()`). Do NOT thread manual PRNG keys unless explicitly using `jacobi::rng::Key`.
-9. `for_loop` and `scan` inside `grad(...)` use compiled reverse-mode `stablehlo.while` loops without unrolling (`O(1)` compiled graph size, recomputing per-step activations with an `O(steps * state)` carried-state tape).
-10. `BatchNorm2d` is functional. Inside `grad`, use `forward_train` (returns `(Tensor, BatchNormStats)`) or `forward(&x, true)` and update stats via `apply_stats(stats)`. When `&mut self` is available, `forward_mut(&mut self, &x, training)` updates stats in place.
-11. `io::serve::serve_mlir(path, port: u16)` binds `127.0.0.1` by default (use `serve_mlir_on(path, host, port)` or `JACOBI_SERVE_HOST` to bind another interface).
+9. `for_loop` and `scan` inside `grad(...)` use compiled reverse-mode `stablehlo.while` loops without unrolling (`O(1)` compiled graph size, `O(1)` in-place scatter-add for stacked layer weights, and automatic scaled `F8E5M2` outer gradient accumulation for large FP8 weights).
+10. `nn::flash_attention` automatically uses NVIDIA cuDNN FlashAttention-2/3 on CUDA (`BF16`/`F16`, `16 <= D <= 256`, `S >= 64`) with analytical tiled FlashAttention-2 backward on Blackwell for `128 < D <= 256` and causal block-tiled FlashAttention for `D > 256` or non-CUDA backends.
+11. `BatchNorm2d` is functional. Inside `grad`, use `forward_train` (returns `(Tensor, BatchNormStats)`) or `forward(&x, true)` and update stats via `apply_stats(stats)`. When `&mut self` is available, `forward_mut(&mut self, &x, training)` updates stats in place.
+12. `io::serve::serve_mlir(path, port: u16)` binds `127.0.0.1` by default (use `serve_mlir_on(path, host, port)` or `JACOBI_SERVE_HOST` to bind another interface).
 
 ## 3. Dtypes (`Dtype`)
 
@@ -49,186 +48,77 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 ## 4. Tensor API (`jacobi::Tensor`)
 
 ### Constructors
-- `Tensor::from_f32(data: &[f32], shape: &[usize]) -> Tensor`
-- `Tensor::from_f64(data: &[f64], shape: &[usize]) -> Tensor`
-- `Tensor::from_i8(data: &[i8], shape: &[usize]) -> Tensor`, `Tensor::from_i16(data: &[i16], shape: &[usize]) -> Tensor`, `Tensor::from_u8(data: &[u8], shape: &[usize]) -> Tensor`
-- `Tensor::from_i32(data: &[i32], shape: &[usize]) -> Tensor`
-- `Tensor::from_i64(data: &[i64], shape: &[usize]) -> Tensor`
-- `Tensor::from_bool(data: &[bool], shape: &[usize]) -> Tensor`
-- `Tensor::from_host(host: &HostTensor) -> Tensor`
-- `Tensor::from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Tensor>`
-- `Tensor::scalar(v: f64) -> Tensor`, `Tensor::scalar_f32(v: f32)`, `Tensor::scalar_f64(v: f64)`, `Tensor::scalar_i32(v: i32)`, `Tensor::scalar_i64(v: i64)`
+- `Tensor::from_f32(data: &[f32], shape: &[usize]) -> Tensor`, `Tensor::from_f64(data: &[f64], shape: &[usize])`
+- `Tensor::from_i8`, `Tensor::from_i16`, `Tensor::from_u8`, `Tensor::from_i32`, `Tensor::from_i64`, `Tensor::from_bool`
+- `Tensor::from_host(host: &HostTensor)`, `Tensor::from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Tensor>`
+- `Tensor::spec(shape: &[usize], dtype: Dtype)` (zero-allocation AOT placeholder)
+- `Tensor::scalar(v: f64)`, `Tensor::scalar_f32`, `Tensor::scalar_f64`, `Tensor::scalar_i32`, `Tensor::scalar_i64`
 - `Tensor::zeros(shape)`, `Tensor::ones(shape)`, `Tensor::full(shape, val: f64, dtype)`, `t.zeros_like()`, `t.ones_like()`, `t.full_like(val: f64)`
 - `Tensor::arange(start: f64, stop: f64, step: f64)`, `Tensor::linspace(start: f64, stop: f64, steps: usize)`, `Tensor::eye(n)`, `Tensor::meshgrid(&x, &y) -> (xx, yy)`
 
 ### Implicit RNG
 - `manual_seed(seed: u64)` / `set_seed(seed: u64)`
-- `Tensor::rand(shape)`, `Tensor::rand_uniform(shape, lo: f32, hi: f32)`, `Tensor::randn(shape)`
-- `Tensor::randint(low: i64, high: i64, shape)` (`i32` in `[low, high)`), `Tensor::randperm(n)`
+- `Tensor::rand(shape)`, `Tensor::rand_uniform(shape, lo: f32, hi: f32)`, `Tensor::randn(shape)`, `Tensor::randint(low: i64, high: i64, shape)`, `Tensor::randperm(n)`
 - `bernoulli(p, shape)`, `truncated_normal(shape, lo, hi)`, `kaiming_normal(shape)`, `kaiming_uniform(shape)`
-- `t.sample()`, `t.sample_temperature(temp)`, `t.sample_top_k(k, temp)`, `t.sample_top_p(p, temp)` (also `nn::sample_top_k`, `nn::sample_top_p`)
+- `t.sample()`, `t.sample_temperature(temp)`, `t.sample_top_k(k, temp)`, `t.sample_top_p(p, temp)`
 
 ### Metadata, Host Reads, and Casts
-- `shape() -> Vec<usize>`, `ndim() -> usize`, `numel() -> usize`, `dtype() -> Dtype`
+- `shape() -> Vec<usize>`, `ndim() -> usize`, `numel() -> usize`, `dtype() -> Dtype`, `device_index()`, `to_device(idx)`, `eval() -> Result<()>`
 - `check() -> Result<()>`, `detach() -> Tensor`
-- `item() -> Result<f32>`, `item_f64() -> Result<f64>`, `item_i32() -> Result<i32>`, `item_i64() -> Result<i64>`, `item_bool() -> Result<bool>`, `to_vec_f32() -> Result<Vec<f32>>`, `to_vec_f64() -> Result<Vec<f64>>`, `to_vec_i32() -> Result<Vec<i32>>`, `to_vec_i64() -> Result<Vec<i64>>`, `to_host() -> Result<HostTensor>`, `to_raw_bytes() -> Result<Vec<u8>>`
+- `item() -> Result<f32>`, `item_f64`, `item_i32`, `item_i64`, `item_bool`, `to_vec_f32`, `to_vec_f64`, `to_vec_i32`, `to_vec_i64`, `to_host`, `to_raw_bytes`
 - `cast(dtype)` / `to_dtype(dtype)`, `to_f32()`, `to_f64()`, `to_bf16()`, `to_f16()`, `to_fp8_e4m3()`, `to_fp8_e5m2()`, `to_fp4()`, `to_i8()`, `to_i16()`, `to_i32()`, `to_i64()`, `to_u8()`, `to_u32()`
 
-### Elementwise, Activations, Comparisons, and Reductions
-- Binary: `add`, `sub`, `mul`, `div`, `pow(&Tensor)`, `powf(f64)`, `atan2(&Tensor)`, `logaddexp(&Tensor)`, `maximum`, `minimum`, `max_scalar(f64)`, `min_scalar(f64)`, `clamp(lo, hi)`, `modulo`
+### Elementwise, Linear Algebra, Shapes, Indexing, and Vision
+- Binary: `add`, `sub`, `mul`, `div`, `pow(&Tensor)`, `powf(f64)`, `atan2`, `logaddexp`, `maximum`, `minimum`, `max_scalar`, `min_scalar`, `clamp(lo, hi)`, `modulo`
 - Unary: `neg`, `abs`, `exp`, `expm1`, `log`, `log2`, `log10`, `log1p`, `erf`, `sqrt`, `rsqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `sigmoid`, `log_sigmoid`, `relu`, `leaky_relu(slope)`, `elu(alpha)`, `softplus`, `mish`, `gelu`, `gelu_exact`, `silu`, `floor`, `ceil`, `round`, `sign`
-- Comparisons: `eq_tensor`, `ne_tensor`, `lt`, `le`, `gt`, `ge`, `eq_scalar`, `ne_scalar`, `lt_scalar`, `le_scalar`, `gt_scalar`, `ge_scalar`, `allclose(&other, rtol, atol) -> Result<bool>`
-- Conditional and predicates: `Tensor::where_select(cond, on_true, on_false)`, `cond.where_scalars(on_true: f64, on_false: f64)`, `masked_fill(&mask, value)`, `logical_and`, `logical_or`, `logical_xor`, `logical_not`, `is_nan()`, `is_inf()`, `is_finite()`
-- Reductions: `sum()`, `sum_axis(ax)`, `sum_axes(&[ax])`, `mean()`, `mean_axis(ax)`, `mean_axes(&[ax])`, `max()`, `max_axis(ax)`, `min()`, `min_axis(ax)`, `prod()`, `prod_axis(ax)`, `prod_axes(&[ax])`, `all()`, `all_axis(ax)`, `any()`, `any_axis(ax)`, `var()`, `var_axis(ax)`, `std()`, `std_axis(ax)`, `norm()`, `norm_axis(ax)`, `logsumexp()`, `logsumexp_axis(ax)`, `softmax()`, `softmax_axis(ax)`, `log_softmax()`, `log_softmax_axis(ax)`
-
-### Linear Algebra, Shapes, Indexing, and Vision
-- `a.matmul(&b)`, `a.matmul_in(&b, out_dtype: Dtype)`, `a.dot(&b)`, `a.outer(&b)`, `a.cross(&b)`, `a.kron(&b)`, `a.trace()`, `einsum(subscripts: &str, operands: &[&Tensor])`, `einsum_in(subscripts: &str, operands: &[&Tensor], out_dtype: Dtype)` (also `Tensor::einsum`, `Tensor::einsum_in`)
-- `a.cholesky()`, `a.triangular_solve(&b, lower, transpose_a)`, `l.cholesky_solve(&b)`, `a.solve(&b)`, `a.inv()`, `a.pinv()`, `a.matrix_rank() -> Result<usize>`, `a.qr() -> (q, r)`, `a.det()`, `a.eigh() -> (w, v)`, `a.svd() -> (u, s, vt)`
-- `x.rfft() -> (re, im)`, `Tensor::irfft(&re, &im, n)`, `Tensor::fft(&re, &im) -> (re, im)`, `Tensor::ifft(&re, &im) -> (re, im)`
-- `reshape(&[...])`, `flatten()`, `unsqueeze(ax)`, `squeeze(ax)`, `broadcast_to(&[...])`, `transpose()`, `permute(&[...])`, `reverse(&[...])`, `triu(diag)`, `tril(diag)`, `diag()`, `chunk(n, ax)`, `split(&sizes, ax)`, `repeat(&[...])`, `repeat_interleave(repeats, ax)`, `roll(shift, ax)`
-- `pad(&[(lo, hi), ...], pad_value: f64)`, `Tensor::concat(&[&a, &b], axis)`, `Tensor::stack(&[&a, &b], axis)`
-- `slice_axis(axis, start, end)`, `dynamic_slice(&start, size)`, `dynamic_update_slice(&update, &[&s0, ...])`, `dynamic_update_slice_axis(&update, axis, &start)`
-- `take(&indices)`, `index(idx: isize)`, `gather(axis, &indices)`, `scatter_add(axis, &indices, &updates)`, `scatter_set(axis, &indices, &updates)`, `segment_sum(&segment_ids, num_segments)`
-- `sort()`, `sort_axis(axis)`, `argsort()`, `argsort_axis(axis)`, `top_k(k) -> (values, indices)`, `top_k_axis(k, axis)`, `argmax()`, `argmax_axis(axis)`, `argmin()`, `argmin_axis(axis)`, `searchsorted(&values, right)`, `unique(size, fill_value)`, `one_hot(depth)`, `bincount(bins)`, `cumsum()`, `cumsum_axis(axis)`, `cumprod()`, `cumprod_axis(axis)`, `cumlogsumexp()`, `cumlogsumexp_axis(axis)`
-- `conv1d(&k, stride, pad)`, `conv1d_grouped(&k, stride, pad, groups)`, `conv_transpose1d(&k, stride, pad, output_pad)`
-- `conv2d(&k, [sh, sw], [(ph0, ph1), (pw0, pw1)])`, `conv2d_grouped(&k, stride, pad, groups)`, `conv_transpose2d(&k, stride, pad, output_pad)`
-- `conv3d(&k, [sd, sh, sw], pad)`, `conv3d_grouped(&k, stride, pad, groups)`
-- `max_pool1d(k, s, pad)`, `avg_pool1d(k, s, pad)`, `max_pool2d([kh, kw], [sh, sw], pad)`, `avg_pool2d([kh, kw], [sh, sw], pad)`, `adaptive_avg_pool2d(h, w)`, `upsample_nearest(h, w)`, `resize_bilinear(h, w)`, `crop(top, left, h, w)`
+- Comparisons and predicates: `eq_tensor`, `ne_tensor`, `lt`, `le`, `gt`, `ge`, `eq_scalar`, `ne_scalar`, `lt_scalar`, `le_scalar`, `gt_scalar`, `ge_scalar`, `allclose(&other, rtol, atol)`, `Tensor::where_select(cond, on_true, on_false)`, `cond.where_scalars(on_true, on_false)`, `masked_fill(&mask, value)`, `logical_and`, `logical_or`, `logical_xor`, `logical_not`, `is_nan()`, `is_inf()`, `is_finite()`
+- Reductions: `sum`, `sum_axis`, `sum_axes`, `mean`, `mean_axis`, `mean_axes`, `max`, `max_axis`, `min`, `min_axis`, `prod`, `prod_axis`, `prod_axes`, `all`, `all_axis`, `any`, `any_axis`, `var`, `var_axis`, `std`, `std_axis`, `norm`, `norm_axis`, `logsumexp`, `logsumexp_axis`, `softmax`, `softmax_axis`, `log_softmax`, `log_softmax_axis`
+- Linear algebra and FFT: `matmul`, `matmul_in(&b, out_dtype)`, `dot`, `outer`, `cross`, `kron`, `trace`, `einsum(spec, &[...])`, `einsum_in(spec, &[...], out_dtype)`, `cholesky`, `triangular_solve`, `cholesky_solve`, `solve`, `inv`, `pinv`, `matrix_rank`, `qr`, `det`, `eigh`, `svd`, `rfft`, `Tensor::irfft`, `Tensor::fft`, `Tensor::ifft`
+- Shapes and indexing: `reshape`, `flatten`, `unsqueeze`, `squeeze`, `broadcast_to`, `transpose`, `permute`, `reverse`, `triu`, `tril`, `diag`, `chunk`, `split`, `repeat`, `repeat_interleave`, `roll`, `pad`, `Tensor::concat`, `Tensor::stack`, `slice_axis`, `dynamic_slice`, `dynamic_update_slice`, `dynamic_update_slice_axis`, `take`, `index`, `gather`, `scatter_add`, `scatter_set`, `segment_sum`, `sort`, `sort_axis`, `argsort`, `argsort_axis`, `top_k`, `top_k_axis`, `argmax`, `argmax_axis`, `argmin`, `argmin_axis`, `searchsorted`, `unique`, `one_hot`, `bincount`, `cumsum`, `cumsum_axis`, `cumprod`, `cumprod_axis`, `cumlogsumexp`, `cumlogsumexp_axis`
+- Vision: `conv1d`, `conv1d_grouped`, `conv_transpose1d`, `conv2d`, `conv2d_grouped`, `conv_transpose2d`, `conv3d`, `conv3d_grouped`, `max_pool1d`, `avg_pool1d`, `max_pool2d`, `avg_pool2d`, `adaptive_avg_pool2d`, `upsample_nearest`, `resize_bilinear`, `crop`
 
 ## 5. Transforms (`jacobi::transform`)
 
-- `jit(func) -> JitFn<I, O, F>` (`.donate(false)`, `.autocast(Dtype::BF16)`, `.compile_for(&spec_example)?`, `.call(input)?`, `.call_async(input)?`, `.mlir(&example)?`)
-- `jit_autocast(dtype: Dtype, func) -> JitFn<I, O, F>`, `jit_on(&engine, func)`
-- `PendingCall<O>` (`.is_ready() -> Result<bool>`, `.wait(self) -> Result<O>`)
-- `eval(f) -> Result<O>`, `eval_shape(&input, f) -> Result<Vec<TensorSpec>>`, `with_autocast(dtype: Dtype, f) -> R`
-- `grad(f, &params) -> P`, `value_and_grad(f, &params) -> (Tensor, P)`, `jvp(f, &primals, &tangents) -> (O, O)`, `hvp(f, &primals, &tangents) -> P`, `hessian(f, &x) -> Tensor`, `jacfwd(f, &x) -> Tensor`, `checkpoint(f, &input) -> O` / `remat(f, &input) -> O`, `custom_vjp(&input, fwd, bwd) -> O`, `jacobian(f, &x) -> Tensor`, `vmap(f, &inputs) -> O`
-- `for_loop(steps, init, |step, state| ...) -> S`
-- `scan(&xs, init, |carry, x_t| (next_carry, y_t)) -> (S, Y)`
-- `while_loop(init, |state| cond, |state| next_state) -> S`
-- `cond(&pred, &operand, |x| on_true, |x| on_false) -> O` (`stablehlo.if`, differentiable, `vmap`-safe)
-- `switch(&index, &operand, &[&b0, &b1, ...]) -> O` (`stablehlo.case`, differentiable)
-- Multi-device `pmap(func) -> PmapFn<I, O, F>` (`.num_devices(n)`, `.donate(bool)`, `.autocast(dt)`, `.call(per_device_inputs: Vec<I>)?`, `.mlir(&example)?`), `pmap_on(&engine, func)`, `devices()`, `num_devices()`, `Tensor::device_index()`, `Tensor::to_device(idx)`, `Tensor::spec(&shape, dtype)`, `replicate(&m)`, `replicate_n(&m, n)`, `unreplicate(&replicas)`, `shard_batch(&x)`, `shard_batch_n(&x, n)`, `gather_shards(&shards)`, collectives `psum(&x)`, `pmean(&x)`, `pmax(&x)`, `pmin(&x)`, `all_gather(&t, axis)`, `replica_id()`
-- SPMD sharding: `Mesh::new(&["dp", "tp"], &[2, 2])` / `Mesh::data_parallel("dp")`, `PartitionSpec::new(&[Some("dp"), None])` / `by_axis("dp")` / `replicated()`, `NamedSharding::new(mesh, spec)` (`.shard_tensor`, `.gather_tensor`, `.mhlo_sharding`), `with_sharding_constraint(&t, &sharding)`, `shard_map(mesh, in_specs, out_specs, f)` (`.call(global)?`, `.call_sharded(per_dev)?`, `.compile_for(&spec)?`), `axis_index("dp")`, `psum_axis(&x, "dp")`, `pmean_axis(&x, "dp")`, `pmax_axis`, `pmin_axis`, `all_gather_axis(&t, dim, "fsdp")`, `barrier()`
+- Compilation: `jit(f)` (`.donate(bool)`, `.autocast(dt)`, `.compile_for(&spec)?`, `.call(inp)?`, `.call_async(inp)?`, `.mlir(&ex)?`), `jit_autocast(dt, f)`, `jit_on(&eng, f)`, `PendingCall<O>`, `eval(f)`, `eval_shape(&inp, f)`, `with_autocast(dt, f)`
+- Autodiff: `grad(f, &p)`, `value_and_grad(f, &p)`, `efficient_grad(f, &p, rank)`, `efficient_grad_with(f, &p, cfg)`, `value_and_efficient_grad(f, &p, rank)`, `value_and_efficient_grad_with`, `value_and_efficient_grad_warm`, `jvp`, `jacfwd`, `hvp`, `hessian`, `jacobian`, `checkpoint` / `remat`, `custom_vjp`, `vmap`
+- Control flow: `for_loop(steps, init, |step, st| ...)`, `scan(&xs, init, |carry, x_t| (next, y))`, `while_loop(init, cond, body)`, `cond(&pred, &op, on_true, on_false)`, `switch(&idx, &op, &[...])`
+- Multi-device and SPMD: `pmap`, `pmap_on`, `replicate`, `replicate_n`, `unreplicate`, `shard_batch`, `shard_batch_n`, `gather_shards`, `psum`, `pmean`, `pmax`, `pmin`, `all_gather`, `replica_id`, `Mesh::new` / `Mesh::data_parallel` / `Mesh::hybrid_dp_ep`, `PartitionSpec`, `NamedSharding`, `with_sharding_constraint`, `shard_map` (`.call`, `.call_sharded`, `.compile_for`), `shard_map_on`, `axis_index`, `psum_axis`, `pmean_axis`, `pmax_axis`, `pmin_axis`, `all_gather_axis`, `all_to_all_axis(&t, axis_name, split_dim, concat_dim)`, `barrier`, `barrier_on`
 
-## 6. Modules, Layers (`jacobi::nn`), and Optimizers (`jacobi::optim`)
+## 6. Layers (`jacobi::nn`) and Optimizers (`jacobi::optim`)
 
-### `Module` methods
-- `model.num_params() -> usize`
-- `model.save(path) -> Result<()>`, `model.load(path) -> Result<Self>` (memory-mapped `.safetensors`)
-- `model.export(&sample_in, |m, x| m.forward(&x), path) -> Result<()>` (StableHLO `.mlir`)
-- `model.export_onnx(&sample_in, |m, x| m.forward(&x), path) -> Result<()>` (ONNX IR v9, Opset 18)
-- `model.to_bf16()`, `model.to_f16()`, `model.to_f32()`, `model.to_dtype(dtype)`
-- Tree utilities: `leaves(&m)`, `named_leaves(&m)`, `unflatten(&template, &leaves)`, `module_map(&m, f)`, `module_zip_map(&a, &b, f)`, `ravel_module(&m) -> (Tensor, Unravel<M>)`
+### Layers (`jacobi::nn`)
+- `Linear::new(in_f, out_f)`, `LoraLinear::from_linear(lin, rank, alpha)` (`.merge()`), `Sequential::new().add(...).add_fn(...).add_residual(...)`, `Embedding::new(vocab, dim)`, `LayerNorm::new(dim)`, `RmsNorm::new(dim)`, `GroupNorm::new(groups, ch)`, `BatchNorm2d::new(ch)`, `Dropout::new(p)`
+- `Conv1d`, `Conv2d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`
+- `RoPE::new(head_dim, max_seq)` / `RoPE::with_base(head_dim, max_seq, base)` (symbolic O(1) MLIR)
+- `KvCache::new(b, kv_h, max_seq, d)` / `with_dtype(...)` (`.append`, `.update_dynamic`, `.reset`)
+- `MultiheadAttention::new(dim, heads)` / `MultiheadAttention::gqa(dim, heads, kv_heads)`
 
-### Built-in Layers (`jacobi::nn`)
-- `Linear::new(in_features, out_features)` -> `.forward(&x)` (fields `w`, `b`)
-- `LoraLinear::from_linear(linear, rank, alpha)` -> `.forward(&x)`, `.merge() -> Linear` (exposes only `a`, `b` as trainable `Module` leaves so `base_w`/`base_b` stay frozen with zero optimizer state)
-- `Sequential::new().add(layer).add_fn(|x| x.gelu()).add_residual(block)` (implements `Module` + `Layer`, `.push`, `.push_fn`, `.push_residual`, `.forward(&x)`)
-- `Embedding::new(num_embeddings, embedding_dim)` -> `.forward(&ids)` (field `w`)
-- `LayerNorm::new(dim).eps(1e-5)` -> `.forward(&x)` (fields `gain`, `bias`, `eps`)
-- `RmsNorm::new(dim).eps(1e-5)` -> `.forward(&x)` (fields `gain`, `eps`)
-- `Conv1d::new(in_ch, out_ch, k)`, `Conv1d::grouped(in_ch, out_ch, k, groups)`, `Conv1d::depthwise(ch, k)`, `.stride(s)`, `.padding(p)` -> `.forward(&x)`
-- `Conv2d::new(in_ch, out_ch, k)`, `Conv2d::new_2d(in_ch, out_ch, [kh, kw])`, `Conv2d::grouped(in_ch, out_ch, k, groups)`, `Conv2d::depthwise(ch, k)`, `.stride(s)`, `.stride_2d([sh, sw])`, `.padding(p)`, `.padding_2d(...)` -> `.forward(&x)`
-- `Conv3d::new(in_ch, out_ch, k)`, `Conv3d::grouped(in_ch, out_ch, k, groups)`, `Conv3d::depthwise(ch, k)`, `.stride(s)`, `.stride_3d([sd, sh, sw])`, `.padding(p)` -> `.forward(&x)`
-- `ConvTranspose1d::new(in_ch, out_ch, k)`, `.stride(s)`, `.padding(p)`, `.output_padding(op)` -> `.forward(&x)`
-- `ConvTranspose2d::new(in_ch, out_ch, k)`, `ConvTranspose2d::new_2d(...)`, `.stride(s)`, `.padding(p)`, `.output_padding(op)` -> `.forward(&x)`
-- `BatchNorm2d::new(num_features).momentum(0.1).eps(1e-5)` -> `.forward_train(&x) -> (Tensor, BatchNormStats)`, `.apply_stats(stats)`, `.forward_eval(&x)`, `.forward(&x, training)`, `.forward_mut(&mut self, &x, training)`
-- `GroupNorm::new(num_groups, num_channels).eps(1e-5)` -> `.forward(&x)` (channels-last `[B, ..., C]`)
-- `RoPE::new(head_dim, max_seq_len)` / `RoPE::with_base(head_dim, max_seq_len, base)` -> `.apply(&x, offset)`, `.apply_dynamic(&x, &pos)`
-- `KvCache::new(batch, num_kv_heads, max_seq_len, head_dim)` / `with_dtype(...)` -> `.append(&k, &v)`, `.update_dynamic(&k, &v, &pos)`, `.reset()`
-- `MultiheadAttention::new(embed_dim, num_heads)` / `MultiheadAttention::gqa(embed_dim, num_heads, num_kv_heads)` -> `.forward(&x, mask)`, `.forward_with_rope(&x, &rope, offset, mask)`, `.forward_with_cache(&x, rope, &mut cache, mask)`, `.forward_with_dynamic_cache(&x, rope, &mut cache, &pos, mask)`
-- `Dropout::new(p)` -> `.forward(&x, training)`
-
-### Functional `nn` Helpers
-- `nn::relu`, `nn::leaky_relu(&x, slope)`, `nn::elu(&x, alpha)`, `nn::softplus`, `nn::mish`, `nn::swiglu(&gate, &up)`, `nn::gelu`, `nn::silu`, `nn::sigmoid`, `nn::log_sigmoid`, `nn::softmax`, `nn::log_softmax`, `nn::log_softmax_axis(&x, axis)`, `nn::dropout(&x, p)`, `nn::sample(&logits)`
-- `nn::layer_norm(&x, &gain, &bias, eps)`
-- `nn::mse(&pred, &target)` / `nn::mse_loss(&pred, &target)`, `nn::l1_loss(&pred, &target)`, `nn::smooth_l1_loss(&pred, &target, beta)`, `nn::huber_loss(&pred, &target, delta)`
-- `nn::bce_with_logits(&logits, &targets)`, `nn::kl_div(&log_probs, &target_probs)`, `nn::cosine_similarity(&a, &b, axis, eps)`
-- `nn::cross_entropy(&logits, &targets)`, `nn::cross_entropy_with_options(&logits, &targets, label_smoothing, ignore_index)`
-- `nn::scaled_dot_product_attention(&q, &k, &v, mask: Option<&Tensor>)`, `nn::flash_attention(&q, &k, &v, causal, scale)`, `nn::flash_attention_varlen(&q, &k, &v, &q_lens, &kv_lens, causal, scale)`, `nn::cudnn_fmha_custom_call(&q, &k, &v, causal, scale)`
-- `nn::causal_mask(seq_len: usize) -> Tensor`, `nn::kv_cache_mask(max_seq_len: usize, step_len: usize, pos: &Tensor) -> Tensor`
-- `nn::fp8_matmul(&x, &w)`, `nn::fp8_linear(&linear, &x)`
-- `nn::fp4_matmul(&x, &w)`, `nn::fp4_linear(&linear, &x)`
+### Functional `nn` Primitives
+- Activations and norms: `nn::relu`, `nn::gelu`, `nn::gelu_exact`, `nn::silu`, `nn::sigmoid`, `nn::log_sigmoid`, `nn::leaky_relu`, `nn::elu`, `nn::softplus`, `nn::mish`, `nn::swiglu`, `nn::softcap(&x, cap)`, `nn::softmax`, `nn::log_softmax`, `nn::log_softmax_axis`, `nn::layer_norm(&x, &g, &b, eps)`, `nn::rms_norm(&x, &g, eps)`, `nn::dropout`, `nn::sample`, `nn::sample_top_k`, `nn::sample_top_p`
+- Attention: `nn::flash_attention(&q, &k, &v, causal, scale)`, `nn::flash_attention_varlen`, `nn::cudnn_fmha_custom_call`, `nn::scaled_dot_product_attention`, `nn::causal_mask`, `nn::kv_cache_mask`
+- Sparse MoE: `MoeDispatchConfig::default()` (`.capacity_factor`, `.softcap`, `.swiglu_clamp`, `.native_fp8_dot`), `nn::moe_swiglu_dispatch`, `nn::moe_swiglu_dispatch_local`, `nn::moe_swiglu_dispatch_all_to_all` (accepts `[S, H]` or `[B, T, H]`)
+- Large-vocab losses: `nn::chunked_lm_head_loss(&hidden, &lm_head_w, chunk_tokens, loss_fn)`, `nn::chunked_cross_entropy(&hidden, &lm_head_w, &targets, chunk_tokens)`
+- Losses: `nn::mse`, `nn::mse_loss`, `nn::l1_loss`, `nn::smooth_l1_loss`, `nn::huber_loss`, `nn::bce_with_logits`, `nn::kl_div`, `nn::cosine_similarity`, `nn::cross_entropy`, `nn::cross_entropy_with_options`
+- Quantized matmuls: `nn::quantized_matmul(&x, &w)` (native FP8/FP4 weights with automatic CUDA/TPU Tensor Cores and CPU/Metal fallback), `nn::fp8_matmul`, `nn::fp8_linear`, `nn::fp4_matmul`, `nn::fp4_linear`
 
 ### Optimizers (`jacobi::optim`)
-- `Sgd::new(&model, lr)`, `Sgd::with_momentum(&model, lr, momentum)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
-- `Adam::new(&model, lr)`, `.betas(b1, b2)`, `.eps(eps)`, `.weight_decay(wd)`, `.weight_decay_filter(&model, |name, t| ...)`, `.no_decay_1d(&model)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
-- `AdamW::new(&model, lr)`, `.weight_decay(wd)`, `.weight_decay_filter(&model, |name, t| ...)`, `.no_decay_1d(&model)`, `.betas(b1, b2)`, `.eps(eps)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
-- `RMSprop::new(&model, lr)`, `RMSprop::with_momentum(&model, lr, momentum)`, `.alpha(a)`, `.eps(eps)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
-- `Muon::new(&model, lr)`, `.momentum(m)`, `.nesterov(bool)`, `.ns_steps(n)`, `.weight_decay(wd)`, `.set_lr(lr)`, `.step(&mut model, &grads)`
-- `Ema::new(&model, decay)`, `.step(&model)`, `.params() -> &M`, `.copy_to(&mut model)`
-- `optim::global_norm(&grads)`, `optim::clip_grad_norm(&mut grads, max_norm)`, `optim::clip_grad_value(&mut grads, lo, hi)`
-- `optim::linear_warmup(lr, step, warmup_steps)`, `optim::step_decay(lr, step, step_size, gamma)`, `optim::one_cycle(max_lr, step, total_steps, pct_start)`, `optim::cosine_decay(lr, step, total_steps)`, `optim::warmup_cosine(lr, step, warmup_steps, total_steps)`, `optim::wsd_schedule(lr, step, warmup_steps, total_steps, decay_steps, min_lr)`
+- `Sgd`, `Adam` (`spec_for`, `no_decay_1d`, `weight_decay_filter`), `AdamW` (`spec_for`, `no_decay_1d`, `weight_decay_filter`), `RMSprop`, `Muon`, `Ema`
+- `EfficientAdamW::new(&model, lr, rank)` (`spec_for`, `.weight_decay`, `.update_proj_gap`, `.factorized_v`, `.value_and_grad`, `.value_and_grad_dp`, `.value_and_grad_hybrid`, `.state_bytes`, `.compression_ratio`, `.set_lr`, `.step`)
+- Utilities and schedules: `optim::global_norm`, `optim::clip_grad_norm`, `optim::clip_grad_value`, `optim::linear_warmup`, `optim::step_decay`, `optim::one_cycle`, `optim::cosine_decay`, `optim::warmup_cosine`, `optim::wsd_schedule`
 
-## 7. Runtime, Hugging Face, and I/O
+## 7. Runtime, Hugging Face, I/O, and Environment Variables
 
-- Custom kernels & XLA FFI (`jacobi::ffi`): `register_ffi_handler(name, handler)` (via `PJRT_FFI_Extension`), `ffi_call(target, &[&inputs...], &[(&shape, dtype)], backend_config)`, `ffi_call_one(...)`, `custom_call(...)`, `ffi_call_with_vjp(&input, fwd, bwd)`, `XlaFfiCallFrame` (`.handle_metadata(traits)`), `XlaFfiBuffer`
-- Runtime (`jacobi::runtime`): `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal | Backend::Tpu | Backend::Rocm | Backend::OneApi | Backend::Auto | Backend::PluginPath(path))`, `backend_name()`, `installed_accelerator()`, `devices()`, `num_devices()`, `memory_stats()`, `memory_stats_on(idx)`, `all_memory_stats()` (`MemoryStats` via `PJRT_Device_MemoryStats`), `set_debug_nans(bool)`, `debug_nans_enabled()`, `with_debug_nans(bool, f)`, `debug_print(label, &t)` / `t.debug_print(label)` (works eagerly and inside `jit`/`grad`/`pmap`), `with_debug_print_capture(f)`, `Engine::with_config(EngineConfig::default()...)`, `Prefetcher::new(iter, depth)`, `Dataset` trait, `DataLoader::new(Arc::new(dataset), batch_size, collate).shuffle(true).drop_last(false).prefetch(2).seed(42).iter_epoch(ep)`
-- Hugging Face (`jacobi::hub`, `Tokenizer`, default `hf` feature): `hub::weights(repo)` / `hub::weights_revision(repo, rev)` -> lazy mmap `WeightLoader` (`.pp(seg)`, `.dtype(dt)`, `.tensor`, `.linear`, `.rms_norm`, `.layer_norm`, `.embedding`, `.contains`, `.keys`), `HfExporter::new().dtype(Dtype::BF16)` (`.add_tensor`, `.add_linear`, `.add_lora_merged`, `.add_rms_norm`, `.add_layer_norm`, `.add_embedding`, `.save_safetensors`, `.save_dir(dir, Some(base_repo))` for Candle/HF/vLLM), `Tokenizer::from_pretrained(repo)`, `Tokenizer::from_file(path)`, `Tokenizer::from_bytes(bytes)`, `tok.encode(text)`, `tok.encode_tensor(text)`, `tok.decode(&ids)`, `tok.decode_tensor(&t)`, `hub::download(repo, file)`, `hub::dataset_file(repo, file)`, `hub::load_config(repo)`, `hub::load_safetensors(repo)`, `hub::load_into(&model, repo)`, `hub::load_dataset(repo, config, split)` (`.rows`, `.column_strings`, `.column_f32`, `.column_i32`, `.tokenize_column`)
-- I/O (`jacobi::io`): `io::dlpack::{to_dlpack, from_dlpack, from_dlpack_ptr, DlPackCapsule, DLManagedTensor, DLTensor, DLDevice, DLDataType}` (`Tensor::to_dlpack()`, `Tensor::from_dlpack(cap)`, zero-copy PJRT external ref when supported), `io::safetensors::{save, save_with_metadata, read_metadata, read_metadata_bytes, load_map, load_bytes, load_sharded, load_into, load_from_map}` (preserves native `BF16`, `F16`, `FP8`, `I16`, `I8`), `io::onnx::{export_onnx, trace_export_onnx}`, `io::export::{export_mlir, trace_export_mlir, export_mlir_with_weights, trace_export_mlir_external}`, `io::serve::{serve_mlir, serve_mlir_on, serve_mlir_with_weights, serve_mlir_with_weights_on, MlirRunner}`, `io::npy::{load_npy, save_npy, load_npy_host, save_npy_host, load_idx_gz}`, `io::image::{load_png, save_png}`, `io::audio::{load_wav, load_wav_i16, save_wav}`, `io::table::{load_csv, save_csv}`, `io::text::{load_bytes, decode_bytes, SentencePiece, Tokenizer}` (`SentencePiece::from_file`/`from_bytes`, `.encode_with_offsets`, `.decode`), `io::plot::Figure` (`.title`, `.xlabel`, `.ylabel`, `.plot`, `.scatter`, `.bar`, `.imshow`, `.render_svg`, `.save_svg`, `.evcxr_display`)
+- Runtime and multi-node: `use_backend`, `backend_name`, `devices`, `num_devices`, `num_global_devices`, `num_processes`, `process_index`, `init_distributed(addr, num_procs, proc_id)`, `memory_stats`, `memory_stats_on`, `all_memory_stats`, `Engine::with_config`, `Dataset`, `DataLoader`, `Prefetcher`
+- Key env vars: `JACOBI_BACKEND`, `PJRT_PLUGIN_PATH`, `JACOBI_GPU_MEMORY_FRACTION`, `JACOBI_CUDNN_FMHA=0`, `JACOBI_FP8_BWD=0|1`, `JACOBI_FP8_GRAD_ACC=0`, `JACOBI_COORDINATOR_ADDR`, `JACOBI_NUM_PROCESSES`, `JACOBI_PROCESS_ID`, `JACOBI_DEBUG_NANS=1`, `HF_TOKEN`
+- FFI: `register_ffi_handler`, `ffi_call`, `ffi_call_one`, `custom_call`, `custom_call_with_layouts`, `ffi_call_with_vjp`
+- Hugging Face (`hf` feature): `hub::weights`, `hub::weights_revision`, `WeightLoader`, `HfExporter`, `Tokenizer::from_pretrained`, `hub::load_config`, `hub::load_safetensors`, `hub::load_into`, `hub::load_dataset`
+- I/O: `io::dlpack`, `io::safetensors`, `io::onnx`, `io::export`, `io::serve`, `io::npy`, `io::image`, `io::audio`, `io::table`, `io::text`, `io::plot`
 
-## 8. Canonical Example
+## 8. Documentation Links
 
-```rust
-use jacobi::prelude::*;
-
-#[module]
-struct Net {
-    l1: Linear,
-    ln: LayerNorm,
-    l2: Linear,
-}
-
-impl Net {
-    fn new(in_dim: usize, hidden: usize, out_dim: usize) -> Self {
-        Self {
-            l1: Linear::new(in_dim, hidden),
-            ln: LayerNorm::new(hidden),
-            l2: Linear::new(hidden, out_dim),
-        }
-    }
-
-    fn forward(&self, x: &Tensor) -> Tensor {
-        self.l2.forward(&self.ln.forward(&self.l1.forward(x)).gelu())
-    }
-}
-
-fn main() -> Result<()> {
-    manual_seed(42);
-    let x = Tensor::randn(&[32, 4]);
-    let y = Tensor::randn(&[32, 2]);
-
-    let mut model = Net::new(4, 32, 2);
-    let mut opt = AdamW::new(&model, 1e-3).weight_decay(1e-2);
-
-    let step = jit_autocast(Dtype::BF16, move |(mut m, mut o): (Net, AdamW<Net>)| {
-        let (loss, mut grads) = value_and_grad(|p| nn::mse_loss(&p.forward(&x), &y), &m);
-        optim::clip_grad_norm(&mut grads, 1.0);
-        o.step(&mut m, &grads);
-        (m, o, loss)
-    });
-
-    for i in 0..50 {
-        opt.set_lr(optim::warmup_cosine(1e-3, i, 5, 50));
-        let loss;
-        (model, opt, loss) = step.call((model, opt))?;
-        if i % 10 == 0 {
-            println!("step {i:2} loss = {:.4}", loss.item()?);
-        }
-    }
-
-    model.save("net.safetensors")?;
-    let sample_x = Tensor::randn(&[1, 4]);
-    model.export_onnx(&sample_x, |m, x| m.forward(&x), "net.onnx")?;
-    Ok(())
-}
-```
-
-## 9. Documentation Links
-
+- [Full Single-File LLM Reference (llms-full.txt)](https://henryndubuaku.github.io/jacobi/llms-full.txt)
 - [Home](https://henryndubuaku.github.io/jacobi/)
 - [Getting Started](https://henryndubuaku.github.io/jacobi/getting-started/)
-- [Notebooks](https://henryndubuaku.github.io/jacobi/guide/notebooks/)
 - [Hardware Backends](https://henryndubuaku.github.io/jacobi/guide/backends/)
 - [Tensors and Randomness](https://henryndubuaku.github.io/jacobi/guide/tensors/)
 - [Transforms](https://henryndubuaku.github.io/jacobi/guide/transforms/)
@@ -239,4 +129,7 @@ fn main() -> Result<()> {
 - [Export and Serving](https://henryndubuaku.github.io/jacobi/guide/export/)
 - [Data Formats and Plotting](https://henryndubuaku.github.io/jacobi/guide/io/)
 - [Examples](https://henryndubuaku.github.io/jacobi/examples/)
+- [Hardware and Production Benchmarks](https://henryndubuaku.github.io/jacobi/examples/benchmark/)
+- [API Reference](https://henryndubuaku.github.io/jacobi/api-reference/)
 - [Rustdoc](https://henryndubuaku.github.io/jacobi/api/jacobi/)
+- [GitHub Repository](https://github.com/HenryNdubuaku/jacobi)

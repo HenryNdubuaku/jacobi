@@ -17,12 +17,7 @@
 # Jacobi
 
 A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.org/xla) to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs. 
-Jacobi feels like PyTorch, compiles like JAX, and integrates with the ML ecosystem (Hugging Face, ONNX, Safetensors, NumPy, Candle). 
-XLA is powerful and high coverage, reinventing that is redundant, Jacobi like JAX is designed to get out of XLAs way. 
-
-Want to learn artificial intelligence from the ground up with Jacobi? Read **[Cognition Compendium](https://henryndubuaku.github.io/cognition-compendium/)** ([GitHub](https://github.com/HenryNdubuaku/cognition-compendium)), an open textbook covering maths, machine learning, deep learning, transformers, vision, signal processing, and frontier AI with tabbed PyTorch, JAX, and Jacobi code examples in every chapter.
-
-## History
+Jacobi feels like PyTorch, compiles like JAX, and integrates with the ML ecosystem (Hugging Face, ONNX, Safetensors, NumPy, Candle).
 
 This project started as Nanodl early 2023, a JAX framework for ML, but over time, I maintained a private fork for experiments and
 gradually replaced all Python interface with Rust directly on XLA, for performance. These were merged into NanoDL and renamed to Jacobi.
@@ -140,4 +135,4 @@ If you use Jacobi in your research or production workloads, use freely, but plea
 }
 ```
 
-Read the [documentation](https://henryndubuaku.github.io/jacobi/), browse the [examples](https://henryndubuaku.github.io/jacobi/examples/), or point coding agents at [llms.txt](https://henryndubuaku.github.io/jacobi/llms.txt).
+Read the [documentation](https://henryndubuaku.github.io/jacobi/), browse the [examples](https://henryndubuaku.github.io/jacobi/examples/), or point AI assistants and coding agents at [llms.txt](https://henryndubuaku.github.io/jacobi/llms.txt) and [llms-full.txt](https://henryndubuaku.github.io/jacobi/llms-full.txt).

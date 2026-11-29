@@ -561,8 +561,10 @@ kernel void gemv_nn_col4_f32(
         }
         let a = resolve_alias(nodes[r0].inputs[0], nodes);
         let b = resolve_alias(nodes[r0].inputs[1], nodes);
-        let ok_inc = (a == iter_args[0] && matches!(nodes[b].kind, OpKind::Constant(v) if (v - 1.0).abs() < 1e-9))
-            || (b == iter_args[0] && matches!(nodes[a].kind, OpKind::Constant(v) if (v - 1.0).abs() < 1e-9));
+        let ok_inc = (a == iter_args[0]
+            && matches!(nodes[b].kind, OpKind::Constant(v) if (v - 1.0).abs() < 1e-9))
+            || (b == iter_args[0]
+                && matches!(nodes[a].kind, OpKind::Constant(v) if (v - 1.0).abs() < 1e-9));
         if !ok_inc {
             return None;
         }
@@ -601,7 +603,9 @@ kernel void gemv_nn_col4_f32(
                 continue;
             }
             if !matches!(node.kind, OpKind::While { .. }) && !is_supported_dtype(node.dtype) {
-                if log { eprintln!("metal4 reject node {id}: dtype {:?}", node.dtype); }
+                if log {
+                    eprintln!("metal4 reject node {id}: dtype {:?}", node.dtype);
+                }
                 return false;
             }
             match &node.kind {
@@ -625,13 +629,17 @@ kernel void gemv_nn_col4_f32(
                 }
                 OpKind::Ewise(name) => {
                     if !is_supported_ewise(name) {
-                        if log { eprintln!("metal4 reject node {id}: ewise {name}"); }
+                        if log {
+                            eprintln!("metal4 reject node {id}: ewise {name}");
+                        }
                         return false;
                     }
                 }
                 OpKind::Unary(name) => {
                     if !is_supported_unary(name) || node.dtype != Dtype::F32 {
-                        if log { eprintln!("metal4 reject node {id}: unary {name}"); }
+                        if log {
+                            eprintln!("metal4 reject node {id}: unary {name}");
+                        }
                         return false;
                     }
                 }
@@ -642,7 +650,12 @@ kernel void gemv_nn_col4_f32(
                 }
                 OpKind::Reduce(_, _) => {
                     if !check_supported_reduce(node, nodes) {
-                        if log { eprintln!("metal4 reject node {id}: reduce {:?} on {:?}", node.kind, nodes[node.inputs[0]].shape); }
+                        if log {
+                            eprintln!(
+                                "metal4 reject node {id}: reduce {:?} on {:?}",
+                                node.kind, nodes[node.inputs[0]].shape
+                            );
+                        }
                         return false;
                     }
                 }
@@ -663,18 +676,27 @@ kernel void gemv_nn_col4_f32(
                         || rhs.dtype != Dtype::F32
                         || node.dtype != Dtype::F32
                     {
-                        if log { eprintln!("metal4 reject node {id}: dot {:?} x {:?}", lhs.shape, rhs.shape); }
+                        if log {
+                            eprintln!(
+                                "metal4 reject node {id}: dot {:?} x {:?}",
+                                lhs.shape, rhs.shape
+                            );
+                        }
                         return false;
                     }
                 }
                 OpKind::While { .. } => {
                     if extract_fixed_loop_trips(node, nodes).is_none() {
-                        if log { eprintln!("metal4 reject node {id}: while"); }
+                        if log {
+                            eprintln!("metal4 reject node {id}: while");
+                        }
                         return false;
                     }
                 }
                 other => {
-                    if log { eprintln!("metal4 reject node {id}: {:?}", other); }
+                    if log {
+                        eprintln!("metal4 reject node {id}: {:?}", other);
+                    }
                     return false;
                 }
             }
@@ -1032,10 +1054,8 @@ kernel void gemv_nn_col4_f32(
                             } else {
                                 let iv = format!("i{}", *tmp_counter);
                                 *tmp_counter += 1;
-                                stmts.push_str(&format!(
-                                    "    uint {iv} = {};\n",
-                                    parts.join(" + ")
-                                ));
+                                stmts
+                                    .push_str(&format!("    uint {iv} = {};\n", parts.join(" + ")));
                                 iv
                             }
                         };
@@ -1062,10 +1082,8 @@ kernel void gemv_nn_col4_f32(
                         let mut parts = Vec::new();
                         for (o, &in_axis) in perm.iter().enumerate() {
                             if node.shape[o] > 1 {
-                                let coord = format!(
-                                    "((({idx_expr}) / {}u) % {}u)",
-                                    ost[o], node.shape[o]
-                                );
+                                let coord =
+                                    format!("((({idx_expr}) / {}u) % {}u)", ost[o], node.shape[o]);
                                 if ist[in_axis] == 1 {
                                     parts.push(coord);
                                 } else {
@@ -1078,10 +1096,7 @@ kernel void gemv_nn_col4_f32(
                         } else {
                             let iv = format!("i{}", *tmp_counter);
                             *tmp_counter += 1;
-                            stmts.push_str(&format!(
-                                "    uint {iv} = {};\n",
-                                parts.join(" + ")
-                            ));
+                            stmts.push_str(&format!("    uint {iv} = {};\n", parts.join(" + ")));
                             iv
                         };
                         let v = emit_val(
@@ -1399,7 +1414,9 @@ kernel void gemv_nn_col4_f32(
                     | OpKind::Barrier
                     | OpKind::OptBarrier
                     | OpKind::StopGrad => {}
-                    OpKind::Constant(c) if must_materialize.contains(&id) && target_bufs.get(&id).is_none() => {
+                    OpKind::Constant(c)
+                        if must_materialize.contains(&id) && target_bufs.get(&id).is_none() =>
+                    {
                         // Static constant buffer (allocated once, zero GPU kernel dispatches!).
                         let b = *scratch_pool.entry(id).or_insert_with(|| {
                             let n = numel(&node.shape);

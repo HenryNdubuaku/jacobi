@@ -35,14 +35,18 @@ let train_step = jit(move |(mut m, mut o): (MyNet, AdamW<MyNet>)| {
 
 ## FP8 and FP4 Training
 
-For NVIDIA Hopper and Blackwell GPUs (as well as XLA CPU testing), Jacobi provides dynamically scaled FP8 (`f8E4M3FN`, range `±448`) and FP4 (`f4E2M1FN`, range `±6`) matrix multiplications with `f32` accumulation and straight-through gradients back to `f32` master weights.
+For NVIDIA Hopper and Blackwell GPUs (as well as XLA CPU testing), Jacobi supports two complementary FP8/FP4 workflows.
+
+1. **Master-weight scaled FP8/FP4 layers** (`nn::fp8_linear`, `nn::fp8_matmul`, `nn::fp4_linear`, `nn::fp4_matmul`) dynamically scale `f32` inputs and weights into `F8E4M3FN` (`±448`) or `F4E2M1FN` (`±6`) with `f32` accumulation and straight-through gradients back to `f32` master weights.
+2. **Native FP8-stored weights** (`w.cast(Dtype::F8E4M3FN)`) via `nn::quantized_matmul(&x, &w)` keep weights in 1-byte `FP8` in HBM, automatically dispatch native `F8E4M3FN x F8E4M3FN -> BF16` Tensor Core GEMMs on CUDA/TPU (falling back cleanly to `BF16` on CPU/Metal), auto-select dynamic per-tensor FP8 backward GEMMs on Blackwell (`sm_100`) and TPU vs `BF16` backward on Hopper (`sm_90`), and accumulate large stacked `for_loop` FP8 weight gradients in scaled 1-byte `F8E5M2`.
 
 ```rust
+// Master-weight scaled FP8 / FP4 layers
 let h = nn::fp8_linear(&self.fc1, &x).relu();
-let out = nn::fp8_linear(&self.fc2, &h);
-
-// Or 4-bit FP4 (Blackwell NVFP4)
 let out_fp4 = nn::fp4_linear(&self.fc2, &h);
+
+// Native FP8-stored weight matmul (auto Tensor Core on CUDA/TPU, BF16 fallback on CPU/Metal)
+let y = nn::quantized_matmul(&x_bf16, &w_fp8);
 ```
 
 You can also control accumulation precision directly on any matrix multiplication or Einstein summation with `matmul_in` and `einsum_in`.

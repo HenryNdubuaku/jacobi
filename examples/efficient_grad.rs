@@ -91,7 +91,9 @@ impl TransformerBlock {
         let x = x + self.wo.forward(&ctx);
 
         let h2 = self.norm2.forward(&x);
-        let ffn = self.w2.forward(&(self.w1.forward(&h2).silu() * self.w3.forward(&h2)));
+        let ffn = self
+            .w2
+            .forward(&(self.w1.forward(&h2).silu() * self.w3.forward(&h2)));
         &x + &ffn
     }
 }
@@ -158,7 +160,9 @@ fn run_mlp_experiment() -> Result<()> {
     };
     let loss0 = loss_fn(&base_model).item()?;
 
-    println!("=== Experiment 1: 4-Layer Deep MLP (1-{hidden}-{hidden}-{hidden}-1, {p_mb:.2} MB weights, {steps} steps) ===");
+    println!(
+        "=== Experiment 1: 4-Layer Deep MLP (1-{hidden}-{hidden}-{hidden}-1, {p_mb:.2} MB weights, {steps} steps) ==="
+    );
     println!("Initial MSE loss: {loss0:.4}");
     println!(
         "{:<34} {:>10} {:>10} {:>10} {:>10} {:>10}",
@@ -315,7 +319,13 @@ fn run_transformer_experiment() -> Result<()> {
     }
 
     // 2. Low-rank efficient_grad + EfficientAdamW
-    for &(rank, sub_var) in &[(128, false), (64, false), (64, true), (32, false), (32, true)] {
+    for &(rank, sub_var) in &[
+        (128, false),
+        (64, false),
+        (64, true),
+        (32, false),
+        (32, true),
+    ] {
         manual_seed(7);
         let model = MiniTransformer::new(vocab, d, d_ff, n_layers);
         let opt = if sub_var {

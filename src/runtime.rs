@@ -1244,13 +1244,7 @@ fn load_cached(client: &Client, dir: &Path, hash: u64, keyed: &str) -> Option<Lo
     client.deserialize_and_load(&bytes).ok()
 }
 
-fn store_cache(
-    executable: &LoadedExecutable,
-    dir: &Path,
-    hash: u64,
-    keyed: &str,
-    max_bytes: u64,
-) {
+fn store_cache(executable: &LoadedExecutable, dir: &Path, hash: u64, keyed: &str, max_bytes: u64) {
     let Ok(serialized) = executable.serialize() else {
         return;
     };

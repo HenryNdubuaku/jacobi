@@ -632,12 +632,22 @@ impl Tensor {
 
     /// Download tensor elements as `Vec<i32>`.
     pub fn to_vec_i32(&self) -> Result<Vec<i32>> {
-        Ok(self.to_host()?.to_vec_f64().into_iter().map(|v| v as i32).collect())
+        Ok(self
+            .to_host()?
+            .to_vec_f64()
+            .into_iter()
+            .map(|v| v as i32)
+            .collect())
     }
 
     /// Download tensor elements as `Vec<i64>`.
     pub fn to_vec_i64(&self) -> Result<Vec<i64>> {
-        Ok(self.to_host()?.to_vec_f64().into_iter().map(|v| v as i64).collect())
+        Ok(self
+            .to_host()?
+            .to_vec_f64()
+            .into_iter()
+            .map(|v| v as i64)
+            .collect())
     }
 
     /// Extract a scalar `i32` value from a 1-element tensor.
