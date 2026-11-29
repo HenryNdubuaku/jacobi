@@ -374,3 +374,199 @@ fn test_remat_tiled_flash_attention_inside_for_loop_plus_chunked_lm_head() {
         assert!(norm > 0.0, "{name} grad was zero");
     }
 }
+
+#[test]
+fn test_all_to_all_axis_and_moe_all_to_all_exact_forward_and_grad() {
+    let _eng = cpu_engine();
+    let n = num_devices().expect("num_devices");
+    manual_seed(314);
+
+    // 1. Direct AllToAll forward + VJP test across all CPU devices.
+    let mesh = Mesh::new(&["ep"], &[n]).unwrap();
+    let a2a_fn = shard_map(mesh.clone(), vec![], vec![], |x: Tensor| {
+        let (loss, g) = value_and_grad(
+            |v: Tensor| {
+                let y = all_to_all_axis(&v, "ep", 0, 1);
+                // Weighted sum so adjoint AllToAll is non-trivial across ranks.
+                let w = Tensor::arange(1.0, (y.numel() + 1) as f64, 1.0).reshape(&y.shape());
+                (&y * &w).sum()
+            },
+            &x,
+        );
+        (loss, g)
+    });
+    let xs: Vec<Tensor> = (0..n)
+        .map(|d| {
+            Tensor::full(&[n, 2], (d + 1) as f64, Dtype::F32)
+                .to_device(d)
+                .unwrap()
+        })
+        .collect();
+    let a2a_outs = a2a_fn.call_sharded(xs).expect("all_to_all_axis");
+    for (d, (loss, g)) in a2a_outs.iter().enumerate() {
+        assert!(loss.to_vec_f32().unwrap()[0].is_finite());
+        let gv = g.to_vec_f32().unwrap();
+        assert_eq!(gv.len(), n * 2);
+        // Device d sent slice r to rank r where it landed at column d*2..d*2+2 (weights 2d+1, 2d+2).
+        for r in 0..n {
+            let e0 = (2 * d + 1) as f32;
+            let e1 = (2 * d + 2) as f32;
+            assert!(
+                (gv[r * 2] - e0).abs() < 1e-4 && (gv[r * 2 + 1] - e1).abs() < 1e-4,
+                "dev {d} slice {r} grad mismatch: got [{}, {}], expected [{e0}, {e1}]",
+                gv[r * 2],
+                gv[r * 2 + 1]
+            );
+        }
+    }
+
+    // 2. Multi-device token-sharded `moe_swiglu_dispatch_all_to_all` matches single-device dense MoE!
+    let s_local = 8;
+    let s_total = s_local * n;
+    let h = 16;
+    let inter = 24;
+    let e_local = 2;
+    let n_experts = e_local * n;
+    let k = 2;
+
+    let x_all = randn(&[s_total, h]) * 0.25;
+    let router_w = randn(&[h, n_experts]) * 0.25;
+    let wg_all = randn(&[n_experts, h, inter]) * 0.2;
+    let wu_all = randn(&[n_experts, h, inter]) * 0.2;
+    let wd_all = randn(&[n_experts, inter, h]) * 0.2;
+
+    // Single-device exact dense reference over all `s_total` tokens.
+    let (ref_loss, (ref_gx, ref_gr, ref_gwg, ref_gwu, ref_gwd)) = value_and_grad(
+        |(x, rw, wg, wu, wd): (Tensor, Tensor, Tensor, Tensor, Tensor)| {
+            let logits = x.matmul(&rw);
+            let (vals, idx) = logits.top_k(k);
+            let weights = vals.softmax();
+            let oh = idx.one_hot(n_experts);
+            let routing = (&oh * &weights.unsqueeze(2)).sum_axis(1);
+            let gate = einsum("sh,ehi->sei", &[&x, &wg]);
+            let up = einsum("sh,ehi->sei", &[&x, &wu]);
+            let act = &(gate.silu() * up) * &routing.unsqueeze(2);
+            let y = einsum("sei,eih->sh", &[&act, &wd]);
+            (&y * &y).mean()
+        },
+        &(
+            x_all.clone(),
+            router_w.clone(),
+            wg_all.clone(),
+            wu_all.clone(),
+            wd_all.clone(),
+        ),
+    );
+
+    // Multi-device token-sharded All-to-All MoE across `n` devices.
+    // Generous capacity_factor = 4.0 so zero tokens drop -> exact match!
+    let cfg = MoeDispatchConfig::default().capacity_factor(4.0);
+    let ep_fn = shard_map(
+        mesh,
+        vec![],
+        vec![],
+        move |(x_l, rw, wg_l, wu_l, wd_l): (Tensor, Tensor, Tensor, Tensor, Tensor)| {
+            let (loss, (gx, gr, gwg, gwu, gwd)) = value_and_grad(
+                |(x, rw, wg, wu, wd): (Tensor, Tensor, Tensor, Tensor, Tensor)| {
+                    let logits = x.matmul(&rw);
+                    let (vals, idx) = logits.top_k(k);
+                    let weights = vals.softmax();
+                    let y = moe_swiglu_dispatch_all_to_all(
+                        &x,
+                        &idx,
+                        &weights,
+                        &wg,
+                        &wu,
+                        &wd,
+                        n_experts,
+                        n,
+                        Some("ep"),
+                        cfg,
+                    );
+                    (&y * &y).mean() * (1.0 / n as f64)
+                },
+                &(x_l, rw, wg_l, wu_l, wd_l),
+            );
+            (
+                psum_axis(&loss, "ep"),
+                gx,
+                psum_axis(&gr, "ep"),
+                gwg,
+                gwu,
+                gwd,
+            )
+        },
+    );
+
+    let rw_reps = replicate_n(&router_w, n).unwrap();
+    let inputs: Vec<_> = (0..n)
+        .map(|d| {
+            let x_d = x_all
+                .slice_axis(0, d * s_local, (d + 1) * s_local)
+                .to_device(d)
+                .unwrap();
+            let wg_d = wg_all
+                .slice_axis(0, d * e_local, (d + 1) * e_local)
+                .to_device(d)
+                .unwrap();
+            let wu_d = wu_all
+                .slice_axis(0, d * e_local, (d + 1) * e_local)
+                .to_device(d)
+                .unwrap();
+            let wd_d = wd_all
+                .slice_axis(0, d * e_local, (d + 1) * e_local)
+                .to_device(d)
+                .unwrap();
+            (x_d, rw_reps[d].clone(), wg_d, wu_d, wd_d)
+        })
+        .collect();
+
+    let ep_outs = ep_fn.call_sharded(inputs).expect("moe_all_to_all");
+    let ref_lv = ref_loss.to_vec_f32().unwrap()[0];
+    let ep_lv = ep_outs[0].0.to_vec_f32().unwrap()[0];
+    assert!(
+        (ref_lv - ep_lv).abs() < 1e-5,
+        "loss mismatch: ref={ref_lv} ep={ep_lv}"
+    );
+
+    let ref_gr_v = ref_gr.to_vec_f32().unwrap();
+    let ep_gr_v = ep_outs[0].2.to_vec_f32().unwrap();
+    let gr_err = ref_gr_v
+        .iter()
+        .zip(&ep_gr_v)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(gr_err < 1e-4, "drouter mismatch: {gr_err}");
+
+    for (d, ep_out) in ep_outs.iter().enumerate() {
+        let ref_gx_d = ref_gx
+            .slice_axis(0, d * s_local, (d + 1) * s_local)
+            .to_vec_f32()
+            .unwrap();
+        let ep_gx_d = ep_out.1.to_vec_f32().unwrap();
+        let gx_err = ref_gx_d
+            .iter()
+            .zip(&ep_gx_d)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(gx_err < 1e-4, "dev {d} dx mismatch: {gx_err}");
+
+        for (name, r_all, ep_t) in [
+            ("dw_gate", &ref_gwg, &ep_out.3),
+            ("dw_up", &ref_gwu, &ep_out.4),
+            ("dw_down", &ref_gwd, &ep_out.5),
+        ] {
+            let rv = r_all
+                .slice_axis(0, d * e_local, (d + 1) * e_local)
+                .to_vec_f32()
+                .unwrap();
+            let ev = ep_t.to_vec_f32().unwrap();
+            let err = rv
+                .iter()
+                .zip(&ev)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err < 1e-4, "dev {d} {name} mismatch: {err}");
+        }
+    }
+}

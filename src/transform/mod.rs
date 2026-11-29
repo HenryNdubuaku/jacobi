@@ -14,7 +14,7 @@ pub use efficient::{
 };
 pub(crate) use efficient::{
     append_dims, efficient_sketch_basis_batched, should_factorize, state_dtype, transpose_last2,
-    value_and_efficient_grad_periodic_dp, value_and_efficient_grad_warm_dp,
+    value_and_efficient_grad_periodic_axes, value_and_efficient_grad_warm_axes,
 };
 pub use jit::{JitFn, PendingCall, TensorSpec, eval, eval_shape, jit, jit_autocast, jit_on};
 pub use loops::{cond, for_loop, scan, switch, while_loop};
@@ -23,8 +23,8 @@ pub use parallel::{
     replicate, replicate_n, shard_batch, shard_batch_n, unreplicate,
 };
 pub use sharding::{
-    Mesh, NamedSharding, PartitionSpec, ShardMapFn, all_gather_axis, axis_index, barrier,
-    barrier_on, pmax_axis, pmean_axis, pmin_axis, psum_axis, shard_map, shard_map_on,
+    Mesh, NamedSharding, PartitionSpec, ShardMapFn, all_gather_axis, all_to_all_axis, axis_index,
+    barrier, barrier_on, pmax_axis, pmean_axis, pmin_axis, psum_axis, shard_map, shard_map_on,
     with_sharding_constraint,
 };
 

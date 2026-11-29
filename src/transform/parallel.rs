@@ -749,6 +749,86 @@ pub(crate) fn all_gather_in_group(tensor: &Tensor, axis: usize, axis_name: Optio
     .unwrap()
 }
 
+pub(crate) fn all_to_all_in_group(
+    tensor: &Tensor,
+    split_dim: usize,
+    concat_dim: usize,
+    axis_name: Option<&str>,
+) -> Tensor {
+    if !is_tracing() {
+        return tensor.clone();
+    }
+    with_active_trace(|tr| {
+        let Some(ctx) = tr.collective.as_mut() else {
+            return tensor.clone();
+        };
+        let groups = match axis_name {
+            Some(name) => match ctx.axis_groups.get(name) {
+                Some(g) => g.clone(),
+                None => {
+                    tr.record_error(Error::msg(format!("unknown mesh axis '{}'", name)));
+                    let dummy = tr.dummy();
+                    return tr.wrap(dummy);
+                }
+            },
+            None => ctx.default_groups.clone(),
+        };
+        let group_size = groups.first().map(|g| g.len()).unwrap_or(1);
+        if group_size <= 1 {
+            return tensor.clone();
+        }
+        let channel_id = ctx.alloc_channel_id();
+        match tr.lift(tensor) {
+            Ok(bval) => {
+                let rank = bval.val.shape.len().saturating_sub(bval.bdims);
+                if split_dim >= rank || concat_dim >= rank {
+                    tr.record_error(Error::msg(format!(
+                        "all_to_all dims ({}, {}) out of bounds for rank {}",
+                        split_dim, concat_dim, rank
+                    )));
+                    let dummy = tr.dummy();
+                    return tr.wrap(dummy);
+                }
+                let phys_split = bval.bdims + split_dim;
+                let phys_concat = bval.bdims + concat_dim;
+                if bval.val.shape[phys_split] % group_size != 0 {
+                    tr.record_error(Error::msg(format!(
+                        "all_to_all split_dim {} (size {}) must be divisible by group size {}",
+                        split_dim, bval.val.shape[phys_split], group_size
+                    )));
+                    let dummy = tr.dummy();
+                    return tr.wrap(dummy);
+                }
+                let mut out_shape = bval.val.shape.clone();
+                out_shape[phys_split] /= group_size;
+                out_shape[phys_concat] *= group_size;
+                let out = tr.graph.emit(
+                    OpKind::AllToAll {
+                        split_dim: phys_split,
+                        concat_dim: phys_concat,
+                        split_count: group_size,
+                        replica_groups: groups,
+                        channel_id,
+                    },
+                    vec![bval.val.id],
+                    out_shape,
+                    bval.val.dtype,
+                );
+                tr.wrap(BVal {
+                    val: out,
+                    bdims: bval.bdims,
+                })
+            }
+            Err(e) => {
+                tr.record_error(e);
+                let dummy = tr.dummy();
+                tr.wrap(dummy)
+            }
+        }
+    })
+    .unwrap()
+}
+
 /// Return the current replica (or partition) index as a scalar `I32` tensor (`0..num_devices`).
 /// Returns `0` outside `pmap` / `shard_map`.
 pub fn replica_id() -> Tensor {

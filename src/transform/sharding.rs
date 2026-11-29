@@ -4,7 +4,9 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 
 use super::CloneViaLeaves;
-use super::parallel::{active_group_size, all_gather_in_group, all_reduce_tensor};
+use super::parallel::{
+    active_group_size, all_gather_in_group, all_reduce_tensor, all_to_all_in_group,
+};
 use crate::backend::pjrt::{Buffer, LoadedExecutable};
 use crate::error::{Error, Result};
 use crate::ir::emit::build_module_for_target;
@@ -629,6 +631,19 @@ pub fn pmin_axis<M: Module>(value: &M, axis_name: &str) -> M {
 /// All-gather `tensor` along dimension `dim` across mesh axis `axis_name` inside [`shard_map`].
 pub fn all_gather_axis(tensor: &Tensor, dim: usize, axis_name: &str) -> Tensor {
     all_gather_in_group(tensor, dim, Some(axis_name))
+}
+
+/// All-to-all exchange across mesh axis `axis_name` inside [`shard_map`], splitting `tensor`
+/// evenly along `split_dim` and concatenating received slices along `concat_dim`.
+///
+/// Differentiable via exact reverse-mode adjoint `all_to_all_axis(grad, axis_name, concat_dim, split_dim)`.
+pub fn all_to_all_axis(
+    tensor: &Tensor,
+    axis_name: &str,
+    split_dim: usize,
+    concat_dim: usize,
+) -> Tensor {
+    all_to_all_in_group(tensor, split_dim, concat_dim, Some(axis_name))
 }
 
 /// Synchronize all addressable devices (and multi-host processes when running distributed PJRT)

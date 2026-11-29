@@ -215,6 +215,31 @@ pub fn custom_call(
     api_version: i32,
     has_side_effect: bool,
 ) -> Vec<Tensor> {
+    custom_call_with_layouts(
+        target,
+        inputs,
+        output_specs,
+        backend_config,
+        api_version,
+        has_side_effect,
+        None,
+        None,
+    )
+}
+
+/// Emit a `stablehlo.custom_call` with explicit XLA `operand_layouts` and `result_layouts`
+/// (required by layout-sensitive vendor kernels such as cuDNN `__cudnn$fmhaSoftmax`).
+#[allow(clippy::too_many_arguments)]
+pub fn custom_call_with_layouts(
+    target: &str,
+    inputs: &[&Tensor],
+    output_specs: &[(&[usize], Dtype)],
+    backend_config: &str,
+    api_version: i32,
+    has_side_effect: bool,
+    operand_layouts: Option<Vec<Vec<i64>>>,
+    result_layouts: Option<Vec<Vec<i64>>>,
+) -> Vec<Tensor> {
     if output_specs.is_empty() {
         return Vec::new();
     }
@@ -267,6 +292,8 @@ pub fn custom_call(
                     api_version,
                     has_side_effect,
                     result_types: result_types.clone(),
+                    operand_layouts: operand_layouts.clone(),
+                    result_layouts: result_layouts.clone(),
                 },
                 in_ids,
                 first_shape,
@@ -316,6 +343,8 @@ pub fn custom_call(
                     api_version,
                     has_side_effect,
                     result_types: result_types.clone(),
+                    operand_layouts: operand_layouts.clone(),
+                    result_layouts: result_layouts.clone(),
                 },
                 in_ids,
                 sh.clone(),
@@ -327,13 +356,15 @@ pub fn custom_call(
     }
 
     match crate::transform::eval(|| {
-        custom_call(
+        custom_call_with_layouts(
             target,
             inputs,
             output_specs,
             backend_config,
             api_version,
             has_side_effect,
+            operand_layouts.clone(),
+            result_layouts.clone(),
         )
     }) {
         Ok(v) => v,

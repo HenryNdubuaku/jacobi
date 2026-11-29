@@ -66,7 +66,8 @@ pub use runtime::{
 pub use tensor::{Tensor, einsum, einsum_in};
 pub use transform::{
     EfficientGrad, EfficientGradConfig, FactoredTensor, JitFn, Mesh, NamedSharding, PartitionSpec,
-    PendingCall, PmapFn, ShardMapFn, TensorSpec, all_gather, all_gather_axis, axis_index, barrier,
+    PendingCall, PmapFn, ShardMapFn, TensorSpec, all_gather, all_gather_axis, all_to_all_axis,
+    axis_index, barrier,
     barrier_on, checkpoint, cond, custom_vjp, efficient_grad, efficient_grad_with, eval,
     eval_shape, for_loop, gather_shards, grad, hessian, hvp, jacfwd, jacobian, jit, jit_autocast, jit_on,
     jvp, pmap, pmap_on, pmax, pmax_axis, pmean, pmean_axis, pmin, pmin_axis, psum, psum_axis,
@@ -99,7 +100,7 @@ pub mod prelude {
         ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, Layer, LayerNorm, Linear,
         LoraLinear, MoeDispatchConfig, MultiheadAttention, RmsNorm, RoPE, Sequential,
         chunked_cross_entropy, chunked_lm_head_loss, moe_swiglu_dispatch,
-        moe_swiglu_dispatch_local,
+        moe_swiglu_dispatch_all_to_all, moe_swiglu_dispatch_local,
     };
     pub use crate::optim::{self, Adam, AdamW, EfficientAdamW, Ema, Muon, RMSprop, Sgd};
     pub use crate::rng::{
@@ -115,7 +116,7 @@ pub mod prelude {
     pub use crate::transform::{
         EfficientGrad, EfficientGradConfig, FactoredTensor, JitFn, Mesh, NamedSharding,
         PartitionSpec, PendingCall, PmapFn, ShardMapFn, TensorSpec, all_gather, all_gather_axis,
-        axis_index, barrier, barrier_on, checkpoint, cond, custom_vjp, efficient_grad,
+        all_to_all_axis, axis_index, barrier, barrier_on, checkpoint, cond, custom_vjp, efficient_grad,
         efficient_grad_with, eval, eval_shape, for_loop, gather_shards, grad, hessian, hvp, jacfwd,
         jacobian, jit, jit_autocast, jit_on, jvp, pmap, pmap_on, pmax, pmax_axis, pmean,
         pmean_axis, pmin, pmin_axis, psum, psum_axis, remat, replica_id, replicate, replicate_n,

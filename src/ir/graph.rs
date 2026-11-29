@@ -304,6 +304,14 @@ pub enum OpKind {
         replica_groups: Vec<Vec<i64>>,
         channel_id: Option<i64>,
     },
+    /// Cross-replica / cross-partition collective all-to-all (`stablehlo.all_to_all`).
+    AllToAll {
+        split_dim: usize,
+        concat_dim: usize,
+        split_count: usize,
+        replica_groups: Vec<Vec<i64>>,
+        channel_id: Option<i64>,
+    },
     /// Current device replica or SPMD partition ID (`stablehlo.replica_id` / `stablehlo.partition_id`).
     ReplicaId {
         is_partition: bool,
@@ -319,6 +327,8 @@ pub enum OpKind {
         api_version: i32,
         has_side_effect: bool,
         result_types: Vec<(Vec<usize>, Dtype)>,
+        operand_layouts: Option<Vec<Vec<i64>>>,
+        result_layouts: Option<Vec<Vec<i64>>>,
     },
     While {
         iter_args: Vec<usize>,
@@ -398,6 +408,7 @@ impl Graph {
                 | OpKind::Case { .. }
                 | OpKind::AllReduce { .. }
                 | OpKind::AllGather { .. }
+                | OpKind::AllToAll { .. }
                 | OpKind::ReplicaId { .. }
                 | OpKind::ShardingConstraint { .. }
                 | OpKind::CustomCall { .. }

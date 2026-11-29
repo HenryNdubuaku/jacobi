@@ -360,30 +360,33 @@ pub(crate) fn should_factorize(shape: &[usize], dtype: Dtype, cfg: EfficientGrad
 /// Factorize a single gradient tensor `g` (`[...batch, m, n]`) into a [`FactoredTensor`] using
 /// randomized subspace power iteration (or optional warm-started basis `warm_basis`) and
 /// Newton-Schulz orthonormalization.
+fn pmean_over_axes(t: &Tensor, axes: &[&str]) -> Tensor {
+    let mut cur = t.clone();
+    for &ax in axes {
+        cur = crate::transform::pmean_axis(&cur, ax);
+    }
+    cur
+}
+
 pub(crate) fn factorize_grad_tensor(
     g: &Tensor,
     cfg: EfficientGradConfig,
     warm_basis: Option<&Tensor>,
 ) -> FactoredTensor {
-    factorize_grad_tensor_dp(g, cfg, warm_basis, None)
+    factorize_grad_tensor_axes(g, cfg, warm_basis, &[])
 }
 
 /// Factorize a single gradient tensor `g` (`[...batch, m, n]`) into a [`FactoredTensor`],
-/// optionally averaging the tiny low-rank range sketch and projected gradient across data-parallel
-/// mesh axis `dp_axis` (>95% less inter-node communication than dense DDP gradient reduction).
-pub(crate) fn factorize_grad_tensor_dp(
+/// optionally averaging the tiny low-rank range sketch and projected gradient across `sync_axes`.
+pub(crate) fn factorize_grad_tensor_axes(
     g: &Tensor,
     cfg: EfficientGradConfig,
     warm_basis: Option<&Tensor>,
-    dp_axis: Option<&str>,
+    sync_axes: &[&str],
 ) -> FactoredTensor {
     let shape = g.shape();
     if !should_factorize(&shape, g.dtype(), cfg) {
-        let g_sync = match dp_axis {
-            Some(ax) => crate::transform::pmean_axis(g, ax),
-            None => g.clone(),
-        };
-        return FactoredTensor::dense(g_sync);
+        return FactoredTensor::dense(pmean_over_axes(g, sync_axes));
     }
     let work_dt = state_dtype(g.dtype());
     let g_work = if g.dtype() == work_dt {
@@ -442,17 +445,17 @@ pub(crate) fn factorize_grad_tensor_dp(
         }
     }
 
-    // Step 2: synchronize tiny range sketch across DP (so all replicas compute identical Q)
+    // Step 2: synchronize tiny range sketch across sync axes (so all replicas compute identical Q)
     // and orthonormalize columns of Y -> Q: [...batch, small, r].
-    if let Some(ax) = dp_axis {
-        y = crate::transform::pmean_axis(&y, ax);
+    if !sync_axes.is_empty() {
+        y = pmean_over_axes(&y, sync_axes);
     }
     let q = orthonormalize_columns(&y);
     // Step 3: project mat onto Q -> proj = Q^T @ mat: [...batch, r, large], then average in
-    // compressed low-rank space across DP (>95% less inter-node gradient traffic than dense DDP).
+    // compressed low-rank space across sync axes (>95% less inter-node traffic than dense DDP).
     let mut proj = transpose_last2(&q).matmul(&mat);
-    if let Some(ax) = dp_axis {
-        proj = crate::transform::pmean_axis(&proj, ax);
+    if !sync_axes.is_empty() {
+        proj = pmean_over_axes(&proj, sync_axes);
     }
 
     if basis_on_right {
@@ -549,29 +552,30 @@ pub fn value_and_efficient_grad_warm<P: Module>(
     bases: &[Option<Tensor>],
     cfg: EfficientGradConfig,
 ) -> (Tensor, EfficientGrad<P>) {
-    value_and_efficient_grad_warm_dp(f, params, bases, cfg, None)
+    value_and_efficient_grad_warm_axes(f, params, bases, cfg, &[], &[])
 }
 
-/// Data-parallel warm-started `(loss, EfficientGrad<P>)` that averages loss and compressed
-/// low-rank gradient factors across mesh axis `dp_axis` (>95% less inter-node traffic).
-pub(crate) fn value_and_efficient_grad_warm_dp<P: Module>(
+/// Hybrid DP/EP warm-started `(loss, EfficientGrad<P>)` that averages loss across `loss_axes`
+/// and synchronizes each leaf's compressed low-rank gradient across `leaf_axes[i]` (>95% less
+/// communication volume than dense gradient all-reduce).
+pub(crate) fn value_and_efficient_grad_warm_axes<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
     bases: &[Option<Tensor>],
     cfg: EfficientGradConfig,
-    dp_axis: Option<&str>,
+    loss_axes: &[&str],
+    leaf_axes: &[Vec<&str>],
 ) -> (Tensor, EfficientGrad<P>) {
     let run = || {
         let (mut loss, dense_grads) = value_and_grad(&f, params);
-        if let Some(ax) = dp_axis {
-            loss = crate::transform::pmean_axis(&loss, ax);
-        }
+        loss = pmean_over_axes(&loss, loss_axes);
         let factored: Vec<FactoredTensor> = leaves(&dense_grads)
             .iter()
             .enumerate()
             .map(|(i, g)| {
                 let wb = bases.get(i).and_then(|o| o.as_ref());
-                factorize_grad_tensor_dp(g, cfg, wb, dp_axis)
+                let axes = leaf_axes.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                factorize_grad_tensor_axes(g, cfg, wb, axes)
             })
             .collect();
         (loss, EfficientGrad::from_leaves(factored, cfg.rank))
@@ -597,22 +601,18 @@ pub(crate) fn value_and_efficient_grad_warm_dp<P: Module>(
 
 /// Project a gradient tensor directly onto a fixed orthonormal basis `q_prev` without
 /// running power iteration or Newton-Schulz (1 low-rank matmul: `O(m n r)`).
-pub(crate) fn project_grad_tensor_dp(
+pub(crate) fn project_grad_tensor_axes(
     g: &Tensor,
     cfg: EfficientGradConfig,
     q_prev: Option<&Tensor>,
-    dp_axis: Option<&str>,
+    sync_axes: &[&str],
 ) -> FactoredTensor {
     let shape = g.shape();
     if !should_factorize(&shape, g.dtype(), cfg) {
-        let g_sync = match dp_axis {
-            Some(ax) => crate::transform::pmean_axis(g, ax),
-            None => g.clone(),
-        };
-        return FactoredTensor::dense(g_sync);
+        return FactoredTensor::dense(pmean_over_axes(g, sync_axes));
     }
     let Some(basis) = q_prev else {
-        return factorize_grad_tensor_dp(g, cfg, None, dp_axis);
+        return factorize_grad_tensor_axes(g, cfg, None, sync_axes);
     };
     let work_dt = state_dtype(g.dtype());
     let g_work = if g.dtype() == work_dt {
@@ -627,8 +627,8 @@ pub(crate) fn project_grad_tensor_dp(
     if basis_on_right {
         // basis is Q^T: [...batch, r, n], left = G @ Q: [...batch, m, r]
         let mut left = g.matmul(&transpose_last2(basis));
-        if let Some(ax) = dp_axis {
-            left = crate::transform::pmean_axis(&left, ax);
+        if !sync_axes.is_empty() {
+            left = pmean_over_axes(&left, sync_axes);
         }
         FactoredTensor {
             left,
@@ -638,8 +638,8 @@ pub(crate) fn project_grad_tensor_dp(
     } else {
         // basis is Q: [...batch, m, r], right = Q^T @ G: [...batch, r, n]
         let mut right = transpose_last2(basis).matmul(g);
-        if let Some(ax) = dp_axis {
-            right = crate::transform::pmean_axis(&right, ax);
+        if !sync_axes.is_empty() {
+            right = pmean_over_axes(&right, sync_axes);
         }
         FactoredTensor {
             left: basis.clone(),
@@ -649,26 +649,19 @@ pub(crate) fn project_grad_tensor_dp(
     }
 }
 
-/// Data-parallel periodic subspace-refresh variant of [`value_and_efficient_grad_warm`].
-///
-/// When `should_refresh` is true (e.g. every `update_proj_gap` steps), updates the orthonormal
-/// basis via power iteration + Newton-Schulz; otherwise projects directly onto `bases` via a
-/// single low-rank matmul inside a compiled `stablehlo.if` conditional. When `dp_axis` is
-/// `Some(axis)`, averages the loss and compressed low-rank gradient factors across `axis`
-/// (>95% less inter-node gradient communication than dense BF16 DDP).
-pub(crate) fn value_and_efficient_grad_periodic_dp<P: Module>(
+/// Hybrid DP/EP periodic subspace-refresh variant of [`value_and_efficient_grad_warm`].
+pub(crate) fn value_and_efficient_grad_periodic_axes<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
     bases: &[Option<Tensor>],
     should_refresh: &Tensor,
     cfg: EfficientGradConfig,
-    dp_axis: Option<&str>,
+    loss_axes: &[&str],
+    leaf_axes: &[Vec<&str>],
 ) -> (Tensor, EfficientGrad<P>) {
     let run = || {
         let (mut loss, dense_grads) = value_and_grad(&f, params);
-        if let Some(ax) = dp_axis {
-            loss = crate::transform::pmean_axis(&loss, ax);
-        }
+        loss = pmean_over_axes(&loss, loss_axes);
         let d_leaves = leaves(&dense_grads);
         let bases_vec: Vec<Option<Tensor>> = bases.to_vec();
         let factored = crate::transform::cond(
@@ -680,7 +673,8 @@ pub(crate) fn value_and_efficient_grad_periodic_dp<P: Module>(
                     .enumerate()
                     .map(|(i, g)| {
                         let wb = bs.get(i).and_then(|o| o.as_ref());
-                        factorize_grad_tensor_dp(g, cfg, wb, dp_axis)
+                        let axes = leaf_axes.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                        factorize_grad_tensor_axes(g, cfg, wb, axes)
                     })
                     .collect();
                 EfficientGrad::from_leaves(ls, cfg.rank)
@@ -691,7 +685,8 @@ pub(crate) fn value_and_efficient_grad_periodic_dp<P: Module>(
                     .enumerate()
                     .map(|(i, g)| {
                         let wb = bs.get(i).and_then(|o| o.as_ref());
-                        project_grad_tensor_dp(g, cfg, wb, dp_axis)
+                        let axes = leaf_axes.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                        project_grad_tensor_axes(g, cfg, wb, axes)
                     })
                     .collect();
                 EfficientGrad::from_leaves(ls, cfg.rank)

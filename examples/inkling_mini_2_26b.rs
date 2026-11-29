@@ -207,12 +207,11 @@ impl InklingShard {
         let l = cfg.num_hidden_layers;
         let qd = cfg.num_attention_heads * cfg.head_dim;
         let kvd = cfg.num_key_value_heads * cfg.head_dim;
-        let v_local = cfg.vocab_size / ep_size;
         let e_local = cfg.n_routed_experts / ep_size;
         let w_dt = if cfg.use_fp8 { Dtype::F8E4M3FN } else { Dtype::BF16 };
         Self {
-            embed_w: Tensor::spec(&[v_local, h], Dtype::BF16),
-            lm_head_w: Tensor::spec(&[h, v_local], Dtype::BF16),
+            embed_w: Tensor::spec(&[cfg.vocab_size, h], Dtype::BF16),
+            lm_head_w: Tensor::spec(&[h, cfg.vocab_size], Dtype::BF16),
             final_norm_g: Tensor::spec(&[h], Dtype::F32),
             attn_norm_g: Tensor::spec(&[l, h], Dtype::F32),
             wq: Tensor::spec(&[l, h, qd], w_dt),
@@ -232,21 +231,20 @@ impl InklingShard {
     }
 
     /// Initialize one device's local shard directly in device HBM (called inside `shard_map` so
-    /// all 16 GPUs initialize their ~3.2 GB shards in parallel with zero host-RAM staging).
+    /// all GPUs initialize their shards in parallel with zero host-RAM staging).
     fn init_local(cfg: &InklingConfig, ep_size: usize) -> Self {
         let h = cfg.hidden_size;
         let l = cfg.num_hidden_layers;
         let qd = cfg.num_attention_heads * cfg.head_dim;
         let kvd = cfg.num_key_value_heads * cfg.head_dim;
-        let v_local = cfg.vocab_size / ep_size;
         let e_local = cfg.n_routed_experts / ep_size;
         let scale = 1.0 / (h as f64).sqrt();
         let moe_scale = 1.0 / (cfg.intermediate_size as f64).sqrt();
         let w_dt = if cfg.use_fp8 { Dtype::F8E4M3FN } else { Dtype::BF16 };
 
         Self {
-            embed_w: (Tensor::randn(&[v_local, h]) * 0.02).to_bf16(),
-            lm_head_w: (Tensor::randn(&[h, v_local]) * 0.02).to_bf16(),
+            embed_w: (Tensor::randn(&[cfg.vocab_size, h]) * 0.02).to_bf16(),
+            lm_head_w: (Tensor::randn(&[h, cfg.vocab_size]) * 0.02).to_bf16(),
             final_norm_g: Tensor::ones(&[h]),
             attn_norm_g: Tensor::ones(&[l, h]),
             wq: (Tensor::randn(&[l, h, qd]) * scale).cast(w_dt),
@@ -331,11 +329,12 @@ impl InklingShard {
         let (top_vals, top_idx) = r_logits.top_k(cfg.num_experts_per_tok);
         let r_weights = top_vals.softmax() * cfg.route_scale; // [S, K]
 
-        // Native capacity-bounded sparse SwiGLU MoE dispatch (12.8x fewer FLOPs & HBM than dense einsum).
+        // Native token-sharded All-to-All sparse SwiGLU MoE dispatch (O(S_local * K) routing +
+        // 8x independent DP/SP Attention/Norms across EP ranks).
         let moe_cfg = MoeDispatchConfig::default()
             .softcap(cfg.mlp_gate_softcap, cfg.mlp_up_softcap)
             .native_fp8_dot(cfg.use_fp8 && cfg.native_fp8_dot);
-        let moe_out = moe_swiglu_dispatch(
+        let moe_out = moe_swiglu_dispatch_all_to_all(
             &m_in,
             &top_idx,
             &r_weights,
@@ -351,26 +350,13 @@ impl InklingShard {
         &x + &moe_out
     }
 
-    /// Full 48-visit looped forward pass returning final normalized hidden states `[B, T, H]`.
+    /// Full 48-visit looped forward pass returning final normalized hidden states `[B_local, T, H]`.
     fn forward_hidden(&self, cfg: &InklingConfig, ep_size: usize, token_ids: &Tensor) -> Tensor {
         let shape = token_ids.shape();
         let (b, t) = (shape[0], shape[1]);
-        let v_local = cfg.vocab_size / ep_size;
 
-        // Vocab-parallel embedding lookup (1 small AllReduce across EP axis)
-        let mut h = if ep_size == 1 {
-            self.embed_w.take(token_ids)
-        } else {
-            let rank = axis_index("ep").to_f32();
-            let offset = &rank * (v_local as f64);
-            let local_ids = token_ids.to_f32() - offset;
-            let in_range = local_ids
-                .ge_scalar(0.0)
-                .logical_and(&local_ids.lt_scalar(v_local as f64));
-            let safe_ids = local_ids.clamp(0.0, (v_local - 1) as f64).to_i32();
-            let emb_local = self.embed_w.take(&safe_ids) * in_range.to_bf16().unsqueeze(2);
-            psum_axis(&emb_local, "ep")
-        };
+        // Local embedding lookup on this GPU's independent token shard (zero embedding AllReduce).
+        let mut h = self.embed_w.take(token_ids);
 
         let rope = RoPE::new(cfg.head_dim, t.max(64));
 
@@ -437,11 +423,32 @@ impl InklingShard {
     ) -> Tensor {
         let h_out = self.forward_hidden(cfg, ep_size, token_ids);
         let cap = cfg.final_logit_softcapping;
-        chunked_lm_head_loss(&h_out, &self.lm_head_w, 4096, |logits| {
+        chunked_lm_head_loss(&h_out, &self.lm_head_w, 2048, |logits| {
             let l = softcap(&logits, cap).to_f32();
             if squared { (&l * &l).mean() } else { l.mean() }
         })
     }
+}
+
+fn sync_replicated_inkling_grads(mut g: InklingShard, ep_size: usize) -> InklingShard {
+    if ep_size <= 1 {
+        return g;
+    }
+    g.embed_w = psum_axis(&g.embed_w, "ep");
+    g.lm_head_w = psum_axis(&g.lm_head_w, "ep");
+    g.final_norm_g = psum_axis(&g.final_norm_g, "ep");
+    g.attn_norm_g = psum_axis(&g.attn_norm_g, "ep");
+    g.wq = psum_axis(&g.wq, "ep");
+    g.wk = psum_axis(&g.wk, "ep");
+    g.wv = psum_axis(&g.wv, "ep");
+    g.wo = psum_axis(&g.wo, "ep");
+    g.sconv_w = psum_axis(&g.sconv_w, "ep");
+    g.mlp_norm_g = psum_axis(&g.mlp_norm_g, "ep");
+    g.router_w = psum_axis(&g.router_w, "ep");
+    g.router_b = psum_axis(&g.router_b, "ep");
+    g.loop_gate_down = psum_axis(&g.loop_gate_down, "ep");
+    g.loop_gate_up = psum_axis(&g.loop_gate_up, "ep");
+    g
 }
 
 fn main() -> Result<()> {
@@ -499,12 +506,13 @@ fn main() -> Result<()> {
         ep_size
     };
 
+    let global_batch = batch * ep_size;
     let total_params = cfg.total_physical_params();
     let bpp = if cfg.use_fp8 { 1.0 } else { 2.0 };
     let per_gpu_gb = (total_params as f64 * bpp) / (ep_size as f64 * 1e9);
     if proc_id == 0 {
         println!(
-            "Inkling-2-Mini ({}, {}) on {} x {} (EP={}, nodes={})",
+            "Inkling-2-Mini ({}, {}) on {} x {} (EP={} token-sharded AllToAll, nodes={})",
             if small { "small" } else { "26B" },
             if cfg.use_fp8 { "FP8" } else { "BF16" },
             ep_size,
@@ -521,11 +529,12 @@ fn main() -> Result<()> {
             cfg.num_experts_per_tok
         );
         println!(
-            "  total params: {:.2}B (~{:.2} GB {}/GPU), batch={}, seq_len={}",
+            "  total params: {:.2}B (~{:.2} GB {}/GPU), batch={} (global={}), seq_len={}",
             total_params as f64 / 1e9,
             per_gpu_gb,
             if cfg.use_fp8 { "FP8" } else { "BF16" },
             batch,
+            global_batch,
             seq_len
         );
     }
@@ -568,10 +577,17 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
             move |(shard, ids): (InklingShard, Tensor)| {
-                let (loss, grads) = value_and_grad(
-                    |p: InklingShard| p.forward_loss(&cfg_tr, ep_size, &ids, true),
+                let (mut loss, grads) = value_and_grad(
+                    |p: InklingShard| {
+                        let l = p.forward_loss(&cfg_tr, ep_size, &ids, true);
+                        if ep_size > 1 { l * (1.0 / ep_size as f64) } else { l }
+                    },
                     &shard,
                 );
+                if ep_size > 1 {
+                    loss = psum_axis(&loss, "ep");
+                }
+                let grads = sync_replicated_inkling_grads(grads, ep_size);
                 let next = jacobi::module_zip_map(&shard, &grads, |p, g| {
                     (p.to_f32() - g.to_f32() * 1e-4).cast(p.dtype())
                 })
@@ -597,10 +613,17 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
             move |(mut shard, mut opt, ids): (InklingShard, AdamW<InklingShard>, Tensor)| {
-                let (loss, grads) = value_and_grad(
-                    |p: InklingShard| p.forward_loss(&cfg_tr, ep_size, &ids, true),
+                let (mut loss, grads) = value_and_grad(
+                    |p: InklingShard| {
+                        let l = p.forward_loss(&cfg_tr, ep_size, &ids, true);
+                        if ep_size > 1 { l * (1.0 / ep_size as f64) } else { l }
+                    },
                     &shard,
                 );
+                if ep_size > 1 {
+                    loss = psum_axis(&loss, "ep");
+                }
+                let grads = sync_replicated_inkling_grads(grads, ep_size);
                 opt.step(&mut shard, &grads);
                 (shard, opt, loss)
             },
@@ -628,10 +651,18 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
             move |(mut shard, mut opt, ids): (InklingShard, EfficientAdamW<InklingShard>, Tensor)| {
-                let (loss, grads) = opt.value_and_grad(
-                    |p: InklingShard| p.forward_loss(&cfg_tr, ep_size, &ids, true),
-                    &shard,
-                );
+                let loss_fn = |p: InklingShard| p.forward_loss(&cfg_tr, ep_size, &ids, true);
+                let (loss, grads) = if ep_size > 1 {
+                    opt.value_and_grad_hybrid(loss_fn, &shard, &["ep"], |name| {
+                        if name.starts_with("w_") {
+                            vec![]
+                        } else {
+                            vec!["ep"]
+                        }
+                    })
+                } else {
+                    opt.value_and_grad(loss_fn, &shard)
+                };
                 opt.step(&mut shard, &grads);
                 (shard, opt, loss)
             },
@@ -673,12 +704,15 @@ fn main() -> Result<()> {
         );
     }
 
-    // 3. Benchmark distributed 48-visit forward pass (weights stay resident on device!)
-    let tokens_host: Vec<i32> = (0..(batch * seq_len))
-        .map(|i| ((i * 131 + 7) % cfg.vocab_size) as i32)
-        .collect();
-    let base_ids = Tensor::from_i32(&tokens_host, &[batch, seq_len]);
-    let rep_ids = replicate_n(&base_ids, local_shards)?;
+    // 3. Benchmark distributed 48-visit forward pass (each GPU processes its own independent batch!)
+    let mut rep_ids = Vec::with_capacity(local_shards);
+    for d in 0..local_shards {
+        let rank_off = (proc_id * local_shards + d) * 1009;
+        let tokens_host: Vec<i32> = (0..(batch * seq_len))
+            .map(|i| (((i + rank_off) * 131 + 7) % cfg.vocab_size) as i32)
+            .collect();
+        rep_ids.push(Tensor::from_i32(&tokens_host, &[batch, seq_len]).to_device(d)?);
+    }
 
     if let Some(ref fwd_fn) = fwd_fn {
         let sref = shards.as_ref().unwrap();
@@ -706,7 +740,7 @@ fn main() -> Result<()> {
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let median_s = times[times.len() / 2];
-        let tok_per_s = (batch * seq_len) as f64 / median_s;
+        let tok_per_s = (global_batch * seq_len) as f64 / median_s;
         println!(
             "  forward median ({} runs): {:.4}s ({:.1} tok/s across {} GPUs, {} logical layers)",
             runs,
@@ -762,7 +796,7 @@ fn main() -> Result<()> {
             "  distributed BF16 train median ({} runs): {:.4}s ({:.1} tok/s, loss={:.6})",
             train_runs,
             tr_med,
-            (batch * seq_len) as f64 / tr_med,
+            (global_batch * seq_len) as f64 / tr_med,
             last_loss
         );
     }
@@ -832,7 +866,7 @@ fn main() -> Result<()> {
             "  full AdamW train median ({} runs): {:.4}s ({:.1} tok/s, loss={:.6})",
             runs,
             aw_med,
-            (batch * seq_len) as f64 / aw_med,
+            (global_batch * seq_len) as f64 / aw_med,
             last_loss
         );
     }
@@ -908,7 +942,7 @@ fn main() -> Result<()> {
             eff_rank,
             eff_runs,
             eff_med,
-            (batch * seq_len) as f64 / eff_med,
+            (global_batch * seq_len) as f64 / eff_med,
             last_loss
         );
     }

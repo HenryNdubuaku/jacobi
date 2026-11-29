@@ -187,6 +187,33 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
                 out
             )
         }
+        OpKind::AllToAll {
+            split_dim,
+            concat_dim,
+            split_count,
+            replica_groups,
+            channel_id,
+        } => {
+            let rg = format_replica_groups(replica_groups);
+            let ch = match channel_id {
+                Some(cid) => format!(
+                    "channel_handle = #stablehlo.channel_handle<handle = {}, type = 1>, ",
+                    cid
+                ),
+                None => String::new(),
+            };
+            format!(
+                "\"stablehlo.all_to_all\"({}) {{split_dimension = {} : i64, concat_dimension = {} : i64, split_count = {} : i64, {}replica_groups = {}}} : ({}) -> {}",
+                arg(0),
+                split_dim,
+                concat_dim,
+                split_count,
+                ch,
+                rg,
+                t(0),
+                out
+            )
+        }
         OpKind::ReplicaId { is_partition } => {
             if *is_partition {
                 "\"stablehlo.partition_id\"() : () -> tensor<ui32>".to_string()
@@ -989,6 +1016,17 @@ fn write_all_reduce(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     ));
 }
 
+fn format_layouts_attr(name: &str, layouts: &[Vec<i64>]) -> String {
+    let items: Vec<String> = layouts
+        .iter()
+        .map(|l| {
+            let elems: Vec<String> = l.iter().map(|v| v.to_string()).collect();
+            format!("dense<[{}]> : tensor<{}xindex>", elems.join(", "), l.len())
+        })
+        .collect();
+    format!(", {name} = [{}]", items.join(", "))
+}
+
 fn write_custom_call(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
     let OpKind::CustomCall {
         target,
@@ -996,6 +1034,8 @@ fn write_custom_call(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
         api_version,
         has_side_effect,
         result_types,
+        operand_layouts,
+        result_layouts,
     } = &nodes[id].kind
     else {
         unreachable!()
@@ -1040,9 +1080,17 @@ fn write_custom_call(s: &mut String, id: usize, nodes: &[Node], indent: usize) {
             backend_config.replace('\\', "\\\\").replace('"', "\\\"")
         )
     };
+    let op_lay = operand_layouts
+        .as_deref()
+        .map(|l| format_layouts_attr("operand_layouts", l))
+        .unwrap_or_default();
+    let res_lay = result_layouts
+        .as_deref()
+        .map(|l| format_layouts_attr("result_layouts", l))
+        .unwrap_or_default();
     let escaped_target = target.replace('\\', "\\\\").replace('"', "\\\"");
     s.push_str(&format!(
-        "{ind}{head} = \"stablehlo.custom_call\"({}) {{api_version = {api_version} : i32, {bc_attr}, call_target_name = \"{escaped_target}\", has_side_effect = {has_side_effect}}} : ({}) -> {ret_sig}\n",
+        "{ind}{head} = \"stablehlo.custom_call\"({}) {{api_version = {api_version} : i32, {bc_attr}, call_target_name = \"{escaped_target}\", has_side_effect = {has_side_effect}{op_lay}{res_lay}}} : ({}) -> {ret_sig}\n",
         args.join(", "),
         in_tys.join(", ")
     ));
@@ -1053,6 +1101,7 @@ fn has_side_effect(node: &Node) -> bool {
         &node.kind,
         OpKind::AllReduce { .. }
             | OpKind::AllGather { .. }
+            | OpKind::AllToAll { .. }
             | OpKind::OptBarrier
             | OpKind::CustomCall {
                 has_side_effect: true,

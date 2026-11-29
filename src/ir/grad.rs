@@ -751,6 +751,29 @@ impl Graph {
                 let dx = self.reshape(&gathered, ins[0].shape.clone());
                 Ok(vec![(ins[0].id, dx)])
             }
+            OpKind::AllToAll {
+                split_dim,
+                concat_dim,
+                split_count,
+                replica_groups,
+                channel_id,
+            } => {
+                // VJP of all_to_all(split_dim, concat_dim) is all_to_all(concat_dim, split_dim).
+                let next_ch = channel_id.map(|c| c + 100_000);
+                let dx = self.emit(
+                    OpKind::AllToAll {
+                        split_dim: *concat_dim,
+                        concat_dim: *split_dim,
+                        split_count: *split_count,
+                        replica_groups: replica_groups.clone(),
+                        channel_id: next_ch,
+                    },
+                    vec![g.id],
+                    ins[0].shape.clone(),
+                    g.dtype,
+                );
+                Ok(vec![(ins[0].id, dx)])
+            }
             OpKind::While { .. } => Err(Error::msg(
                 "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",
             )),

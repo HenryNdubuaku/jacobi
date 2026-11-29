@@ -111,6 +111,30 @@ impl Graph {
                 )))
             }
 
+            OpKind::AllToAll {
+                split_dim,
+                concat_dim,
+                split_count,
+                replica_groups,
+                channel_id,
+            } => {
+                let Some(da) = tan.get(&node.inputs[0]).cloned() else {
+                    return Ok(None);
+                };
+                Ok(Some(self.emit(
+                    OpKind::AllToAll {
+                        split_dim: *split_dim,
+                        concat_dim: *concat_dim,
+                        split_count: *split_count,
+                        replica_groups: replica_groups.clone(),
+                        channel_id: channel_id.map(|c| c + 200_000),
+                    },
+                    vec![da.id],
+                    out.shape,
+                    out.dtype,
+                )))
+            }
+
             OpKind::Barrier | OpKind::OptBarrier => Ok(tan.get(&node.inputs[0]).cloned()),
 
             OpKind::ShardingConstraint { sharding } => {

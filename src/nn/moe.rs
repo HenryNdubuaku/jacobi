@@ -7,7 +7,7 @@
 
 use crate::ir::graph::Dtype;
 use crate::tensor::{Tensor, einsum, einsum_in};
-use crate::transform::{axis_index, psum_axis};
+use crate::transform::{all_to_all_axis, axis_index, psum_axis};
 
 /// Configuration for [`moe_swiglu_dispatch`].
 #[derive(Debug, Clone, Copy)]
@@ -213,4 +213,113 @@ pub fn moe_swiglu_dispatch(
     } else {
         psum_axis(&local_out, ep_axis.unwrap_or("ep"))
     }
+}
+
+/// Token-sharded All-to-All sparse SwiGLU Mixture-of-Experts dispatch (`[S_local, H] -> [S_local, H]`).
+///
+/// Designed for high-MFU Data/Sequence-Parallel Attention + Expert-Parallel MoE training (the
+/// Megatron-Core / DeepEP pattern): each EP rank processes its own independent `S_local` tokens
+/// through Attention, Norms, and Router, then exchanges only the `K` active assignments per token
+/// via two `all_to_all_axis` collectives (dispatch + combine).
+///
+/// Uses `O(S_local * K)` `argsort` + prefix-sum slot packing with zero dense `[E, S]` one-hot
+/// tensors. Exact forward values and exact gradients for `x`, `top_weights`, `w_gate`, `w_up`,
+/// and `w_down` whenever routed counts stay within `capacity_factor * S_local * K / E`.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_swiglu_dispatch_all_to_all(
+    x: &Tensor,
+    top_idx: &Tensor,
+    top_weights: &Tensor,
+    w_gate: &Tensor,
+    w_up: &Tensor,
+    w_down: &Tensor,
+    n_experts_total: usize,
+    ep_size: usize,
+    ep_axis: Option<&str>,
+    cfg: MoeDispatchConfig,
+) -> Tensor {
+    let x_shape = x.shape();
+    let (s_local, h) = (x_shape[0], x_shape[1]);
+    let k = top_idx.shape()[1];
+    let e_local = w_gate.shape()[0];
+    let inter = w_gate.shape()[2];
+
+    // Single-GPU tiny decode fast path: gather only the K active experts per token.
+    if ep_size <= 1 && s_local <= 4 {
+        let flat_idx = top_idx.reshape(&[s_local * k]);
+        let wg_sel = w_gate.take(&flat_idx).reshape(&[s_local, k, h, inter]);
+        let wu_sel = w_up.take(&flat_idx).reshape(&[s_local, k, h, inter]);
+        let wd_sel = w_down.take(&flat_idx).reshape(&[s_local, k, inter, h]);
+        let gate = moe_dot("sh,skhi->ski", x, &wg_sel, cfg.native_fp8_dot);
+        let up = moe_dot("sh,skhi->ski", x, &wu_sel, cfg.native_fp8_dot);
+        let (gate, up) = shape_gate_up(gate, up, cfg);
+        let act = &(gate.silu() * up) * &top_weights.cast(gate.dtype()).unsqueeze(2);
+        return moe_dot("ski,skih->sh", &act, &wd_sel, cfg.native_fp8_dot);
+    }
+
+    let n_assign = s_local * k;
+    let raw_cap = ((n_assign as f64) / (n_experts_total.max(1) as f64) * cfg.capacity_factor)
+        .ceil() as usize;
+    let cap_send = raw_cap.max(8).div_ceil(8) * 8;
+    let total_slots = n_experts_total * cap_send;
+
+    // 1. O(S_local * K) argsort + prefix-sum slot packing into [E, cap_send] (zero [E, S] tensors!).
+    let flat_e = top_idx.reshape(&[n_assign]).to_i32();
+    let flat_w = top_weights.to_f32().reshape(&[n_assign]);
+    let flat_tok = Tensor::arange(0.0, s_local as f64, 1.0)
+        .to_i32()
+        .unsqueeze(1)
+        .broadcast_to(&[s_local, k])
+        .reshape(&[n_assign]);
+
+    let perm = flat_e.argsort();
+    let e_sorted = flat_e.take(&perm);
+    let tok_sorted = flat_tok.take(&perm);
+    let w_sorted = flat_w.take(&perm);
+
+    let counts = Tensor::ones(&[n_assign]).segment_sum(&e_sorted, n_experts_total);
+    let starts = counts.cumsum() - &counts;
+    let pos_in_sorted = Tensor::arange(0.0, n_assign as f64, 1.0);
+    let slot_in_e = &pos_in_sorted - &starts.take(&e_sorted);
+    let keep = slot_in_e.lt_scalar(cap_send as f64);
+
+    // Send overflow assignments to trailing sentinel slot `total_slots` so valid slots never collide.
+    let valid_dest = e_sorted.to_f32() * (cap_send as f64)
+        + slot_in_e.clamp(0.0, (cap_send - 1) as f64);
+    let sentinel = Tensor::full(&[n_assign], total_slots as f64, Dtype::F32);
+    let dest_idx = Tensor::where_select(&keep, &valid_dest, &sentinel).to_i32();
+
+    let packed_tok = Tensor::full(&[total_slots + 1], 0.0, Dtype::I32)
+        .scatter_set(0, &dest_idx, &tok_sorted)
+        .slice_axis(0, 0, total_slots);
+    let packed_w = Tensor::zeros(&[total_slots + 1])
+        .scatter_add(0, &dest_idx, &(&w_sorted * &keep.to_f32()))
+        .slice_axis(0, 0, total_slots);
+
+    // 2. Coalesced gather + All-to-All dispatch directly into [E_local, ep_size * cap_send, H].
+    let ax = ep_axis.unwrap_or("ep");
+    let send_x = x
+        .take(&packed_tok)
+        .reshape(&[ep_size.max(1), e_local, cap_send, h]);
+    let recv_x = if ep_size <= 1 {
+        send_x.squeeze(0)
+    } else {
+        all_to_all_axis(&send_x, ax, 0, 2).squeeze(0)
+    };
+
+    // 3. Local FP8/BF16 Tensor Core SwiGLU expert GEMMs.
+    let gate = moe_dot("ech,ehi->eci", &recv_x, w_gate, cfg.native_fp8_dot);
+    let up = moe_dot("ech,ehi->eci", &recv_x, w_up, cfg.native_fp8_dot);
+    let (gate, up) = shape_gate_up(gate, up, cfg);
+    let act = gate.silu() * up;
+    let y_recv = moe_dot("eci,eih->ech", &act, w_down, cfg.native_fp8_dot);
+
+    // 4. All-to-All combine back to token owners -> router weighting -> scatter-add to [S_local, H].
+    let y_back = if ep_size <= 1 {
+        y_recv.reshape(&[total_slots, h])
+    } else {
+        all_to_all_axis(&y_recv.unsqueeze(0), ax, 2, 0).reshape(&[total_slots, h])
+    };
+    let y_weighted = &y_back * &packed_w.cast(y_back.dtype()).unsqueeze(1);
+    y_weighted.segment_sum(&packed_tok, s_local)
 }

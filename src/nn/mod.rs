@@ -10,7 +10,10 @@ pub use layers::{
     BatchNorm2d, BatchNormStats, Dropout, Embedding, GroupNorm, LayerNorm, Linear, LoraLinear,
     RmsNorm,
 };
-pub use moe::{MoeDispatchConfig, moe_swiglu_dispatch, moe_swiglu_dispatch_local};
+pub use moe::{
+    MoeDispatchConfig, moe_swiglu_dispatch, moe_swiglu_dispatch_all_to_all,
+    moe_swiglu_dispatch_local,
+};
 pub use sequential::{Layer, Sequential};
 
 use crate::tensor::Tensor;
@@ -363,10 +366,12 @@ pub fn kv_cache_mask(max_seq_len: usize, step_len: usize, pos: &Tensor) -> Tenso
     k_pos.le(&q_pos).where_scalars(0.0, -1e9)
 }
 
-/// Emit an explicit NVIDIA cuDNN fused FlashAttention (`__cudnn$fmha`) `stablehlo.custom_call`.
+/// Emit an explicit NVIDIA cuDNN fused FlashAttention-2/3 (`__cudnn$fmhaSoftmax` forward +
+/// `__cudnn$fmhaSoftmaxBackward` via `custom_vjp`) `stablehlo.custom_call`.
 ///
-/// Expects `q`, `k`, `v` in `[B, H, S, D]` layout (`F16` or `BF16` on CUDA GPUs with cuDNN 8.9+).
-/// Returns the attention output tensor `[B, H, S_q, D]`.
+/// Expects `q` (`[B, H_q, S_q, D]`), `k` (`[B, H_kv, S_kv, D]`), and `v` (`[B, H_kv, S_kv, D]`)
+/// in `BF16` or `F16` on CUDA GPUs with cuDNN 9+ (`D <= 256`, multiple of 8). Supports MHA, GQA,
+/// and MQA natively in both forward and backward passes with O(N) HBM.
 pub fn cudnn_fmha_custom_call(
     q: &Tensor,
     k: &Tensor,
@@ -375,41 +380,112 @@ pub fn cudnn_fmha_custom_call(
     scale: f64,
 ) -> Tensor {
     let q_shape = q.shape();
+    let k_shape = k.shape();
     let v_shape = v.shape();
-    if q_shape.len() != 4 || v_shape.len() != 4 {
+    if q_shape.len() != 4 || k_shape.len() != 4 || v_shape.len() != 4 {
         return Tensor::from_error(crate::error::Error::msg(format!(
-            "cudnn_fmha_custom_call expects 4D [B, H, S, D] tensors, got q={:?}, v={:?}",
-            q_shape, v_shape
+            "cudnn_fmha_custom_call expects 4D [B, H, S, D] tensors, got q={:?}, k={:?}, v={:?}",
+            q_shape, k_shape, v_shape
         )));
     }
-    let out_shape = [q_shape[0], q_shape[1], q_shape[2], v_shape[3]];
+    let (b, h_q, s_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (h_kv, s_kv) = (k_shape[1], k_shape[2]);
+    let dt = q.dtype();
+    let elem = match dt {
+        crate::ir::graph::Dtype::BF16 => "BF16",
+        crate::ir::graph::Dtype::F16 => "F16",
+        _ => "BF16",
+    };
     let mask_type = if causal { "CAUSAL" } else { "NO_MASK" };
-    let backend_config = format!(
-        "{{\"fmha_scale\":{},\"mask_type\":\"{}\",\"dropout_rate\":0.0}}",
-        scale, mask_type
+    let shared_cfg = format!(
+        "\"algorithm\": {{\"algo_id\": \"0\", \"math_type\": \"TENSOR_OP_MATH\", \"tuning_knobs\": {{\"17\": \"1\", \"24\": \"0\"}}, \"is_cudnn_frontend\": true, \"workspace_size\": \"0\"}}, \"fmha_scale\": {scale:?}, \"intermediate_tensor_shape\": {{\"element_type\": \"{elem}\", \"dimensions\": [\"{b}\", \"{h_q}\", \"{s_q}\", \"{s_kv}\"], \"tuple_shapes\": [], \"layout\": {{\"dim_level_types\": [], \"dim_unique\": [], \"dim_ordered\": [], \"minor_to_major\": [\"3\", \"2\", \"1\", \"0\"], \"tiles\": [], \"element_size_in_bits\": \"0\", \"memory_space\": \"0\", \"index_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"pointer_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"dynamic_shape_metadata_prefix_bytes\": \"0\"}}, \"is_dynamic_dimension\": [false, false, false, false]}}, \"is_flash_attention\": true, \"mask_type\": \"{mask_type}\""
     );
-    let mut outs = crate::ffi::custom_call(
-        "__cudnn$fmha",
-        &[q, k, v],
-        &[(&out_shape, q.dtype())],
-        &backend_config,
-        2,
-        false,
+    let fwd_cfg = format!(
+        "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{{shared_cfg}, \"bmm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"3\"], \"lhs_batch_dimensions\": [\"0\", \"2\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": 0, \"max_seg_per_batch\": 1, \"is_paged_attention\": false}}}}"
     );
-    outs.pop().unwrap_or_else(|| {
-        Tensor::from_error(crate::error::Error::msg(
-            "__cudnn$fmha custom_call returned no output",
-        ))
-    })
+    let bwd_cfg = format!(
+        "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{{shared_cfg}, \"bmm1_grad_gemm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"2\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm1_grad_gemm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_grad_gemm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"2\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_grad_gemm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"3\"], \"lhs_batch_dimensions\": [\"0\", \"2\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": 0, \"max_seg_per_batch\": 1, \"is_paged_attention\": false}}}}"
+    );
+
+    crate::transform::custom_vjp(
+        &(q.clone(), k.clone(), v.clone()),
+        move |(q_in, k_in, v_in)| {
+            let q_bshd = q_in.permute(&[0, 2, 1, 3]);
+            let k_bshd = k_in.permute(&[0, 2, 1, 3]);
+            let v_bshd = v_in.permute(&[0, 2, 1, 3]);
+            let out_shape = [b, h_q, s_q, d];
+            let stats_shape = [b, h_q, s_q];
+            let scratch_shape = [0usize];
+            let outs = crate::ffi::custom_call_with_layouts(
+                "__cudnn$fmhaSoftmax",
+                &[&q_bshd, &k_bshd, &v_bshd],
+                &[
+                    (&out_shape, dt),
+                    (&stats_shape, crate::ir::graph::Dtype::F32),
+                    (&scratch_shape, crate::ir::graph::Dtype::U8),
+                ],
+                &fwd_cfg,
+                2,
+                false,
+                Some(vec![vec![3, 2, 1, 0], vec![3, 2, 1, 0], vec![3, 2, 1, 0]]),
+                Some(vec![vec![3, 1, 2, 0], vec![2, 1, 0], vec![0]]),
+            );
+            let out = outs[0].clone();
+            let stats = outs[1].clone();
+            (out.clone(), (q_bshd, k_bshd, v_bshd, stats, out))
+        },
+        move |(q_bshd, k_bshd, v_bshd, stats, out), dout| {
+            let dout_bshd = dout.cast(dt).permute(&[0, 2, 1, 3]);
+            let out_bshd = out.permute(&[0, 2, 1, 3]);
+            let dq_shape = [b, h_q, s_q, d];
+            let dk_shape = [b, h_kv, s_kv, d];
+            let dv_shape = [b, h_kv, s_kv, d];
+            let scratch_shape = [0usize];
+            let bwd_outs = crate::ffi::custom_call_with_layouts(
+                "__cudnn$fmhaSoftmaxBackward",
+                &[&q_bshd, &k_bshd, &v_bshd, &stats, &dout_bshd, &out_bshd],
+                &[
+                    (&dq_shape, dt),
+                    (&dk_shape, dt),
+                    (&dv_shape, dt),
+                    (&scratch_shape, crate::ir::graph::Dtype::U8),
+                ],
+                &bwd_cfg,
+                2,
+                false,
+                Some(vec![
+                    vec![3, 2, 1, 0],
+                    vec![3, 2, 1, 0],
+                    vec![3, 2, 1, 0],
+                    vec![2, 1, 0],
+                    vec![3, 2, 1, 0],
+                    vec![3, 2, 1, 0],
+                ]),
+                Some(vec![
+                    vec![3, 1, 2, 0],
+                    vec![3, 1, 2, 0],
+                    vec![3, 1, 2, 0],
+                    vec![0],
+                ]),
+            );
+            (
+                bwd_outs[0].clone(),
+                bwd_outs[1].clone(),
+                bwd_outs[2].clone(),
+            )
+        },
+    )
 }
 
 /// Fused FlashAttention over `[B, H_q, S_q, D]` queries and `[B, H_kv, S_kv, D]` keys/values
 /// (supports standard MHA, GQA, and MQA, causal masking, and custom scaling).
 ///
-/// When running on CUDA with `JACOBI_CUDNN_FMHA=1` and `F16`/`BF16` inputs, lowers directly to
-/// NVIDIA cuDNN's `__cudnn$fmha` custom call with custom backward support. On CPU, Metal, TPU,
-/// `F32`, or default CUDA (where XLA:GPU's cuDNN fMHA rewriter also fuses automatically), runs
-/// exact GQA-aware scaled dot-product attention with `f32` softmax.
+/// On CUDA GPUs (`BF16`/`F16`, `16 <= D <= 256` multiple of 8, `S >= 64`), automatically dispatches
+/// to NVIDIA cuDNN FlashAttention-2/3 (`__cudnn$fmhaSoftmax` + `__cudnn$fmhaSoftmaxBackward` via
+/// `custom_vjp`) for O(N) HBM and peak Tensor Core throughput in both forward and backward passes
+/// (set `JACOBI_CUDNN_FMHA=0` to disable). On larger head dims (e.g. `D = 512`), CPU, Metal, TPU,
+/// or `F32`, runs causal block-tiled FlashAttention (`Q_TILE = 512` with `remat`) for `S >= 1024`
+/// and exact 4D SDPA for short sequences.
 pub fn flash_attention(
     q: &Tensor,
     k: &Tensor,
@@ -436,8 +512,20 @@ pub fn flash_attention(
     }
     let scale_val = scale.unwrap_or_else(|| 1.0 / (d as f64).sqrt());
 
-    let use_cudnn = std::env::var("JACOBI_CUDNN_FMHA").ok().as_deref() == Some("1")
-        && q.dtype().is_low_precision()
+    let cudnn_disabled = std::env::var("JACOBI_CUDNN_FMHA").ok().as_deref() == Some("0");
+    let dt = q.dtype();
+    let use_cudnn = !cudnn_disabled
+        && matches!(
+            dt,
+            crate::ir::graph::Dtype::BF16 | crate::ir::graph::Dtype::F16
+        )
+        && k.dtype() == dt
+        && v.dtype() == dt
+        && d == d_v
+        && (16..=256).contains(&d)
+        && d % 8 == 0
+        && s_q >= 64
+        && s_kv >= 64
         && crate::runtime::backend_name().ok().as_deref() == Some("cuda");
     if use_cudnn {
         return cudnn_fmha_custom_call(q, k, v, causal, scale_val);

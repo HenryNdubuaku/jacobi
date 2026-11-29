@@ -503,7 +503,7 @@ impl<M: Module> EfficientAdamW<M> {
     /// subspace power iteration and Newton-Schulz orthogonalization; on intermediate steps,
     /// projects directly onto the current basis in a single low-rank matmul (`Q^T @ G`).
     pub fn value_and_grad(&self, f: impl Fn(M) -> Tensor, model: &M) -> (Tensor, EfficientGrad<M>) {
-        self.value_and_grad_inner(f, model, None)
+        self.value_and_grad_inner(f, model, &[], &[])
     }
 
     /// Data-parallel counterpart to [`Self::value_and_grad`] that averages the loss and
@@ -515,33 +515,55 @@ impl<M: Module> EfficientAdamW<M> {
         model: &M,
         dp_axis: &str,
     ) -> (Tensor, EfficientGrad<M>) {
-        self.value_and_grad_inner(f, model, Some(dp_axis))
+        let n_leaves = leaves(model).len();
+        let leaf_axes = vec![vec![dp_axis]; n_leaves];
+        self.value_and_grad_inner(f, model, &[dp_axis], &leaf_axes)
+    }
+
+    /// Hybrid DP/EP counterpart to [`Self::value_and_grad`] where each parameter leaf selects
+    /// which mesh axes to average its compressed low-rank gradient across (for example, syncing
+    /// replicated attention/norm weights across `["ep", "dp"]` while syncing EP-sharded expert
+    /// weights only across `["dp"]`).
+    pub fn value_and_grad_hybrid(
+        &self,
+        f: impl Fn(M) -> Tensor,
+        model: &M,
+        loss_axes: &[&str],
+        leaf_axes_fn: impl Fn(&str) -> Vec<&'static str>,
+    ) -> (Tensor, EfficientGrad<M>) {
+        let leaf_axes: Vec<Vec<&str>> = named_leaves(model)
+            .iter()
+            .map(|(name, _)| leaf_axes_fn(name))
+            .collect();
+        self.value_and_grad_inner(f, model, loss_axes, &leaf_axes)
     }
 
     fn value_and_grad_inner(
         &self,
         f: impl Fn(M) -> Tensor,
         model: &M,
-        dp_axis: Option<&str>,
+        loss_axes: &[&str],
+        leaf_axes: &[Vec<&str>],
     ) -> (Tensor, EfficientGrad<M>) {
         let bases = self.bases();
         let cfg = EfficientGradConfig::new(self.rank).min_dim(self.min_dim);
         if self.update_proj_gap <= 1 {
-            return crate::transform::value_and_efficient_grad_warm_dp(
-                f, model, &bases, cfg, dp_axis,
+            return crate::transform::value_and_efficient_grad_warm_axes(
+                f, model, &bases, cfg, loss_axes, leaf_axes,
             );
         }
         let gap = self.update_proj_gap as f64;
         let q_step = (&self.step / gap).floor();
         let rem = &self.step - q_step * gap;
         let should_refresh = rem.lt(&Tensor::scalar(0.5));
-        crate::transform::value_and_efficient_grad_periodic_dp(
+        crate::transform::value_and_efficient_grad_periodic_axes(
             f,
             model,
             &bases,
             &should_refresh,
             cfg,
-            dp_axis,
+            loss_axes,
+            leaf_axes,
         )
     }
 
