@@ -74,6 +74,22 @@ pub fn fp4_linear(linear: &Linear, x: &Tensor) -> Tensor {
     fp4_matmul(x, &linear.w) + &linear.b
 }
 
+pub(crate) fn ste_clamp_cast(x: &Tensor, dt: crate::ir::graph::Dtype) -> Tensor {
+    let orig_dt = x.dtype();
+    let lim = dt.max_finite();
+    crate::transform::custom_vjp(
+        x,
+        |t| (t.clamp(-lim, lim).cast(dt), ()),
+        |(), g| {
+            if g.dtype() == orig_dt {
+                g
+            } else {
+                g.cast(orig_dt)
+            }
+        },
+    )
+}
+
 pub fn quantized_matmul(x: &Tensor, w: &Tensor) -> Tensor {
     let w_dt = w.dtype();
     if !w_dt.is_fp8_or_fp4() {
@@ -84,10 +100,7 @@ pub fn quantized_matmul(x: &Tensor, w: &Tensor) -> Tensor {
         Some("cuda" | "tpu")
     );
     if native_dot {
-        let lim = w_dt.max_finite();
-        x.clamp(-lim, lim)
-            .cast(w_dt)
-            .matmul_in(w, crate::ir::graph::Dtype::BF16)
+        ste_clamp_cast(x, w_dt).matmul_in(w, crate::ir::graph::Dtype::BF16)
     } else {
         x.matmul(&w.to_bf16())
     }
@@ -118,8 +131,7 @@ pub fn quantized_linear(x: &Tensor, w_out_in: &Tensor) -> Tensor {
             Some("cuda" | "tpu")
         );
         if native_dot {
-            let lim = w_dt.max_finite();
-            let xq = x2.clamp(-lim, lim).cast(w_dt);
+            let xq = ste_clamp_cast(&x2, w_dt);
             crate::tensor::einsum_in("mk,nk->mn", &[&xq, w_out_in], crate::ir::graph::Dtype::BF16)
         } else {
             crate::tensor::einsum("mk,nk->mn", &[&x2, &w_out_in.to_bf16()])

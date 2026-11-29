@@ -1,10 +1,12 @@
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::ir::graph::{CheckpointedLoop, Dtype, FftKind, Graph, OpKind, Precision, Val};
 
 pub(crate) const FP8_GRAD_INV_SCALE: f64 = 1.0 / 256.0;
+
+type SliceCot = (usize, usize, usize, Val);
 
 thread_local! {
     static DEFER_FP8_GRAD_UNSCALE: Cell<bool> = const { Cell::new(false) };
@@ -37,6 +39,7 @@ impl Graph {
         let mut custom_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut case_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut fft_cots: HashMap<usize, (Option<Val>, Option<Val>)> = HashMap::new();
+        let mut slice_cots: HashMap<usize, Vec<SliceCot>> = HashMap::new();
         cot.insert(y.id, seed);
         let stop = targets.iter().map(|t| t.id).min().unwrap();
         if y.id > stop {
@@ -121,9 +124,22 @@ impl Graph {
                     }
                     continue;
                 }
+                if let Some(slices) = slice_cots.remove(&id) {
+                    let contribution = self.assemble_slice_cots(id, slices)?;
+                    let merged = self.merge_cot_val(cot.remove(&id), contribution)?;
+                    cot.insert(id, merged);
+                }
                 let Some(g) = cot.get(&id).cloned() else {
                     continue;
                 };
+                if let OpKind::Slice(dim, start, limit) = self.nodes[id].kind {
+                    let parent = self.nodes[id].inputs[0];
+                    slice_cots
+                        .entry(parent)
+                        .or_default()
+                        .push((dim, start, limit, g));
+                    continue;
+                }
                 if let OpKind::Proj(k) = self.nodes[id].kind {
                     let parent = self.nodes[id].inputs[0];
                     if matches!(
@@ -190,35 +206,18 @@ impl Graph {
                         continue;
                     }
                 }
-                for (input_id, mut contribution) in self.vjp(id, &g)? {
-                    let merged = match cot.remove(&input_id) {
-                        Some(mut prev) => {
-                            if prev.dtype != contribution.dtype {
-                                let target = if prev.dtype == Dtype::F64
-                                    || contribution.dtype == Dtype::F64
-                                {
-                                    Dtype::F64
-                                } else if prev.dtype == Dtype::F32
-                                    || contribution.dtype == Dtype::F32
-                                {
-                                    Dtype::F32
-                                } else {
-                                    Dtype::BF16
-                                };
-                                if prev.dtype != target {
-                                    prev = self.convert(&prev, target);
-                                }
-                                if contribution.dtype != target {
-                                    contribution = self.convert(&contribution, target);
-                                }
-                            }
-                            self.ewise("add", prev, contribution)?
-                        }
-                        None => contribution,
-                    };
+                for (input_id, contribution) in self.vjp(id, &g)? {
+                    let merged = self.merge_cot_val(cot.remove(&input_id), contribution)?;
                     cot.insert(input_id, merged);
                 }
             }
+        }
+        let mut remaining_slices: Vec<(usize, Vec<SliceCot>)> = slice_cots.into_iter().collect();
+        remaining_slices.sort_by_key(|(parent_id, _)| *parent_id);
+        for (parent_id, slices) in remaining_slices {
+            let contribution = self.assemble_slice_cots(parent_id, slices)?;
+            let merged = self.merge_cot_val(cot.remove(&parent_id), contribution)?;
+            cot.insert(parent_id, merged);
         }
         Ok(targets
             .iter()
@@ -233,6 +232,108 @@ impl Graph {
                 None => self.zeros_like(t),
             })
             .collect())
+    }
+
+    fn merge_cot_val(&mut self, prev: Option<Val>, mut contribution: Val) -> Result<Val> {
+        match prev {
+            Some(mut prev) => {
+                if prev.dtype != contribution.dtype {
+                    let target = if prev.dtype == Dtype::F64 || contribution.dtype == Dtype::F64 {
+                        Dtype::F64
+                    } else if prev.dtype == Dtype::F32 || contribution.dtype == Dtype::F32 {
+                        Dtype::F32
+                    } else {
+                        Dtype::BF16
+                    };
+                    if prev.dtype != target {
+                        prev = self.convert(&prev, target);
+                    }
+                    if contribution.dtype != target {
+                        contribution = self.convert(&contribution, target);
+                    }
+                }
+                self.ewise("add", prev, contribution)
+            }
+            None => Ok(contribution),
+        }
+    }
+
+    fn assemble_slice_cots(&mut self, parent_id: usize, slices: Vec<SliceCot>) -> Result<Val> {
+        let in_shape = self.nodes[parent_id].shape.clone();
+        let mut by_dim: BTreeMap<usize, Vec<(usize, usize, Val)>> = BTreeMap::new();
+        for (dim, start, limit, g) in slices {
+            by_dim.entry(dim).or_default().push((start, limit, g));
+        }
+        let mut total: Option<Val> = None;
+        for (dim, mut segs) in by_dim {
+            let mut target_dt = segs[0].2.dtype;
+            for (_, _, g) in &segs[1..] {
+                if g.dtype != target_dt {
+                    target_dt = if target_dt == Dtype::F64 || g.dtype == Dtype::F64 {
+                        Dtype::F64
+                    } else if target_dt == Dtype::F32 || g.dtype == Dtype::F32 {
+                        Dtype::F32
+                    } else {
+                        Dtype::BF16
+                    };
+                }
+            }
+            for (_, _, g) in &mut segs {
+                if g.dtype != target_dt {
+                    *g = self.convert(g, target_dt);
+                }
+            }
+            segs.sort_by_key(|(start, limit, _)| (*start, *limit));
+            let mut layers: Vec<Vec<(usize, usize, Val)>> = Vec::new();
+            for (start, limit, g) in segs {
+                let mut placed = false;
+                for layer in &mut layers {
+                    if layer
+                        .last()
+                        .map(|&(_, last_end, _)| last_end <= start)
+                        .unwrap_or(true)
+                    {
+                        layer.push((start, limit, g.clone()));
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    layers.push(vec![(start, limit, g)]);
+                }
+            }
+            let dim_len = in_shape[dim];
+            for layer in layers {
+                let mut parts: Vec<usize> = Vec::new();
+                let mut cursor = 0usize;
+                for (start, limit, g) in layer {
+                    if start > cursor {
+                        let mut z_shape = in_shape.clone();
+                        z_shape[dim] = start - cursor;
+                        parts.push(self.zeros(&z_shape, target_dt).id);
+                    }
+                    parts.push(g.id);
+                    cursor = limit;
+                }
+                if cursor < dim_len {
+                    let mut z_shape = in_shape.clone();
+                    z_shape[dim] = dim_len - cursor;
+                    parts.push(self.zeros(&z_shape, target_dt).id);
+                }
+                let assembled = if parts.len() == 1 {
+                    let id = parts[0];
+                    Val {
+                        id,
+                        shape: in_shape.clone(),
+                        dtype: target_dt,
+                    }
+                } else {
+                    self.emit(OpKind::Concat(dim), parts, in_shape.clone(), target_dt)
+                };
+                total = Some(self.merge_cot_val(total, assembled)?);
+            }
+        }
+        Ok(total.unwrap())
     }
 
     fn vjp_checkpointed_while(
@@ -2084,13 +2185,17 @@ impl Graph {
     }
 
     fn quantize_fp8_dynamic(&mut self, g: &Val) -> Result<(Val, Val)> {
-        let g_f32 = self.convert(g, Dtype::F32);
-        let g_abs = self.unary("abs", &g_f32);
+        let g_abs = self.unary("abs", g);
         let all_axes: Vec<usize> = (0..g.shape.len()).collect();
-        let amax = if all_axes.is_empty() {
+        let amax_raw = if all_axes.is_empty() {
             g_abs
         } else {
             self.reduce("maximum", 0.0, &g_abs, &all_axes)
+        };
+        let amax = if amax_raw.dtype == Dtype::F32 {
+            amax_raw
+        } else {
+            self.convert(&amax_raw, Dtype::F32)
         };
         let eps = self.constant(1e-12, Dtype::F32);
         let safe_amax = self.ewise("maximum", amax, eps)?;
@@ -2098,6 +2203,11 @@ impl Graph {
         let fp8_max = self.constant(q_dtype.max_finite(), Dtype::F32);
         let inv_scale_f32 = self.ewise("divide", safe_amax.clone(), fp8_max.clone())?;
         let scale_f32 = self.ewise("divide", fp8_max.clone(), safe_amax)?;
+        let g_f32 = if g.dtype == Dtype::F32 {
+            g.clone()
+        } else {
+            self.convert(g, Dtype::F32)
+        };
         let scale_b = self.broadcast(&scale_f32, &g.shape);
         let g_scaled = self.ewise("multiply", g_f32, scale_b)?;
         let lo_c = self.constant(-q_dtype.max_finite(), Dtype::F32);

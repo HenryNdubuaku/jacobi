@@ -14,11 +14,11 @@ pub use flash_attention::{
     scaled_dot_product_attention,
 };
 pub use functional::{
-    bce_with_logits, chunked_cross_entropy, chunked_lm_head_loss, cosine_similarity, cross_entropy,
-    cross_entropy_with_options, dropout, elu, gelu, gelu_exact, huber_loss, kl_div, l1_loss,
-    layer_norm, leaky_relu, log_sigmoid, log_softmax, log_softmax_axis, mish, mse, mse_loss, relu,
-    rms_norm, sample, sample_top_k, sample_top_p, sigmoid, silu, smooth_l1_loss, softcap, softmax,
-    softplus, swiglu,
+    bce_with_logits, chunked_cross_entropy, chunked_lm_head_loss, chunked_lm_head_loss_tn,
+    cosine_similarity, cross_entropy, cross_entropy_with_options, dropout, elu, gelu, gelu_exact,
+    huber_loss, kl_div, l1_loss, layer_norm, leaky_relu, log_sigmoid, log_softmax,
+    log_softmax_axis, mish, mse, mse_loss, relu, rms_norm, sample, sample_top_k, sample_top_p,
+    sigmoid, silu, smooth_l1_loss, softcap, softmax, softplus, swiglu,
 };
 pub use layers::{
     BatchNorm2d, BatchNormStats, Dropout, Embedding, GroupNorm, LayerNorm, Linear, LoraLinear,

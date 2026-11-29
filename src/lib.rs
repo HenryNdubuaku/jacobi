@@ -87,7 +87,7 @@ pub mod prelude {
         self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, ConvTranspose1d,
         ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, Layer, LayerNorm, Linear,
         LoraLinear, MoeDispatchConfig, MultiheadAttention, RmsNorm, RoPE, Sequential,
-        chunked_cross_entropy, chunked_lm_head_loss, moe_swiglu_dispatch,
+        chunked_cross_entropy, chunked_lm_head_loss, chunked_lm_head_loss_tn, moe_swiglu_dispatch,
         moe_swiglu_dispatch_all_to_all, moe_swiglu_dispatch_all_to_all_fused_tn,
         moe_swiglu_dispatch_local,
     };

@@ -732,3 +732,35 @@ fn test_generalized_nn_primitives_non_divisible_chunks_and_3d_moe() {
         .fold(0.0f32, f32::max);
     assert!(moe_err < 1e-5, "3D vs 2D MoE mismatch: {moe_err}");
 }
+
+#[test]
+fn test_slice_cotangent_coalescing_exact() {
+    let x = Tensor::from_f32(
+        &(0..24).map(|i| (i as f32 + 1.0) * 0.1).collect::<Vec<_>>(),
+        &[4, 6],
+    );
+    let g = grad(
+        |t: Tensor| {
+            let a = t.slice_axis(1, 0, 2) * 2.0;
+            let b = t.slice_axis(1, 2, 5) * 3.0;
+            let c = t.slice_axis(1, 5, 6) * 5.0;
+            let ov = t.slice_axis(1, 1, 4) * 7.0;
+            let row = t.slice_axis(0, 1, 3) * 11.0;
+            a.sum() + b.sum() + c.sum() + ov.sum() + row.sum()
+        },
+        &x,
+    );
+    let vals = g.to_vec_f32().unwrap();
+    let expected_col = [2.0f32, 9.0, 10.0, 10.0, 3.0, 5.0];
+    for r in 0..4 {
+        let row_add = if (1..3).contains(&r) { 11.0f32 } else { 0.0 };
+        for (c, &ec) in expected_col.iter().enumerate() {
+            let got = vals[r * 6 + c];
+            let exp = ec + row_add;
+            assert!(
+                (got - exp).abs() < 1e-5,
+                "slice cot mismatch at ({r},{c}): got {got}, expected {exp}"
+            );
+        }
+    }
+}

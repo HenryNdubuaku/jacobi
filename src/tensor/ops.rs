@@ -199,14 +199,28 @@ impl Tensor {
     }
 
     pub fn silu(&self) -> Self {
-        self * &self.sigmoid()
+        let orig = self.dtype();
+        if orig.is_low_precision() {
+            let xf = self.to_f32();
+            (&xf * &xf.sigmoid()).cast(orig)
+        } else {
+            self * &self.sigmoid()
+        }
     }
 
     pub fn gelu(&self) -> Self {
         let k = (2.0_f64 / std::f64::consts::PI).sqrt();
-        let x3 = self * self * self;
-        let inner = (self + x3 * 0.044715) * k;
-        self * (inner.tanh() + 1.0) * 0.5
+        let orig = self.dtype();
+        if orig.is_low_precision() {
+            let xf = self.to_f32();
+            let x2 = &xf * &xf;
+            let inner = (&xf * (x2 * 0.044715 + 1.0)) * k;
+            (&xf * (inner.tanh() + 1.0) * 0.5).cast(orig)
+        } else {
+            let x2 = self * self;
+            let inner = (self * (x2 * 0.044715 + 1.0)) * k;
+            self * (inner.tanh() + 1.0) * 0.5
+        }
     }
 
     pub fn gelu_exact(&self) -> Self {

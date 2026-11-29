@@ -74,8 +74,7 @@ fn moe_dot(spec: &str, a: &Tensor, w: &Tensor, native_fp8_dot: bool) -> Tensor {
             if a.dtype() == w.dtype() {
                 einsum_in(spec, &[a, w], Dtype::BF16)
             } else {
-                let lim = w.dtype().max_finite();
-                let aq = a.clamp(-lim, lim).cast(w.dtype());
+                let aq = super::quant::ste_clamp_cast(a, w.dtype());
                 einsum_in(spec, &[&aq, w], Dtype::BF16)
             }
         } else {

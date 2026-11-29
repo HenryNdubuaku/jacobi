@@ -291,8 +291,8 @@ impl Gemma4Model {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v >= 256)
             .unwrap_or(2048);
-        chunked_lm_head_loss(&h_norm, &self.embed_w.transpose(), lm_chunk, |logits| {
-            let l = softcap(&logits, cap).to_f32();
+        chunked_lm_head_loss_tn(&h_norm, &self.embed_w, lm_chunk, |logits| {
+            let l = softcap(&logits.to_f32(), cap);
             if squared { (&l * &l).mean() } else { l.mean() }
         })
     }

@@ -348,6 +348,43 @@ pub fn chunked_lm_head_loss(
     }
 }
 
+pub fn chunked_lm_head_loss_tn(
+    hidden: &Tensor,
+    lm_head_w_tn: &Tensor,
+    chunk_tokens: usize,
+    chunk_loss_fn: impl Fn(Tensor) -> Tensor,
+) -> Tensor {
+    let shape = hidden.shape();
+    let h = *shape.last().unwrap_or(&1);
+    let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+    let h_flat = hidden.reshape(&[total_tokens, h]);
+    let proj = |hc: &Tensor| crate::tensor::einsum_in("mk,nk->mn", &[hc, lm_head_w_tn], hc.dtype());
+    if chunk_tokens == 0 || total_tokens <= chunk_tokens {
+        return chunk_loss_fn(proj(&h_flat)).to_f32();
+    }
+    let n_chunks = total_tokens / chunk_tokens;
+    let rem = total_tokens % chunk_tokens;
+    let main_tokens = n_chunks * chunk_tokens;
+    let h_main = if rem == 0 {
+        h_flat.clone()
+    } else {
+        h_flat.slice_axis(0, 0, main_tokens)
+    };
+    let h_chunks = h_main.reshape(&[n_chunks, chunk_tokens, h]);
+    let main_sum = crate::transform::for_loop(n_chunks, Tensor::scalar(0.0), |c, acc| {
+        let hc = h_chunks.dynamic_slice(&c, 1).squeeze(0);
+        let logits_c = proj(&hc);
+        acc + chunk_loss_fn(logits_c).to_f32()
+    });
+    if rem == 0 {
+        main_sum * (1.0 / n_chunks as f64)
+    } else {
+        let h_rem = h_flat.slice_axis(0, main_tokens, total_tokens);
+        let rem_loss = chunk_loss_fn(proj(&h_rem)).to_f32();
+        (main_sum * (chunk_tokens as f64) + rem_loss * (rem as f64)) * (1.0 / total_tokens as f64)
+    }
+}
+
 pub fn chunked_cross_entropy(
     hidden: &Tensor,
     lm_head_w: &Tensor,
