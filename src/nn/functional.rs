@@ -116,17 +116,61 @@ pub fn rms_norm(x: &Tensor, gain: &Tensor, eps: f64) -> Tensor {
         return x * gain;
     }
     let orig_dtype = x.dtype();
+    let gain_dtype = gain.dtype();
+    let last = rank - 1;
+    if orig_dtype.is_low_precision()
+        && rank >= 2
+        && gain.ndim() == 1
+        && gain.shape()[0] == x.shape()[last]
+    {
+        return crate::transform::custom_vjp(
+            &(x.clone(), gain.clone()),
+            move |(xi, gi)| {
+                let x32 = xi.to_f32();
+                let g32 = if gain_dtype.is_low_precision() {
+                    gi.to_f32()
+                } else {
+                    gi.clone()
+                };
+                let rstd = ((&x32 * &x32).mean_axis(last).unsqueeze(last) + eps).rsqrt();
+                let out = (&x32 * &rstd * &g32).to_dtype(orig_dtype);
+                (out, (xi, gi, rstd))
+            },
+            move |(xi, gi, rstd), dy| {
+                let dy32 = dy.to_f32();
+                let x32 = xi.to_f32();
+                let g32 = if gain_dtype.is_low_precision() {
+                    gi.to_f32()
+                } else {
+                    gi
+                };
+                let x_hat = &x32 * &rstd;
+                let prod = &dy32 * &x_hat;
+                let n_batch: usize = x32.shape()[..last].iter().product();
+                let h = x32.shape()[last];
+                let dg32 = prod.reshape(&[n_batch, h]).sum_axis(0);
+                let dg = if gain_dtype.is_low_precision() {
+                    dg32.to_dtype(gain_dtype)
+                } else {
+                    dg32
+                };
+                let dy_g = &dy32 * &g32;
+                let dot = (&dy_g * &x_hat).mean_axis(last).unsqueeze(last);
+                let dx = ((&dy_g - &x_hat * &dot) * &rstd).to_dtype(orig_dtype);
+                (dx, dg)
+            },
+        );
+    }
     let x32 = if orig_dtype.is_low_precision() {
         x.to_f32()
     } else {
         x.clone()
     };
-    let g32 = if gain.dtype().is_low_precision() {
+    let g32 = if gain_dtype.is_low_precision() {
         gain.to_f32()
     } else {
         gain.clone()
     };
-    let last = rank - 1;
     let ms = (&x32 * &x32).mean_axis(last).unsqueeze(last);
     let out = x32 * (ms + eps).rsqrt() * g32;
     if orig_dtype.is_low_precision() {

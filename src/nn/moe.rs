@@ -543,6 +543,7 @@ fn moe_all_to_all_dispatch_core(
     let ax_disp_fwd = ax.to_string();
     let ax_disp_bwd = ax_disp_fwd.clone();
     let packed_tok_fwd = packed_tok.clone();
+    let packed_tok_comb_bwd = packed_tok;
     let orig_dest_bwd = orig_dest_idx.clone();
     let recv_x = custom_vjp(
         x,
@@ -583,7 +584,7 @@ fn moe_all_to_all_dispatch_core(
             if use_fp8_a2a {
                 let q_dt = Dtype::F8E5M2;
                 let q_max = q_dt.max_finite();
-                let local_amax = g_recv.to_f32().abs().max();
+                let local_amax = g_recv.abs().max().to_f32();
                 let global_amax = pmax_axis(&local_amax, &ax_disp_bwd).max_scalar(1e-12);
                 let scale = &Tensor::scalar(q_max) / &global_amax;
                 let inv_scale = (&global_amax / q_max).cast(x_dt);
@@ -663,18 +664,25 @@ fn moe_all_to_all_dispatch_core(
                 };
                 let g_exp = g_cast.unsqueeze(1);
                 let d_tw = (g_exp.to_f32() * y_tok_q.to_f32()).sum_axis(2).cast(tw_dt);
-                let g_tok = (&g_exp * &tw.cast(y_dt).unsqueeze(2)).reshape(&[n_assign, h]);
                 let q_dt = Dtype::F8E5M2;
                 let q_max = q_dt.max_finite();
-                let g_flat_f = g_tok.to_f32();
-                let local_amax = g_flat_f.abs().max();
+                let local_amax = g_cast.abs().max().to_f32() * tw.abs().max().to_f32();
                 let global_amax = pmax_axis(&local_amax, &ax_comb_bwd).max_scalar(1e-12);
                 let scale = &Tensor::scalar(q_max) / &global_amax;
                 let inv_scale = (&global_amax / q_max).cast(y_dt);
-                let g_q = (&g_flat_f * &scale).clamp(-q_max, q_max).cast(q_dt);
-                let g_packed_q = g_q
+                let g_gathered = g_cast
                     .pad(&[(0, 1), (0, 0)], 0.0)
+                    .take(&packed_tok_comb_bwd)
+                    .to_f32();
+                let tw_gathered = tw
+                    .reshape(&[n_assign])
+                    .pad(&[(0, 1)], 0.0)
                     .take(&packed_assign_bwd)
+                    .to_f32()
+                    .unsqueeze(1);
+                let g_packed_q = (g_gathered * tw_gathered * &scale)
+                    .clamp(-q_max, q_max)
+                    .cast(q_dt)
                     .reshape(&[ep_size, e_local, cap_send, h]);
                 let dy_q = all_to_all_axis(&g_packed_q, &ax_comb_bwd, 0, 0);
                 let dy = dy_q

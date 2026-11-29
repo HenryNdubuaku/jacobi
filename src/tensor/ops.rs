@@ -201,8 +201,21 @@ impl Tensor {
     pub fn silu(&self) -> Self {
         let orig = self.dtype();
         if orig.is_low_precision() {
-            let xf = self.to_f32();
-            (&xf * &xf.sigmoid()).cast(orig)
+            crate::transform::custom_vjp(
+                self,
+                |x| {
+                    let xf = x.to_f32();
+                    let y = (&xf * &xf.sigmoid()).cast(orig);
+                    (y, x)
+                },
+                |x, g| {
+                    let xf = x.to_f32();
+                    let gf = g.to_f32();
+                    let s = xf.sigmoid();
+                    let dy = &s * (1.0 + &xf * (1.0 - &s));
+                    (gf * dy).cast(orig)
+                },
+            )
         } else {
             self * &self.sigmoid()
         }
@@ -212,10 +225,26 @@ impl Tensor {
         let k = (2.0_f64 / std::f64::consts::PI).sqrt();
         let orig = self.dtype();
         if orig.is_low_precision() {
-            let xf = self.to_f32();
-            let x2 = &xf * &xf;
-            let inner = (&xf * (x2 * 0.044715 + 1.0)) * k;
-            (&xf * (inner.tanh() + 1.0) * 0.5).cast(orig)
+            crate::transform::custom_vjp(
+                self,
+                |x| {
+                    let xf = x.to_f32();
+                    let x2 = &xf * &xf;
+                    let t = (&xf * (x2 * 0.044715 + 1.0) * k).tanh();
+                    let y = (&xf * (t + 1.0) * 0.5).cast(orig);
+                    (y, x)
+                },
+                move |x, g| {
+                    let xf = x.to_f32();
+                    let gf = g.to_f32();
+                    let x2 = &xf * &xf;
+                    let t = (&xf * (&x2 * 0.044715 + 1.0) * k).tanh();
+                    let sech2 = 1.0 - &t * &t;
+                    let dt = (x2 * (3.0 * 0.044715) + 1.0) * k;
+                    let dy = (t + 1.0) * 0.5 + &xf * sech2 * dt * 0.5;
+                    (gf * dy).cast(orig)
+                },
+            )
         } else {
             let x2 = self * self;
             let inner = (self * (x2 * 0.044715 + 1.0)) * k;
