@@ -17,7 +17,7 @@ The guide covers everything from installation and interactive notebooks to compi
   <li><a href="transforms/">Transforms</a><span>Compile with <code>jit</code>, differentiate with <code>grad</code>, <code>jvp</code>, <code>hvp</code>, <code>checkpoint</code>, and <code>custom_vjp</code>, vectorize with <code>vmap</code>, and use compiled loops and conditionals.</span></li>
   <li><a href="models/">Models and Optimizers</a><span>Define structs with <code>#[module]</code>, compose vision and transformer layers, load batches with <code>DataLoader</code>, and train with <code>Sgd</code>, <code>Adam</code>, <code>AdamW</code>, <code>RMSprop</code>, <code>Muon</code>, and <code>Ema</code>.</span></li>
   <li><a href="precision/">Mixed Precision</a><span>Use <code>jit_autocast</code> for <code>BF16</code> and <code>FP16</code>, train in <code>FP8</code> and <code>FP4</code>, or run quantized <code>INT8</code> and <code>UINT8</code> workloads.</span></li>
-  <li><a href="distributed/">Multi-Device and Interop</a><span>Scale with <code>pmap</code> and SPMD <code>shard_map</code>, run FlashAttention and XLA FFI custom kernels, exchange DLPack buffers, and profile with <code>debug_nans</code> and <code>memory_stats</code>.</span></li>
+  <li><a href="distributed/">Distributed Training</a><span>Scale from single-node <code>pmap</code> to multi-node SPMD <code>shard_map</code> and hybrid DP x EP, AOT compile with zero HBM, run FlashAttention and XLA FFI kernels, exchange DLPack buffers, and profile with <code>debug_nans</code> and <code>memory_stats</code>.</span></li>
 </ul>
 
 ## Ecosystem and Deployment

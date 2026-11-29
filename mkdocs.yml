@@ -88,7 +88,7 @@ nav:
           - Transforms: guide/transforms.md
           - Models and Optimizers: guide/models.md
           - Mixed Precision: guide/precision.md
-          - Multi-Device and Interop: guide/distributed.md
+          - Distributed Training: guide/distributed.md
       - Ecosystem and Deployment:
           - Hugging Face: guide/huggingface.md
           - Export and Serving: guide/export.md

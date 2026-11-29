@@ -33,7 +33,7 @@ let specs = eval_shape(&x, |t| model.forward(&t))?; // Vec<TensorSpec>
 let _mlir = f.compile_for(&Tensor::spec(&[1024], Dtype::F32))?;
 ```
 
-For multi-device data parallelism (`pmap`) and SPMD sharding (`Mesh`, `NamedSharding`, `shard_map`), see [Multi-Device and Interop](distributed.md).
+For multi-device data parallelism (`pmap`), SPMD sharding (`Mesh`, `NamedSharding`, `shard_map`), and multi-node hybrid DP x EP training, see [Distributed Training](distributed.md).
 
 ## Reverse-Mode Autodiff (`grad`, `value_and_grad`, `jacobian`)
 

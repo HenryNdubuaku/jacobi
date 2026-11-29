@@ -11,7 +11,7 @@ Reference for `jacobi::runtime`, `jacobi::ffi`, `jacobi::hub`, `jacobi::io`, and
 | `EngineConfig` | `EngineConfig::default().backend(...).cache_dir(...).max_cached_executables(256).max_disk_cache_bytes(512 * 1024 * 1024).auto_download(bool)` | Configure cache limits, offline mode, and plugin paths |
 | `Engine` / `set_engine` | `Engine::with_config(cfg) -> Result<Engine>`, `set_engine(engine)`, `default_engine() -> Result<Engine>` | Explicit engine lifecycle and binding |
 | Device & memory stats | `devices() -> Result<Vec<DeviceInfo>>`, `num_devices() -> Result<usize>`, `memory_stats() -> Result<MemoryStats>`, `memory_stats_on(idx)`, `all_memory_stats()` | Query `DeviceInfo` (`id`, `process_index`, `kind`, `debug_string`) and `PJRT_Device_MemoryStats` |
-| Multi-node distributed | `init_distributed(coordinator_addr, num_processes, process_id) -> Result<Engine>`, `num_global_devices()`, `num_processes()`, `process_index()` | Initialize multi-process PJRT distributed runtime |
+| Multi-node distributed | `init_distributed(coordinator_addr, num_processes, process_id) -> Result<()>`, `num_global_devices()`, `num_processes()`, `process_index()` | Initialize multi-process PJRT distributed runtime |
 | Debugging | `set_debug_nans(bool)`, `debug_nans_enabled()`, `with_debug_nans(bool, f)`, `debug_print(label, &t)` / `t.debug_print(label)`, `with_debug_print_capture(f)` | Runtime `NaN`/`Inf` trapping and compiled-safe tensor logging |
 
 ## Host Tensors and Data Loading (`jacobi::runtime`)

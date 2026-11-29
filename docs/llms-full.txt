@@ -101,33 +101,41 @@ Jacobi includes native, differentiable StableHLO primitives designed to absorb d
 use jacobi::prelude::*;
 
 fn run_distributed_moe() -> Result<()> {
-    // Multi-node PJRT init (or set JACOBI_COORDINATOR_ADDR / JACOBI_NUM_PROCESSES / JACOBI_PROCESS_ID)
     if let (Ok(addr), Ok(np), Ok(pid)) = (
         std::env::var("JACOBI_COORDINATOR_ADDR"),
         std::env::var("JACOBI_NUM_PROCESSES"),
         std::env::var("JACOBI_PROCESS_ID"),
     ) {
-        init_distributed(&addr, np.parse().unwrap(), pid.parse().unwrap())?;
+        init_distributed(addr, np.parse().unwrap(), pid.parse().unwrap())?;
     }
 
-    // Intra-node NVLink Expert Parallel ("ep") + inter-node Data Parallel ("dp")
     let mesh = Mesh::hybrid_dp_ep()?;
     let ep_size = mesh.axis_size("ep")?;
 
-    // Inside shard_map(mesh, ...):
-    // 1. Attention uses nn::flash_attention(&q, &k, &v, true, Some(scale))
-    // 2. MoE uses nn::moe_swiglu_dispatch_all_to_all(&h, &top_idx, &top_w, &wg, &wu, &wd, n_experts, ep_size, Some("ep"), MoeDispatchConfig::default())
-    // 3. LM head uses nn::chunked_cross_entropy(&h_final, &lm_head_w, &targets, 2048)
-    // 4. Optimizer syncs replicated weights across ["ep", "dp"] and sharded experts across ["dp"]:
-    //    let (loss, grads) = opt.value_and_grad_hybrid(|p| p.loss(&toks), &shard, &["ep", "dp"], |name| {
-    //        if name.starts_with("w_gate") || name.starts_with("w_up") || name.starts_with("w_down") {
-    //            vec!["dp"]
-    //        } else {
-    //            vec!["ep", "dp"]
-    //        }
-    //    });
-    //    opt.step(&mut shard, &grads);
-    let _ = ep_size;
+    let _step = shard_map(
+        mesh,
+        vec![PartitionSpec::replicated()],
+        vec![PartitionSpec::replicated()],
+        move |(mut shard, mut opt, x, y): (MoeShard, EfficientAdamW<MoeShard>, Tensor, Tensor)| {
+            let (loss, grads) = opt.value_and_grad_hybrid(
+                |p| p.loss(&x, &y, 64, ep_size),
+                &shard,
+                &["ep", "dp"],
+                |name| {
+                    if name.starts_with("w_gate")
+                        || name.starts_with("w_up")
+                        || name.starts_with("w_down")
+                    {
+                        vec!["dp"]
+                    } else {
+                        vec!["ep", "dp"]
+                    }
+                },
+            );
+            opt.step(&mut shard, &grads);
+            (shard, opt, loss)
+        },
+    );
     Ok(())
 }
 ```
