@@ -5,15 +5,14 @@ extern crate self as jacobi;
 pub(crate) mod backend;
 pub(crate) mod ir;
 
-pub mod error;
-pub mod ffi;
-#[cfg(feature = "hf")]
-pub mod hub;
 pub mod io;
-pub mod module;
 pub mod nn;
 pub mod optim;
-pub mod rng;
+pub mod utils;
+
+#[cfg(feature = "hf")]
+pub use utils::hub;
+pub use utils::{error, ffi, module, rng};
 pub mod runtime;
 pub mod tensor;
 pub mod transform;
