@@ -39,12 +39,12 @@ Gradually testing all optimisation I stacked up over time and merging in, the gi
 
 | Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 400 | 135 GB | 157,371 tok/s |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 64 | 142 GB | 30,847 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 256 | 178 GB | 175,064 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 775 GB | 53,765 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 256 | 1,520 GB | 146,888 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 16 | 2,219 GB | 22,023 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 174 GB | 36,674 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 319,291 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,004 GB | 100,217 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080 GB | 215,072 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 96 | 2,241 GB | 54,673 tok/s |
 
 ## Quick Start
 
@@ -62,64 +62,19 @@ struct Mlp {
 }
 
 impl Mlp {
-    fn new(hidden: usize) -> Self {
-        Self {
-            l1: Linear::new(1, hidden),
-            l2: Linear::new(hidden, 1),
-        }
-    }
-
     fn forward(&self, x: &Tensor) -> Tensor {
         self.l2.forward(&self.l1.forward(x).tanh())
     }
-
-    fn loss(&self, x: &Tensor, targets: &Tensor) -> Tensor {
-        nn::mse_loss(&self.forward(x), targets)
-    }
 }
 
-fn main() -> Result<()> {
-    manual_seed(42);
-    let n = 4096;
-    let inputs = Tensor::linspace(-std::f64::consts::PI, std::f64::consts::PI, n).reshape(&[n, 1]);
-    let targets = inputs.sin();
-
-    let mut model = Mlp::new(128);
-    let mut opt = Sgd::new(&model, 0.03);
-
-    // Entire epoch (shuffle + minibatch loop + grad + SGD step) compiles to one XLA op
-    let train_epoch = jit(move |(mut model, mut opt): (Mlp, Sgd<Mlp>)| {
-        let perm = Tensor::randperm(n);
-        let xs = inputs.take(&perm);
-        let ts = targets.take(&perm);
-
-        (model, opt) = for_loop(64, (model, opt), |step, (mut m, mut o)| {
-            let x = xs.dynamic_slice(&(step * 64.0), 64);
-            let t = ts.dynamic_slice(&(step * 64.0), 64);
-            let grads = grad(|p| p.loss(&x, &t), &m);
-            o.step(&mut m, &grads);
-            (m, o)
-        });
-
-        let loss = model.loss(&inputs, &targets);
-        (model, opt, loss)
-    });
-
-    for epoch in 0..20 {
-        let loss;
-        (model, opt, loss) = train_epoch.call((model, opt))?;
-        println!("epoch {epoch:2} loss = {:.6}", loss.item()?);
-    }
-
-    // Save PyTorch-compatible safetensors (l1.w, l1.b, l2.w, l2.b)
-    model.save("mlp.safetensors")?;
-
-    // Export standalone StableHLO MLIR or ONNX with weights baked in
-    let eval_x = Tensor::linspace(-3.14, 3.14, 9).reshape(&[9, 1]);
-    model.export(&eval_x, |m, x| m.forward(&x), "mlp.mlir")?;
-    model.export_onnx(&eval_x, |m, x| m.forward(&x), "mlp.onnx")?;
-    Ok(())
-}
+let step = jit(move |(mut m, mut o): (Mlp, AdamW<Mlp>)| {
+    let (loss, grads) = value_and_grad(
+        |p| nn::mse_loss(&p.forward(&x), &y),
+        &m,
+    );
+    o.step(&mut m, &grads);
+    (m, o, loss)
+});
 ```
 
 ## Citation

@@ -217,12 +217,12 @@ Select backend with `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal |
 
 | Model | Hardware | Parallelism | Mode | Batch (4k Context) | Peak RAM | Throughput | BF16 MFU (Causal / PaLM) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B, 4.61B active) | 1x B200 180GB | Single GPU | Forward | 400 | 135.64 GB | 157,371.9 tok/s | N/A |
-| Gemma-4-E4B (7.4B, 4.61B active) | 1x B200 180GB | Single GPU | Train (Full AdamW / EfficientAdamW) | 48 / 64 (up to 80) | 139.03 GB / 142.24 GB | 30,923.6 / 30,847.9 tok/s | 40.9% / 43.8% |
-| Inkling-2-Mini (26B, 4.45B active) | 8x H200 141GB | Expert Parallel | Forward | 256 | 178.88 GB | 175,064.6 tok/s | N/A |
-| Inkling-2-Mini (26B, 4.45B active) | 8x H200 141GB | Expert Parallel | Train (Full AdamW / EfficientAdamW) | 192 / 256 (up to 320) | 775.36 GB / 810.24 GB | 53,765.1 / 51,897.5 tok/s | 20.6% / 23.1% |
-| DeepSeek-V4-Flash (283B, 11.58B active) | 16x H200 141GB | Data + Expert Parallel | Forward | 256 | 1,520.96 GB | 146,888.0 tok/s | N/A |
-| DeepSeek-V4-Flash (283B, 11.58B active) | 16x H200 141GB | Data + Expert Parallel | Train (EfficientAdamW rank 32) | 16 | 2,219.20 GB | 22,023.3 tok/s | 14.5% / 19.3% |
+| Gemma-4-E4B (7.4B, 4.61B active) | 1x B200 180GB | Single GPU | Forward | 16 | 75.51 GB | 161,131.0 tok/s | N/A |
+| Gemma-4-E4B (7.4B, 4.61B active) | 1x B200 180GB | Single GPU | Train (Full AdamW / EfficientAdamW) | 8 / 8 (up to 16) | 173.96 GB / 148.18 GB | 36,673.7 / 35,052.3 tok/s | 48.5% / 52.0% |
+| Inkling-2-Mini (26B, 4.45B active) | 8x H200 141GB | Expert Parallel | Forward | 192 | 210.00 GB | 319,290.8 tok/s | N/A |
+| Inkling-2-Mini (26B, 4.45B active) | 8x H200 141GB | Expert Parallel | Train (Full AdamW, cf=1.00 / cf=1.25) | 192 | 1,003.84 GB / 588.96 GB | 100,217.3 / 87,023.7 tok/s | 38.4% / 43.0% |
+| DeepSeek-V4-Flash (283B, 11.58B active) | 16x H200 141GB | Data + Expert Parallel | Forward | 64 | 1,080.00 GB | 215,071.8 tok/s | N/A |
+| DeepSeek-V4-Flash (283B, 11.58B active) | 16x H200 141GB | Data + Expert Parallel | Train (EfficientAdamW rank 32, cf=1.00 / cf=1.25) | 96 / 64 | 2,241.12 GB / 1,957.76 GB | 54,672.5 / 50,118.0 tok/s | 36.0% / 47.9% |
 
 Source examples:
 - https://github.com/HenryNdubuaku/jacobi/blob/main/examples/gemma4_e4b.rs

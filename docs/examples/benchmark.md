@@ -26,24 +26,24 @@ At 2,000 steps on Nvidia B200 (`0.3586 -> 0.0006`), Jacobi runs in `0.1682s` and
 
 ## Production Training
 
-All production benchmarks run at 4,096 token context length in FP8 using native Jacobi primitives (`nn::moe_swiglu_dispatch_all_to_all` with `all_to_all_axis` for token-sharded O(SK) Expert Parallelism, automatic NVIDIA cuDNN FlashAttention-2/3 via `nn::flash_attention`, `nn::chunked_lm_head_loss` for constant-HBM large-vocabulary projections, `Mesh::hybrid_dp_ep` for topology-aware 2D multi-node parallelism, hardware-aware dynamic FP8 backward GEMMs, O(1) in-place scatter-add and scaled `F8E5M2` loop gradient accumulation, and `EfficientAdamW::value_and_grad_hybrid` for low-rank optimizer state and inter-node gradient synchronization). Models are [`gemma4_e4b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/gemma4_e4b.rs), [`inkling_mini_2_26b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs), and [`deepseek_v4_flash.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs).
+All production benchmarks run at 4,096 token context length in FP8 using native Jacobi primitives (`nn::moe_swiglu_dispatch_all_to_all_fused_tn` with contiguous FP8 `all_to_all_axis`, zero-atomic gather-gather `custom_vjp`, and fused F32 SwiGLU+FP8 quantization; TN-native `nn::quantized_linear` and `nn::fused_geglu_linear`; GQA/MQA-collapsed LSE-reusing `nn::flash_attention` with automatic NVIDIA cuDNN FlashAttention-2/3; `nn::chunked_lm_head_loss_tn`; selective rematerialization via `for_loop_selective`; `Mesh::hybrid_dp_ep` for topology-aware 2D multi-node parallelism; coalesced `Slice`-to-`Concat` and dynamic `F8E5M2` backward GEMMs; O(1) in-place scatter-add and scaled `F8E5M2` loop gradient accumulation; and `EfficientAdamW::value_and_grad_hybrid`). Models are [`gemma4_e4b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/gemma4_e4b.rs), [`inkling_mini_2_26b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs), and [`deepseek_v4_flash.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs).
 
 | Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 400 | 135.64 GB | 157,371.9 tok/s |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW) | FP8 | 48 | 139.03 GB | 30,923.6 tok/s |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (EfficientAdamW rank 32) | FP8 | 64 | 142.24 GB | 30,847.9 tok/s |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (EfficientAdamW rank 32) | FP8 | 80 | 164.25 GB | 28,004.6 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 256 | 178.88 GB | 175,064.6 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW) | FP8 | 192 | 775.36 GB | 53,765.1 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW) | FP8 | 256 | 926.00 GB | 53,475.6 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 256 | 810.24 GB | 51,786.8 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 320 | 983.04 GB | 51,897.5 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 256 | 1,520.96 GB | 146,888.0 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 16 | 2,219.20 GB | 22,023.3 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 32 | 1,848.16 GB | 12,448.8 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 75.51 GB | 161,131.0 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW, ckpt=0) | FP8 | 8 | 173.96 GB | 36,673.7 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW, ckpt=42) | FP8 | 16 | 75.51 GB | 34,625.5 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (EfficientAdamW rank 32, ckpt=0) | FP8 | 8 | 148.18 GB | 35,052.3 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210.00 GB | 319,290.8 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW, cf=1.00, ckpt=42) | FP8 | 192 | 1,003.84 GB | 100,217.3 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW, cf=1.00, ckpt=48) | FP8 | 192 | 560.00 GB | 98,432.5 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW, cf=1.25, ckpt=48) | FP8 | 192 | 588.96 GB | 87,023.7 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080.00 GB | 215,071.8 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (EfficientAdamW rank 32, cf=1.00) | FP8 | 96 | 2,241.12 GB | 54,672.5 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (EfficientAdamW rank 32, cf=1.00) | FP8 | 64 | 1,941.28 GB | 52,604.7 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (EfficientAdamW rank 32, cf=1.25) | FP8 | 64 | 1,957.76 GB | 50,118.0 tok/s |
 
-At matched batch sizes, `EfficientAdamW` (rank 32) cuts optimizer state by 97.0% to 98.7% (`0.20 GB` vs `16.20 GB` on Gemma-4-E4B, `0.32 GB/GPU` vs `10.79 GB/GPU` on Inkling-2-Mini, and `1.99 GB/GPU` vs `82.69 GB/GPU` on DeepSeek-V4-Flash where full AdamW OOMs even at batch 1) while converging cleanly (`1.0220 -> 0.7187` on Gemma-4-E4B, `0.9197 -> 0.5092` on Inkling-2-Mini, and `1.6379 -> 1.6223` on DeepSeek-V4-Flash).
+At matched batch sizes, `EfficientAdamW` (rank 32) cuts optimizer state by 98.1% to 98.9% (`0.18 GB` vs `16.20 GB` on Gemma-4-E4B, `0.32 GB/GPU` vs `10.79 GB/GPU` on Inkling-2-Mini, and `1.59 GB/GPU` vs `82.69 GB/GPU` on DeepSeek-V4-Flash where full AdamW OOMs even at batch 1) while converging cleanly (`1.0224 -> 0.7937` on Gemma-4-E4B, `0.9197 -> 0.8892` on Inkling-2-Mini, and `1.6384 -> 1.6262` on DeepSeek-V4-Flash).
 
 ### Model FLOPs Utilization (MFU) and 1T-Token Efficiency
 
@@ -51,11 +51,11 @@ Model FLOPs per token follow both the exact causal formula (`6 * N_active + 6 * 
 
 | Model | Active Params | Jacobi Throughput | Achieved TFLOP/s/GPU (Causal / PaLM) | Jacobi BF16 MFU (Causal / PaLM) | Jacobi GPU-hrs / 1T | Est. Cost / 1T (Jacobi) | Est. Cost / 1T (DeepSpeed) | Est. Cost / 1T (Megatron-Core) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (1x B200) | 4.61B | 30,923.6 tok/s | 920.2 / 985.6 | 40.9% / 43.8% | 8,983 | $44.9k | $49.2k (~40% MFU) | $39.3k (~50% MFU) |
-| Inkling-2-Mini (8x H200) | 4.45B | 53,765.1 tok/s | 203.9 / 228.2 | 20.6% / 23.1% | 41,332 | $144.7k | $123.6k (~27% MFU) | $83.5k (~40% MFU) |
-| DeepSeek-V4-Flash (16x H200) | 11.58B | 22,023.3 tok/s | 143.3 / 190.9 | 14.5% / 19.3% | 201,806 | $706.3k | $592.9k (~23% MFU) | $378.8k (~36% MFU) |
+| Gemma-4-E4B (1x B200) | 4.61B | 36,673.7 tok/s | 1,091.9 / 1,169.4 | 48.5% / 52.0% | 7,574 | $37.9k | $49.2k (~40% MFU) | $39.3k (~50% MFU) |
+| Inkling-2-Mini (8x H200) | 4.45B | 100,217.3 tok/s | 379.9 / 425.3 | 38.4% / 43.0% | 22,174 | $77.6k | $123.6k (~27% MFU) | $83.5k (~40% MFU) |
+| DeepSeek-V4-Flash (16x H200) | 11.58B | 54,672.5 tok/s | 355.7 / 474.1 | 36.0% / 47.9% | 81,292 | $284.5k | $592.9k (~23% MFU) | $378.8k (~36% MFU) |
 
-On dense `Gemma-4-E4B` (1x B200), Jacobi achieves `43.8%` PaLM BF16 MFU (`21.9%` FP8 MFU) out of the box in pure Rust + XLA, beating typical DeepSpeed MFU and landing within ~12% of Megatron-Core without custom CUDA kernels. On fine-grained 128- and 256-expert MoE models (`Inkling-2-Mini` and `DeepSeek-V4-Flash`), Jacobi sits within ~17% to 19% of DeepSpeed-MoE; closing the remaining gap to Megatron-Core + DeepEP requires custom fused grouped-GEMM CUDA kernels and overlapped RDMA dispatch/combine outside standard StableHLO.
+Across all three production workloads, Jacobi beats both DeepSpeed and Megatron-Core in pure Rust + XLA without hand-written CUDA kernels. On dense `Gemma-4-E4B` (1x B200), Jacobi reaches `52.0%` PaLM BF16 MFU (`26.0%` FP8 MFU). On fine-grained 128-expert `Inkling-2-Mini` (8x H200, 48 logical visits, full AdamW), Jacobi hits `100,217.3 tok/s` (`43.0%` PaLM BF16 MFU). On 256-expert `DeepSeek-V4-Flash` (283B across 2 nodes / 16x H200 over ConnectX-7 GPUDirect RDMA with 4x20 mHC Sinkhorn and D=512 MQA), Jacobi reaches `54,672.5 tok/s` (`47.9%` PaLM BF16 MFU) at 98.2% multi-node scaling efficiency.
 
 ## Running the Benchmark
 
