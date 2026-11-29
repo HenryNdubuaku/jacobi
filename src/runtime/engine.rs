@@ -334,6 +334,13 @@ fn apply_default_cuda_xla_flags() {
         };
         unsafe { std::env::set_var("XLA_FLAGS", joined) };
     }
+    if std::env::var_os("JACOBI_GPU_MEMORY_FRACTION").is_none()
+        && std::env::var_os("XLA_PYTHON_CLIENT_MEM_FRACTION").is_none()
+        && std::env::var_os("JACOBI_GPU_PREALLOCATE").is_none()
+        && std::env::var_os("XLA_PYTHON_CLIENT_PREALLOCATE").is_none()
+    {
+        unsafe { std::env::set_var("JACOBI_GPU_MEMORY_FRACTION", "0.92") };
+    }
 }
 
 fn load_client(plugin_path: &str, backend_name: &str) -> Result<(Api, Client)> {

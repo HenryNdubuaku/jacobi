@@ -578,6 +578,7 @@ impl Graph {
         let mut step_custom_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut step_case_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut step_fft_cots: HashMap<usize, (Option<Val>, Option<Val>)> = HashMap::new();
+        let mut step_slice_cots: HashMap<usize, Vec<SliceCot>> = HashMap::new();
         for (pos, &i) in float_state_indices.iter().enumerate() {
             let old_res = compute_results[i];
             let new_res = *remap.get(&old_res).unwrap_or(&old_res);
@@ -629,9 +630,22 @@ impl Graph {
                 }
                 continue;
             }
+            if let Some(slices) = step_slice_cots.remove(&nid) {
+                let contribution = self.assemble_slice_cots(nid, slices)?;
+                let merged = self.merge_cot_val(step_cot.remove(&nid), contribution)?;
+                step_cot.insert(nid, merged);
+            }
             let Some(g) = step_cot.get(&nid).cloned() else {
                 continue;
             };
+            if let OpKind::Slice(dim, start, limit) = self.nodes[nid].kind {
+                let parent = self.nodes[nid].inputs[0];
+                step_slice_cots
+                    .entry(parent)
+                    .or_default()
+                    .push((dim, start, limit, g));
+                continue;
+            }
             if let OpKind::Proj(k) = self.nodes[nid].kind {
                 let parent = self.nodes[nid].inputs[0];
                 if matches!(self.nodes[parent].kind, OpKind::Remat { .. }) {
@@ -684,12 +698,17 @@ impl Graph {
                 }
             }
             for (input_id, contribution) in self.vjp(nid, &g)? {
-                let merged = match step_cot.remove(&input_id) {
-                    Some(prev) => self.ewise("add", prev, contribution)?,
-                    None => contribution,
-                };
+                let merged = self.merge_cot_val(step_cot.remove(&input_id), contribution)?;
                 step_cot.insert(input_id, merged);
             }
+        }
+        let mut rem_step_slices: Vec<(usize, Vec<SliceCot>)> =
+            step_slice_cots.into_iter().collect();
+        rem_step_slices.sort_by_key(|(pid, _)| *pid);
+        for (pid, slices) in rem_step_slices {
+            let contribution = self.assemble_slice_cots(pid, slices)?;
+            let merged = self.merge_cot_val(step_cot.remove(&pid), contribution)?;
+            step_cot.insert(pid, merged);
         }
 
         let one = self.constant(1.0, Dtype::I64);
@@ -2667,6 +2686,7 @@ impl Graph {
             let mut inner_custom_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
             let mut inner_remat_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
             let mut inner_fft_cots: HashMap<usize, (Option<Val>, Option<Val>)> = HashMap::new();
+            let mut inner_slice_cots: HashMap<usize, Vec<SliceCot>> = HashMap::new();
             for (&slot, g) in cots {
                 let old_res = results[slot];
                 let new_res = *remap.get(&old_res).unwrap_or(&old_res);
@@ -2718,9 +2738,22 @@ impl Graph {
                     }
                     continue;
                 }
+                if let Some(slices) = inner_slice_cots.remove(&nid) {
+                    let contrib = self.assemble_slice_cots(nid, slices)?;
+                    let merged = self.merge_cot_val(local_cot.remove(&nid), contrib)?;
+                    local_cot.insert(nid, merged);
+                }
                 let Some(g) = local_cot.get(&nid).cloned() else {
                     continue;
                 };
+                if let OpKind::Slice(dim, start, limit) = self.nodes[nid].kind {
+                    let parent = self.nodes[nid].inputs[0];
+                    inner_slice_cots
+                        .entry(parent)
+                        .or_default()
+                        .push((dim, start, limit, g));
+                    continue;
+                }
                 if let OpKind::Proj(k) = self.nodes[nid].kind {
                     let parent = self.nodes[nid].inputs[0];
                     if matches!(self.nodes[parent].kind, OpKind::Case { .. }) {
@@ -2773,12 +2806,17 @@ impl Graph {
                     }
                 }
                 for (inp, contrib) in self.vjp(nid, &g)? {
-                    let merged = match local_cot.remove(&inp) {
-                        Some(prev) => self.ewise("add", prev, contrib)?,
-                        None => contrib,
-                    };
+                    let merged = self.merge_cot_val(local_cot.remove(&inp), contrib)?;
                     local_cot.insert(inp, merged);
                 }
+            }
+            let mut rem_case_slices: Vec<(usize, Vec<SliceCot>)> =
+                inner_slice_cots.into_iter().collect();
+            rem_case_slices.sort_by_key(|(pid, _)| *pid);
+            for (pid, slices) in rem_case_slices {
+                let contrib = self.assemble_slice_cots(pid, slices)?;
+                let merged = self.merge_cot_val(local_cot.remove(&pid), contrib)?;
+                local_cot.insert(pid, merged);
             }
 
             let mut branch_res = Vec::with_capacity(ext_ids.len());
@@ -2927,6 +2965,7 @@ impl Graph {
         let mut inner_remat_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut inner_while_cots: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
         let mut inner_fft_cots: HashMap<usize, (Option<Val>, Option<Val>)> = HashMap::new();
+        let mut inner_slice_cots: HashMap<usize, Vec<SliceCot>> = HashMap::new();
         for (&slot, g) in cots {
             let old_res = results[slot];
             let new_res = *remap.get(&old_res).unwrap_or(&old_res);
@@ -2968,9 +3007,22 @@ impl Graph {
                 }
                 continue;
             }
+            if let Some(slices) = inner_slice_cots.remove(&nid) {
+                let contrib = self.assemble_slice_cots(nid, slices)?;
+                let merged = self.merge_cot_val(local_cot.remove(&nid), contrib)?;
+                local_cot.insert(nid, merged);
+            }
             let Some(g) = local_cot.get(&nid).cloned() else {
                 continue;
             };
+            if let OpKind::Slice(dim, start, limit) = self.nodes[nid].kind {
+                let parent = self.nodes[nid].inputs[0];
+                inner_slice_cots
+                    .entry(parent)
+                    .or_default()
+                    .push((dim, start, limit, g));
+                continue;
+            }
             if let OpKind::Proj(k) = self.nodes[nid].kind {
                 let parent = self.nodes[nid].inputs[0];
                 if matches!(self.nodes[parent].kind, OpKind::Remat { .. }) {
@@ -3020,12 +3072,17 @@ impl Graph {
                 }
             }
             for (inp, contrib) in self.vjp(nid, &g)? {
-                let merged = match local_cot.remove(&inp) {
-                    Some(prev) => self.ewise("add", prev, contrib)?,
-                    None => contrib,
-                };
+                let merged = self.merge_cot_val(local_cot.remove(&inp), contrib)?;
                 local_cot.insert(inp, merged);
             }
+        }
+        let mut rem_remat_slices: Vec<(usize, Vec<SliceCot>)> =
+            inner_slice_cots.into_iter().collect();
+        rem_remat_slices.sort_by_key(|(pid, _)| *pid);
+        for (pid, slices) in rem_remat_slices {
+            let contrib = self.assemble_slice_cots(pid, slices)?;
+            let merged = self.merge_cot_val(local_cot.remove(&pid), contrib)?;
+            local_cot.insert(pid, merged);
         }
         self.pop_scope();
 
