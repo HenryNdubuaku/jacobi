@@ -95,12 +95,19 @@ nav:
           - Data Formats and Plotting: guide/io.md
   - Examples:
       - examples/index.md
-      - MLP and Fused Epochs: examples/mlp.md
-      - CNN Image Classifier: examples/cnn.md
-      - Vision Transformer: examples/vit.md
-      - Mini GPT: examples/gpt.md
-      - Pretrained Qwen2.5 (HF): examples/qwen.md
-      - Hardware Benchmark: examples/benchmark.md
+      - Model Walkthroughs:
+          - MLP and Fused Epochs: examples/mlp.md
+          - CNN Image Classifier: examples/cnn.md
+          - Vision Transformer: examples/vit.md
+          - Mini GPT: examples/gpt.md
+          - Pretrained Qwen2.5 (HF): examples/qwen.md
+      - Distributed and Scale:
+          - Gemma-4-E4B (7.4B FP8): examples/gemma4_e4b.md
+          - Distributed Inkling-2-Mini (26B MoE): examples/inkling_mini_2_26b.md
+          - Multi-Node DeepSeek-V4-Flash (283B MoE): examples/deepseek_v4_flash.md
+      - Performance:
+          - Low-Rank Training (efficient_grad): examples/efficient_grad.md
+          - Hardware Benchmark: examples/benchmark.md
   - API Reference:
       - Overview: api-reference/index.md
       - Tensors, Dtypes, and RNG: api-reference/tensor.md
