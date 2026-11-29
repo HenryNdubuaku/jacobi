@@ -23,15 +23,19 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo and PJRT plugin
+      - name: Cache Cargo build artifacts
         uses: actions/cache@v4
         with:
-          path: |
-            target
-            ~/.jacobi
-          key: ${{ runner.os }}-jacobi-${{ hashFiles('Cargo.toml', 'crates/jacobi-macros/Cargo.toml') }}
+          path: target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.toml', 'crates/jacobi-macros/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-jacobi-
+            ${{ runner.os }}-cargo-
+
+      - name: Cache PJRT plugin (keyed by setup.rs checksums)
+        uses: actions/cache@v4
+        with:
+          path: ~/.jacobi
+          key: ${{ runner.os }}-pjrt-${{ hashFiles('src/backend/setup.rs') }}
 
       - name: Check formatting and clippy lints
         if: matrix.os == 'ubuntu-latest'

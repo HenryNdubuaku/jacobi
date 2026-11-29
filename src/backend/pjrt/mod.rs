@@ -60,6 +60,7 @@ impl NativeLogSilencer {
 
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
+        // SAFETY: Passing NULL to `fflush` flushes all open C stdio output streams while `LOCK` is held.
         unsafe {
             fflush(ptr::null_mut());
         }
@@ -76,6 +77,8 @@ impl NativeLogSilencer {
         };
         let null_fd = devnull.as_raw_fd();
 
+        // SAFETY: `LOCK` serializes fd redirection; `null_fd` is a valid open descriptor to `/dev/null`
+        // and `saved` is checked `>= 0` before redirecting fd 2.
         let saved_stderr = unsafe {
             let saved = dup(2);
             if saved >= 0 {
@@ -87,6 +90,8 @@ impl NativeLogSilencer {
         };
 
         let saved_stdout = if silence_stdout {
+            // SAFETY: `LOCK` serializes fd redirection; `null_fd` is valid and `saved` is checked `>= 0`
+            // before redirecting fd 1.
             unsafe {
                 let saved = dup(1);
                 if saved >= 0 {
@@ -120,6 +125,8 @@ impl Drop for NativeLogSilencer {
         }
 
         if self.saved_stderr.is_some() || self.saved_stdout.is_some() {
+            // SAFETY: `self._lock` is still held during drop; each saved fd came from `dup`,
+            // is restored via `dup2`, and is closed exactly once via `Option::take`.
             unsafe {
                 fflush(ptr::null_mut());
                 if let Some(fd) = self.saved_stderr.take() {
@@ -160,14 +167,23 @@ pub(super) mod dl {
         fn dlerror() -> *const c_char;
     }
 
+    /// Dynamically loads the shared library at `path` and returns its opaque handle.
+    ///
+    /// # Safety
+    ///
+    /// Loading a shared library runs its native constructors; `path` must refer to a trusted
+    /// library compatible with this process.
     pub unsafe fn open(path: &str) -> Result<*mut c_void> {
         let cpath = CString::new(path).map_err(|_| Error::msg("plugin path contains null byte"))?;
+        // SAFETY: `cpath` is a valid NUL-terminated C string; caller vouches for loading `path`.
         let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_FLAGS) };
         if handle.is_null() {
+            // SAFETY: `dlerror` returns a thread-local C string describing the preceding `dlopen` failure, or null.
             let err = unsafe { dlerror() };
             let msg = if err.is_null() {
                 "dlopen failed".to_string()
             } else {
+                // SAFETY: `err` is non-null and guaranteed NUL-terminated by `dlerror`.
                 unsafe { CStr::from_ptr(err) }
                     .to_string_lossy()
                     .into_owned()
@@ -177,13 +193,22 @@ pub(super) mod dl {
         Ok(handle)
     }
 
+    /// Resolves a NUL-terminated symbol `name` from a loaded library `handle`.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be a valid handle returned by `open`, and `name` must be a NUL-terminated
+    /// byte slice.
     pub unsafe fn symbol(handle: *mut c_void, name: &[u8]) -> Result<*mut c_void> {
+        // SAFETY: Caller guarantees `handle` is valid and `name` is NUL-terminated.
         let sym = unsafe { dlsym(handle, name.as_ptr() as *const c_char) };
         if sym.is_null() {
+            // SAFETY: `dlerror` returns a thread-local C string describing the preceding `dlsym` failure, or null.
             let err = unsafe { dlerror() };
             let msg = if err.is_null() {
                 "symbol not found".to_string()
             } else {
+                // SAFETY: `err` is non-null and guaranteed NUL-terminated by `dlerror`.
                 unsafe { CStr::from_ptr(err) }
                     .to_string_lossy()
                     .into_owned()
@@ -204,8 +229,15 @@ pub(super) mod dl {
         fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *mut c_void;
     }
 
+    /// Dynamically loads the DLL at `path` and returns its module handle.
+    ///
+    /// # Safety
+    ///
+    /// Loading a DLL runs its `DllMain`; `path` must refer to a trusted library compatible with
+    /// this process.
     pub unsafe fn open(path: &str) -> Result<*mut c_void> {
         let cpath = CString::new(path).map_err(|_| Error::msg("plugin path contains null byte"))?;
+        // SAFETY: `cpath` is a valid NUL-terminated C string; caller vouches for loading `path`.
         let handle = unsafe { LoadLibraryA(cpath.as_ptr()) };
         if handle.is_null() {
             return Err(Error::msg(format!("LoadLibraryA failed for {}", path)));
@@ -213,7 +245,14 @@ pub(super) mod dl {
         Ok(handle)
     }
 
+    /// Resolves a NUL-terminated exported symbol `name` from a loaded DLL `handle`.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be a valid module handle returned by `open`, and `name` must be a
+    /// NUL-terminated byte slice.
     pub unsafe fn symbol(handle: *mut c_void, name: &[u8]) -> Result<*mut c_void> {
+        // SAFETY: Caller guarantees `handle` is valid and `name` is NUL-terminated.
         let sym = unsafe { GetProcAddress(handle, name.as_ptr() as *const c_char) };
         if sym.is_null() {
             return Err(Error::msg("GetProcAddress failed"));

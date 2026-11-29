@@ -1,0 +1,433 @@
+use jacobi_macros::module;
+
+use super::{flash_attention_masked, kv_cache_mask, log_sigmoid, log_softmax_axis};
+use crate::error::Error;
+use crate::ir::graph::Dtype;
+use crate::tensor::Tensor;
+use crate::transform::{for_loop, scan};
+
+/// Stacked static-shape multi-layer KV cache for JIT-compiled batched RL rollouts.
+///
+/// Stores keys and values with shape `[num_layers, batch, num_kv_heads, max_seq_len, head_dim]`
+/// (or separate `qk_dim` / `v_dim` when using asymmetric heads such as MLA). Because shapes
+/// stay static across decoding steps, updating via [`RolloutKvCache::update_layer`] lowers to
+/// in-place XLA `dynamic_update_slice` without recompiling between rollout tokens.
+#[module]
+#[derive(Debug, Clone)]
+pub struct RolloutKvCache {
+    pub k: Tensor,
+    pub v: Tensor,
+    pub num_layers: usize,
+    pub max_seq_len: usize,
+}
+
+impl RolloutKvCache {
+    /// Allocate a zero-initialized multi-layer KV cache with symmetric key/value head dimension.
+    pub fn new(
+        num_layers: usize,
+        batch: usize,
+        num_kv_heads: usize,
+        max_seq_len: usize,
+        head_dim: usize,
+        dtype: Dtype,
+    ) -> Self {
+        Self::new_asymmetric(
+            num_layers,
+            batch,
+            num_kv_heads,
+            max_seq_len,
+            head_dim,
+            head_dim,
+            dtype,
+        )
+    }
+
+    /// Allocate a zero-initialized multi-layer KV cache with distinct key (`qk_dim`) and value (`v_dim`) widths.
+    pub fn new_asymmetric(
+        num_layers: usize,
+        batch: usize,
+        num_kv_heads: usize,
+        max_seq_len: usize,
+        qk_dim: usize,
+        v_dim: usize,
+        dtype: Dtype,
+    ) -> Self {
+        Self {
+            k: Tensor::full(
+                &[num_layers, batch, num_kv_heads, max_seq_len, qk_dim],
+                0.0,
+                dtype,
+            ),
+            v: Tensor::full(
+                &[num_layers, batch, num_kv_heads, max_seq_len, v_dim],
+                0.0,
+                dtype,
+            ),
+            num_layers,
+            max_seq_len,
+        }
+    }
+
+    /// Extract `[batch, num_kv_heads, max_seq_len, dim]` slices for `layer_idx` (scalar `I32`).
+    pub fn layer_kv(&self, layer_idx: &Tensor) -> (Tensor, Tensor) {
+        let k_l = self.k.dynamic_slice(layer_idx, 1).squeeze(0);
+        let v_l = self.v.dynamic_slice(layer_idx, 1).squeeze(0);
+        (k_l, v_l)
+    }
+
+    /// Write new keys/values `[batch, num_kv_heads, step_len, dim]` at `(layer_idx, pos)` and return updated cache.
+    pub fn update_layer(
+        &self,
+        layer_idx: &Tensor,
+        k_new: &Tensor,
+        v_new: &Tensor,
+        pos: &Tensor,
+    ) -> (Self, Tensor, Tensor) {
+        let k_dt = self.k.dtype();
+        let v_dt = self.v.dtype();
+        let kn = if k_new.dtype() != k_dt {
+            k_new.to_dtype(k_dt)
+        } else {
+            k_new.clone()
+        };
+        let vn = if v_new.dtype() != v_dt {
+            v_new.to_dtype(v_dt)
+        } else {
+            v_new.clone()
+        };
+        let (k_cur, v_cur) = self.layer_kv(layer_idx);
+        let k_upd = k_cur.dynamic_update_slice_axis(&kn, 2, pos);
+        let v_upd = v_cur.dynamic_update_slice_axis(&vn, 2, pos);
+        let next_k = self
+            .k
+            .dynamic_update_slice_axis(&k_upd.unsqueeze(0), 0, layer_idx);
+        let next_v = self
+            .v
+            .dynamic_update_slice_axis(&v_upd.unsqueeze(0), 0, layer_idx);
+        let next = Self {
+            k: next_k,
+            v: next_v,
+            num_layers: self.num_layers,
+            max_seq_len: self.max_seq_len,
+        };
+        (next, k_upd, v_upd)
+    }
+
+    /// Replicate each prompt's prefilled KV state `group_size` times along the batch axis for GRPO/Best-of-N rollouts.
+    pub fn repeat_for_group(&self, group_size: usize) -> Self {
+        if group_size <= 1 {
+            return self.clone();
+        }
+        let ks = self.k.shape();
+        let vs = self.v.shape();
+        if ks.len() != 5 || vs.len() != 5 {
+            return Self {
+                k: if ks.len() != 5 {
+                    self.k.clone()
+                } else {
+                    Tensor::from_error(Error::msg(format!(
+                        "RolloutKvCache::repeat_for_group expects 5D k/v, got {:?} and {:?}",
+                        ks, vs
+                    )))
+                },
+                v: self.v.clone(),
+                num_layers: self.num_layers,
+                max_seq_len: self.max_seq_len,
+            };
+        }
+        let (l, b, h, s, dk) = (ks[0], ks[1], ks[2], ks[3], ks[4]);
+        let dv = vs[4];
+        let k_rep = self
+            .k
+            .unsqueeze(2)
+            .broadcast_to(&[l, b, group_size, h, s, dk])
+            .reshape(&[l, b * group_size, h, s, dk]);
+        let v_rep = self
+            .v
+            .unsqueeze(2)
+            .broadcast_to(&[l, b, group_size, h, s, dv])
+            .reshape(&[l, b * group_size, h, s, dv]);
+        Self {
+            k: k_rep,
+            v: v_rep,
+            num_layers: self.num_layers,
+            max_seq_len: self.max_seq_len,
+        }
+    }
+
+    /// Reorder or select rollout batch slots using 1D integer indices `[new_batch]`.
+    pub fn gather_batch(&self, indices: &Tensor) -> Self {
+        let idx = indices.to_dtype(Dtype::I32);
+        let k = self
+            .k
+            .permute(&[1, 0, 2, 3, 4])
+            .take(&idx)
+            .permute(&[1, 0, 2, 3, 4]);
+        let v = self
+            .v
+            .permute(&[1, 0, 2, 3, 4])
+            .take(&idx)
+            .permute(&[1, 0, 2, 3, 4]);
+        Self {
+            k,
+            v,
+            num_layers: self.num_layers,
+            max_seq_len: self.max_seq_len,
+        }
+    }
+
+    /// Return a zeroed cache with identical shape and dtype.
+    pub fn reset(&self) -> Self {
+        Self {
+            k: self.k.zeros_like(),
+            v: self.v.zeros_like(),
+            num_layers: self.num_layers,
+            max_seq_len: self.max_seq_len,
+        }
+    }
+}
+
+/// Scaled dot-product attention against a static-shape KV cache up to dynamic position `pos`.
+///
+/// Supports MHA, GQA, MQA, and asymmetric `qk_dim != v_dim`.
+/// - `q`: `[B, H_q, T_q, D_qk]`
+/// - `k_cache`: `[B, H_kv, S_max, D_qk]`
+/// - `v_cache`: `[B, H_kv, S_max, D_v]`
+/// - `pos`: scalar `I32` index of the first query token in the cache.
+pub fn kv_cache_attention(q: &Tensor, k_cache: &Tensor, v_cache: &Tensor, pos: &Tensor) -> Tensor {
+    let qs = q.shape();
+    let ks = k_cache.shape();
+    if qs.len() != 4 || ks.len() != 4 {
+        return Tensor::from_error(Error::msg(format!(
+            "kv_cache_attention expects 4D q and k_cache, got {:?} and {:?}",
+            qs, ks
+        )));
+    }
+    let t_q = qs[2];
+    let s_max = ks[2];
+    let mask = kv_cache_mask(s_max, t_q, pos);
+    flash_attention_masked(q, k_cache, v_cache, Some(&mask), None, None, None)
+}
+
+/// Extract per-token log-probabilities `log_softmax(logits)[..., token]` in `f32`.
+///
+/// - `logits`: `[B, T, V]` (or `[B, V]`)
+/// - `tokens`: `[B, T]` (or `[B]`) integer token ids.
+pub fn gather_token_log_probs(logits: &Tensor, tokens: &Tensor) -> Tensor {
+    let nd = logits.ndim();
+    if nd < 2 {
+        return Tensor::from_error(Error::msg(format!(
+            "gather_token_log_probs expects logits rank >= 2, got {:?}",
+            logits.shape()
+        )));
+    }
+    let last = nd - 1;
+    let lp = log_softmax_axis(&logits.to_f32(), last);
+    let idx = tokens.to_dtype(Dtype::I32).unsqueeze(last);
+    lp.gather(last, &idx).squeeze(last)
+}
+
+/// Run `max_new_tokens` autoregressive rollout steps inside a single XLA `for_loop`.
+///
+/// `step_fn` takes `(token_ids [B, 1], pos_i32, cache)` and returns
+/// `(next_token_ids [B, 1], token_log_prob [B, 1], next_cache)`.
+/// Returns `(generated_tokens [B, max_new_tokens], generated_log_probs [B, max_new_tokens], final_cache)`.
+pub fn batched_rollout_loop<C, F>(
+    max_new_tokens: usize,
+    init_token: Tensor,
+    init_cache: C,
+    start_pos: Tensor,
+    step_fn: F,
+) -> (Tensor, Tensor, C)
+where
+    C: crate::module::Module,
+    F: Fn(&Tensor, &Tensor, C) -> (Tensor, Tensor, C),
+{
+    let init_shape = init_token.shape();
+    if init_shape.is_empty() {
+        return (init_token.clone(), init_token, init_cache);
+    }
+    let batch = init_shape[0];
+    let tok_buf = Tensor::full(&[batch, max_new_tokens], 0.0, init_token.dtype());
+    let lp_buf = Tensor::zeros(&[batch, max_new_tokens]);
+    let start_pos_i32 = start_pos.to_dtype(Dtype::I32);
+
+    let (_, toks, lps, final_cache) = for_loop(
+        max_new_tokens,
+        (init_token, tok_buf, lp_buf, init_cache),
+        move |i, (cur_tok, t_acc, lp_acc, cache)| {
+            let pos = &start_pos_i32 + &i;
+            let (next_tok, next_lp, next_cache) = step_fn(&cur_tok, &pos, cache);
+            let next_tok_col = if next_tok.ndim() == 1 {
+                next_tok.unsqueeze(1)
+            } else {
+                next_tok
+            };
+            let next_lp_col = if next_lp.ndim() == 1 {
+                next_lp.to_f32().unsqueeze(1)
+            } else {
+                next_lp.to_f32()
+            };
+            let t_upd = t_acc.dynamic_update_slice_axis(&next_tok_col, 1, &i);
+            let lp_upd = lp_acc.dynamic_update_slice_axis(&next_lp_col, 1, &i);
+            (next_tok_col, t_upd, lp_upd, next_cache)
+        },
+    );
+    (toks, lps, final_cache)
+}
+
+/// Compute group-relative normalized advantages `(r - mean_g) / (std_g + eps)` for GRPO.
+///
+/// `rewards` has shape `[num_prompts * group_size]` or `[num_prompts, group_size]`.
+/// Output preserves `rewards.shape()`.
+pub fn grpo_advantages(rewards: &Tensor, group_size: usize, eps: f64) -> Tensor {
+    let orig_shape = rewards.shape();
+    let total = rewards.numel();
+    if group_size == 0 || total % group_size != 0 {
+        return Tensor::from_error(Error::msg(format!(
+            "grpo_advantages: rewards numel {} is not divisible by group_size {}",
+            total, group_size
+        )));
+    }
+    let groups = total / group_size;
+    let r = rewards.to_f32().reshape(&[groups, group_size]);
+    let mean = r.mean_axis(1).unsqueeze(1);
+    let centered = &r - &mean;
+    let var = (&centered * &centered).mean_axis(1).unsqueeze(1);
+    let adv = centered / (var + eps).sqrt();
+    adv.reshape(&orig_shape)
+}
+
+/// Clipped PPO surrogate policy-gradient loss (scalar to minimize).
+///
+/// - `log_probs`, `old_log_probs`: `[B, T]` (or `[B]`)
+/// - `advantages`: broadcastable to `log_probs` (e.g. `[B, T]` or `[B, 1]`)
+/// - `mask`: optional `0/1` mask with same shape as `log_probs`.
+pub fn ppo_clipped_loss(
+    log_probs: &Tensor,
+    old_log_probs: &Tensor,
+    advantages: &Tensor,
+    mask: Option<&Tensor>,
+    clip_eps: f64,
+) -> Tensor {
+    let lp = log_probs.to_f32();
+    let old = old_log_probs.to_f32().detach();
+    let adv = advantages.to_f32().detach();
+    let ratio = (&lp - &old).exp();
+    let clipped = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps);
+    let surr1 = &ratio * &adv;
+    let surr2 = &clipped * &adv;
+    let obj = surr1.minimum(&surr2);
+    let loss_per_tok = -&obj;
+    match mask {
+        Some(m) => {
+            let mf = m.to_f32();
+            (&loss_per_tok * &mf).sum() / mf.sum().max_scalar(1.0)
+        }
+        None => loss_per_tok.mean(),
+    }
+}
+
+/// GRPO policy loss combining clipped PPO surrogate objective with Schulman's unbiased k3 KL penalty.
+///
+/// `kl_k3 = exp(ref_lp - pi_lp) - (ref_lp - pi_lp) - 1 >= 0`.
+pub fn grpo_loss(
+    policy_log_probs: &Tensor,
+    old_log_probs: &Tensor,
+    ref_log_probs: &Tensor,
+    advantages: &Tensor,
+    mask: Option<&Tensor>,
+    clip_eps: f64,
+    kl_beta: f64,
+) -> Tensor {
+    let pi = policy_log_probs.to_f32();
+    let old = old_log_probs.to_f32().detach();
+    let ref_lp = ref_log_probs.to_f32().detach();
+    let adv = advantages.to_f32().detach();
+
+    let ratio = (&pi - &old).exp();
+    let clipped = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps);
+    let pg_loss = -(&ratio * &adv).minimum(&(&clipped * &adv));
+
+    let log_ratio = &ref_lp - &pi;
+    let kl = log_ratio.exp() - &log_ratio - 1.0;
+    let per_tok = pg_loss + kl * kl_beta;
+
+    match mask {
+        Some(m) => {
+            let mf = m.to_f32();
+            (&per_tok * &mf).sum() / mf.sum().max_scalar(1.0)
+        }
+        None => per_tok.mean(),
+    }
+}
+
+/// Generalized Advantage Estimation (GAE) computed via reverse `scan`.
+///
+/// - `rewards`: `[B, T]`
+/// - `values`: `[B, T]`
+/// - `dones`: `[B, T]` (`1.0` where episode terminated, `0.0` otherwise)
+/// - `bootstrap_value`: `[B]` value estimate at `T` (pass zeros for terminal episodes).
+///
+/// Returns `(advantages [B, T], returns [B, T])`.
+pub fn gae_advantages(
+    rewards: &Tensor,
+    values: &Tensor,
+    dones: &Tensor,
+    bootstrap_value: &Tensor,
+    gamma: f64,
+    lambda: f64,
+) -> (Tensor, Tensor) {
+    let r = rewards.to_f32();
+    let v = values.to_f32();
+    let d = dones.to_f32();
+    let shape = r.shape();
+    if shape.len() != 2 {
+        let err = Error::msg(format!("gae_advantages expects 2D [B, T], got {:?}", shape));
+        return (Tensor::from_error(err.clone()), Tensor::from_error(err));
+    }
+    let (b, t) = (shape[0], shape[1]);
+    let next_vals = if t > 1 {
+        Tensor::concat(
+            &[
+                &v.slice_axis(1, 1, t),
+                &bootstrap_value.to_f32().reshape(&[b, 1]),
+            ],
+            1,
+        )
+    } else {
+        bootstrap_value.to_f32().reshape(&[b, 1])
+    };
+    let not_done = 1.0 - &d;
+    let deltas = &r + &next_vals * &not_done * gamma - &v;
+
+    let deltas_rev = deltas.transpose().reverse(&[0]);
+    let nd_rev = not_done.transpose().reverse(&[0]);
+    let init_gae = Tensor::zeros(&[b]);
+    let gl = gamma * lambda;
+    let (_, adv_rev) = scan(
+        &(deltas_rev, nd_rev),
+        init_gae,
+        move |gae, (delta_t, nd_t)| {
+            let next_gae = delta_t + gae * nd_t * gl;
+            (next_gae.clone(), next_gae)
+        },
+    );
+    let advantages = adv_rev.reverse(&[0]).transpose();
+    let returns = &advantages + &v;
+    (advantages, returns)
+}
+
+/// Direct Preference Optimization (DPO) loss over chosen/rejected sequence log-probabilities.
+pub fn dpo_loss(
+    policy_chosen_lp: &Tensor,
+    policy_rejected_lp: &Tensor,
+    ref_chosen_lp: &Tensor,
+    ref_rejected_lp: &Tensor,
+    beta: f64,
+) -> Tensor {
+    let pi_diff = policy_chosen_lp.to_f32() - policy_rejected_lp.to_f32();
+    let ref_diff = (ref_chosen_lp.to_f32() - ref_rejected_lp.to_f32()).detach();
+    let logits = (pi_diff - ref_diff) * beta;
+    (-log_sigmoid(&logits)).mean()
+}

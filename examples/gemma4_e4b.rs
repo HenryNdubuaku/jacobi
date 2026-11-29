@@ -101,10 +101,6 @@ fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f64) -> Tensor {
     nn::rms_norm(x, gamma, eps)
 }
 
-fn softcap(x: &Tensor, cap: f64) -> Tensor {
-    nn::softcap(x, cap)
-}
-
 impl Gemma4Model {
     fn spec(cfg: &Gemma4Config) -> Self {
         let h = cfg.hidden_size;
@@ -280,18 +276,24 @@ impl Gemma4Model {
         rms_norm(&h_final, &self.final_norm_g, cfg.rms_norm_eps)
     }
 
-    fn forward_loss(&self, cfg: &Gemma4Config, token_ids: &Tensor, squared: bool) -> Tensor {
+    fn forward_loss(&self, cfg: &Gemma4Config, token_ids: &Tensor) -> Tensor {
         let h_norm = self.forward_hidden(cfg, token_ids);
-        let cap = cfg.final_logit_softcapping;
+        let t = token_ids.shape()[1];
+        let (h_pred, targets) = if t > 1 {
+            (
+                h_norm.slice_axis(1, 0, t - 1),
+                token_ids.slice_axis(1, 1, t),
+            )
+        } else {
+            (h_norm, token_ids.clone())
+        };
+        let cap = (cfg.final_logit_softcapping > 0.0).then_some(cfg.final_logit_softcapping);
         let lm_chunk: usize = std::env::var("JACOBI_LM_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v >= 256)
             .unwrap_or(2048);
-        chunked_lm_head_loss_tn(&h_norm, &self.embed_w, lm_chunk, |logits| {
-            let l = softcap(&logits.to_f32(), cap);
-            if squared { (&l * &l).mean() } else { l.mean() }
-        })
+        chunked_cross_entropy_tn(&h_pred, &self.embed_w, &targets, lm_chunk, cap)
     }
 }
 
@@ -364,7 +366,7 @@ fn main() -> Result<()> {
 
     let fwd_fn = if !skip_fwd {
         let cfg_f = cfg.clone();
-        let f = jit(move |(m, ids): (Gemma4Model, Tensor)| m.forward_loss(&cfg_f, &ids, false));
+        let f = jit(move |(m, ids): (Gemma4Model, Tensor)| m.forward_loss(&cfg_f, &ids));
         let t0 = Instant::now();
         let _ = f.compile_for(&(spec_model.clone(), spec_ids.clone()))?;
         println!(
@@ -379,8 +381,7 @@ fn main() -> Result<()> {
     let train_fn = if do_train {
         let cfg_t = cfg.clone();
         let f = jit(move |(m, ids): (Gemma4Model, Tensor)| {
-            let (loss, grads) =
-                value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids, true), &m);
+            let (loss, grads) = value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids), &m);
             let next = jacobi::module_zip_map(&m, &grads, |p, g| {
                 let p_dt = p.dtype();
                 let u = p.to_f32() - g.to_f32() * 1e-4;
@@ -410,7 +411,7 @@ fn main() -> Result<()> {
         let f = jit(
             move |(mut m, mut opt, ids): (Gemma4Model, AdamW<Gemma4Model>, Tensor)| {
                 let (loss, grads) =
-                    value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids, true), &m);
+                    value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids), &m);
                 opt.step(&mut m, &grads);
                 (m, opt, loss)
             },
@@ -432,7 +433,7 @@ fn main() -> Result<()> {
         let f = jit(
             move |(mut m, mut opt, ids): (Gemma4Model, EfficientAdamW<Gemma4Model>, Tensor)| {
                 let (loss, grads) =
-                    opt.value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids, true), &m);
+                    opt.value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids), &m);
                 opt.step(&mut m, &grads);
                 (m, opt, loss)
             },

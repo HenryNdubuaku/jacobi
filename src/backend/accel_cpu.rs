@@ -58,6 +58,9 @@ mod imp {
     }
 
     unsafe extern "C" fn gemm_worker(ctx: *mut c_void, idx: usize) {
+        // SAFETY: `ctx` points to a live `GemmTask` stack-allocated in `run_sgemm` while
+        // `dispatch_apply_f` synchronously joins all workers; each `idx < t.chunks` writes to
+        // a disjoint row or column slice of `t.c` and reads valid bounds of `t.a` and `t.b`.
         unsafe {
             let t = &*(ctx as *const GemmTask);
             let op_a = if t.trans_a {
@@ -152,6 +155,9 @@ mod imp {
     }
 
     unsafe fn run_sgemm(frame: *mut XlaFfiCallFrame, trans_a: bool, trans_b: bool) -> *mut c_void {
+        // SAFETY: XLA invokes this registered FFI handler with a valid `XlaFfiCallFrame` containing
+        // two 2D f32 input buffers (`a`, `b`) and one 2D f32 output buffer (`c`) with matching GEMM
+        // dimensions; `dispatch_apply_f` blocks until all workers finish accessing `task`.
         unsafe {
             let f = &mut *frame;
             if f.handle_metadata(0) {
@@ -228,15 +234,19 @@ mod imp {
     }
 
     unsafe extern "C" fn sgemm_nn(frame: *mut XlaFfiCallFrame) -> *mut c_void {
+        // SAFETY: XLA passes a valid `XlaFfiCallFrame` conforming to the registered handler signature.
         unsafe { run_sgemm(frame, false, false) }
     }
     unsafe extern "C" fn sgemm_nt(frame: *mut XlaFfiCallFrame) -> *mut c_void {
+        // SAFETY: XLA passes a valid `XlaFfiCallFrame` conforming to the registered handler signature.
         unsafe { run_sgemm(frame, false, true) }
     }
     unsafe extern "C" fn sgemm_tn(frame: *mut XlaFfiCallFrame) -> *mut c_void {
+        // SAFETY: XLA passes a valid `XlaFfiCallFrame` conforming to the registered handler signature.
         unsafe { run_sgemm(frame, true, false) }
     }
     unsafe extern "C" fn sgemm_tt(frame: *mut XlaFfiCallFrame) -> *mut c_void {
+        // SAFETY: XLA passes a valid `XlaFfiCallFrame` conforming to the registered handler signature.
         unsafe { run_sgemm(frame, true, true) }
     }
 

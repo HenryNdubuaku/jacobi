@@ -4,6 +4,7 @@ use crate::module::{Module, leaves, module_map, module_zip_map, named_leaves, un
 use crate::tensor::Tensor;
 use crate::transform::CloneViaLeaves;
 
+/// Stochastic Gradient Descent optimizer with optional momentum and L2 weight decay.
 #[module]
 #[derive(Debug)]
 pub struct Sgd<M> {
@@ -72,11 +73,14 @@ impl<M: Module> Sgd<M> {
     }
 }
 
+/// Adaptive Moment Estimation (Adam) optimizer with bias-corrected first and second moments
+/// and automatic FP32 master weights for FP8/FP4 parameters.
 #[module]
 #[derive(Debug)]
 pub struct Adam<M> {
     pub m: M,
     pub v: M,
+    pub master: Vec<Option<Tensor>>,
     pub step: Tensor,
     pub lr: Tensor,
     pub beta1: f64,
@@ -92,9 +96,14 @@ impl<M: Module> Adam<M> {
             let dt = crate::transform::state_dtype(t.dtype());
             Tensor::zeros(&t.shape()).to_dtype(dt)
         });
+        let master = leaves(model)
+            .into_iter()
+            .map(|t| t.dtype().is_fp8_or_fp4().then(|| t.to_f32()))
+            .collect();
         Self {
             m: state_zeros.clone_via_leaves(),
             v: state_zeros,
+            master,
             step: Tensor::scalar(0.0),
             lr: Tensor::scalar(lr),
             beta1: 0.9,
@@ -110,9 +119,18 @@ impl<M: Module> Adam<M> {
             let dt = crate::transform::state_dtype(t.dtype());
             Tensor::spec(&t.shape(), dt)
         });
+        let master = leaves(model_spec)
+            .into_iter()
+            .map(|t| {
+                t.dtype()
+                    .is_fp8_or_fp4()
+                    .then(|| Tensor::spec(&t.shape(), crate::ir::graph::Dtype::F32))
+            })
+            .collect();
         Self {
             m: state_spec.clone_via_leaves(),
             v: state_spec,
+            master,
             step: Tensor::spec(&[], crate::ir::graph::Dtype::F32),
             lr: Tensor::spec(&[], crate::ir::graph::Dtype::F32),
             beta1: 0.9,
@@ -183,39 +201,48 @@ impl<M: Module> Adam<M> {
         let m_leaves = leaves(&next_m);
         let v_leaves = leaves(&next_v);
         let p_leaves = leaves(model);
-        let new_p_leaves: Vec<Tensor> = p_leaves
-            .iter()
-            .zip(&m_leaves)
-            .zip(&v_leaves)
-            .enumerate()
-            .map(|(i, ((p, mi), vi))| {
-                let p_dt = p.dtype();
-                let mh = mi.to_f32() / &bc1;
-                let vh = vi.to_f32() / &bc2;
-                let upd = mh / (vh.sqrt() + self.eps);
-                let apply_wd =
-                    self.weight_decay != 0.0 && self.decay_mask.as_ref().is_none_or(|mask| mask[i]);
-                let p32 = p.to_f32();
-                let next_p32 = if apply_wd {
-                    &p32 - (upd + &p32 * self.weight_decay) * &self.lr
+        let mut next_master = Vec::with_capacity(p_leaves.len());
+        let mut new_p_leaves = Vec::with_capacity(p_leaves.len());
+        for (i, ((p, mi), vi)) in p_leaves.iter().zip(&m_leaves).zip(&v_leaves).enumerate() {
+            let p_dt = p.dtype();
+            let mh = mi.to_f32() / &bc1;
+            let vh = vi.to_f32() / &bc2;
+            let upd = mh / (vh.sqrt() + self.eps);
+            let apply_wd =
+                self.weight_decay != 0.0 && self.decay_mask.as_ref().is_none_or(|mask| mask[i]);
+            let master_in = self.master.get(i).and_then(|opt| opt.as_ref());
+            let p32 = match master_in {
+                Some(mw) => mw.clone(),
+                None => p.to_f32(),
+            };
+            let next_p32 = if apply_wd {
+                &p32 - (upd + &p32 * self.weight_decay) * &self.lr
+            } else {
+                &p32 - upd * &self.lr
+            };
+            if p_dt.is_fp8_or_fp4() {
+                let lim = p_dt.max_finite();
+                let clamped = next_p32.clamp(-lim, lim);
+                new_p_leaves.push(clamped.cast(p_dt));
+                next_master.push(if master_in.is_some() {
+                    Some(clamped)
                 } else {
-                    &p32 - upd * &self.lr
-                };
-                if p_dt.is_fp8_or_fp4() {
-                    let lim = p_dt.max_finite();
-                    next_p32.clamp(-lim, lim).cast(p_dt)
-                } else {
-                    next_p32.cast(p_dt)
-                }
-            })
-            .collect();
+                    None
+                });
+            } else {
+                new_p_leaves.push(next_p32.cast(p_dt));
+                next_master.push(None);
+            }
+        }
         *model = unflatten(model, &new_p_leaves).expect("adam model unflatten");
         self.m = next_m;
         self.v = next_v;
+        self.master = next_master;
         self.step = next_step;
     }
 }
 
+/// Adam optimizer with decoupled weight decay (default `0.01`).
 #[module]
 #[derive(Debug)]
 pub struct AdamW<M> {
@@ -277,6 +304,8 @@ impl<M: Module> AdamW<M> {
     }
 }
 
+/// RMSprop optimizer tracking an exponential moving average of squared gradients, with optional
+/// momentum and L2 weight decay.
 #[module]
 #[derive(Debug)]
 pub struct RMSprop<M> {
@@ -368,6 +397,7 @@ impl<M: Module> RMSprop<M> {
     }
 }
 
+/// Exponential Moving Average (EMA) tracker maintaining a smoothed shadow copy of model parameters.
 #[module]
 #[derive(Debug)]
 pub struct Ema<M> {

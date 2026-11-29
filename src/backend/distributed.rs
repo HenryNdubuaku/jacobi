@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +16,14 @@ const STATUS_OK: u8 = 0;
 const STATUS_DEADLINE_EXCEEDED: u8 = 1;
 const STATUS_NOT_FOUND: u8 = 2;
 const STATUS_INTERNAL: u8 = 3;
+const STATUS_UNAUTHORIZED: u8 = 4;
+const STATUS_INVALID_ARGUMENT: u8 = 5;
+
+pub(crate) const MAX_TOKEN_LEN: usize = 4 * 1024;
+pub(crate) const MAX_KEY_LEN: usize = 64 * 1024;
+pub(crate) const MAX_VAL_LEN: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 256;
+const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub(crate) struct DistributedConfig {
@@ -195,6 +204,19 @@ pub(crate) enum KvError {
 struct ServerState {
     map: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
     cvar: Condvar,
+    auth_token: Option<Vec<u8>>,
+    active_conns: AtomicUsize,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn read_u32_be(stream: &mut TcpStream) -> std::io::Result<u32> {
@@ -209,8 +231,40 @@ fn read_i32_be(stream: &mut TcpStream) -> std::io::Result<i32> {
     Ok(i32::from_be_bytes(buf))
 }
 
+fn read_bounded_bytes(stream: &mut TcpStream, max_len: usize) -> std::result::Result<Vec<u8>, u8> {
+    let len = match read_u32_be(stream) {
+        Ok(v) => v as usize,
+        Err(_) => return Err(STATUS_INTERNAL),
+    };
+    if len > max_len {
+        return Err(STATUS_INVALID_ARGUMENT);
+    }
+    let mut buf = vec![0u8; len];
+    if stream.read_exact(&mut buf).is_err() {
+        return Err(STATUS_INTERNAL);
+    }
+    Ok(buf)
+}
+
 fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(DEFAULT_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DEFAULT_IO_TIMEOUT));
+
+    let token = match read_bounded_bytes(&mut stream, MAX_TOKEN_LEN) {
+        Ok(t) => t,
+        Err(status) => {
+            let _ = stream.write_all(&[status]);
+            return;
+        }
+    };
+    if let Some(ref expected) = state.auth_token {
+        if !constant_time_eq(&token, expected) {
+            let _ = stream.write_all(&[STATUS_UNAUTHORIZED]);
+            return;
+        }
+    }
+
     let mut op_buf = [0u8; 1];
     if stream.read_exact(&mut op_buf).is_err() {
         return;
@@ -220,25 +274,23 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         Ok(v) => v,
         Err(_) => return,
     };
-    let key_len = match read_u32_be(&mut stream) {
-        Ok(v) => v as usize,
-        Err(_) => return,
+    let key = match read_bounded_bytes(&mut stream, MAX_KEY_LEN) {
+        Ok(k) => k,
+        Err(status) => {
+            let _ = stream.write_all(&[status]);
+            return;
+        }
     };
-    let mut key = vec![0u8; key_len];
-    if stream.read_exact(&mut key).is_err() {
-        return;
-    }
 
     match op {
         OP_PUT => {
-            let val_len = match read_u32_be(&mut stream) {
-                Ok(v) => v as usize,
-                Err(_) => return,
+            let val = match read_bounded_bytes(&mut stream, MAX_VAL_LEN) {
+                Ok(v) => v,
+                Err(status) => {
+                    let _ = stream.write_all(&[status]);
+                    return;
+                }
             };
-            let mut val = vec![0u8; val_len];
-            if stream.read_exact(&mut val).is_err() {
-                return;
-            }
             if let Ok(mut map) = state.map.lock() {
                 map.insert(key, val);
                 state.cvar.notify_all();
@@ -262,11 +314,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             }
         }
         OP_GET => {
-            let deadline = if timeout_ms <= 0 {
-                None
+            let effective_ms = if timeout_ms <= 0 {
+                DEFAULT_IO_TIMEOUT.as_millis() as u64
             } else {
-                Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+                (timeout_ms as u64).min(600_000)
             };
+            let deadline = Instant::now() + Duration::from_millis(effective_ms);
             let mut map = match state.map.lock() {
                 Ok(g) => g,
                 Err(_) => {
@@ -284,83 +337,141 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                     let _ = stream.write_all(&out);
                     return;
                 }
-                if let Some(dl) = deadline {
-                    let now = Instant::now();
-                    if now >= dl {
-                        drop(map);
-                        let _ = stream.write_all(&[STATUS_DEADLINE_EXCEEDED]);
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(map);
+                    let _ = stream.write_all(&[STATUS_DEADLINE_EXCEEDED]);
+                    return;
+                }
+                let wait = deadline - now;
+                match state.cvar.wait_timeout(map, wait) {
+                    Ok((g, _)) => map = g,
+                    Err(_) => {
+                        let _ = stream.write_all(&[STATUS_INTERNAL]);
                         return;
-                    }
-                    let wait = dl - now;
-                    match state.cvar.wait_timeout(map, wait) {
-                        Ok((g, _)) => map = g,
-                        Err(_) => {
-                            let _ = stream.write_all(&[STATUS_INTERNAL]);
-                            return;
-                        }
-                    }
-                } else {
-                    match state.cvar.wait(map) {
-                        Ok(g) => map = g,
-                        Err(_) => {
-                            let _ = stream.write_all(&[STATUS_INTERNAL]);
-                            return;
-                        }
                     }
                 }
             }
         }
         _ => {
-            let _ = stream.write_all(&[STATUS_INTERNAL]);
+            let _ = stream.write_all(&[STATUS_INVALID_ARGUMENT]);
         }
     }
 }
 
-fn spawn_coordinator_server(coordinator_addr: &str) -> Result<()> {
-    let port: u16 = coordinator_addr
-        .rsplit_once(':')
-        .and_then(|(_, p)| p.parse::<u16>().ok())
-        .ok_or_else(|| {
-            Error::msg(format!(
-                "invalid JACOBI_COORDINATOR_ADDR '{}': expected host:port",
-                coordinator_addr
-            ))
-        })?;
-    let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| {
+struct ConnGuard(Arc<ServerState>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn resolve_bind_addr(coordinator_addr: &str) -> Result<String> {
+    if let Ok(explicit) = std::env::var("JACOBI_COORDINATOR_BIND") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let (host, port_str) = coordinator_addr.rsplit_once(':').ok_or_else(|| {
         Error::msg(format!(
-            "failed to bind distributed coordinator on 0.0.0.0:{}: {}",
-            port, e
+            "invalid JACOBI_COORDINATOR_ADDR '{}': expected host:port",
+            coordinator_addr
         ))
     })?;
+    let port: u16 = port_str.parse().map_err(|_| {
+        Error::msg(format!(
+            "invalid port in JACOBI_COORDINATOR_ADDR '{}'",
+            coordinator_addr
+        ))
+    })?;
+    let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host_clean.is_empty() || host_clean == "localhost" || host_clean == "127.0.0.1" {
+        Ok(format!("127.0.0.1:{port}"))
+    } else if host_clean == "::1" {
+        Ok(format!("[::1]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
+}
+
+pub(crate) fn spawn_coordinator_server_with_token(
+    coordinator_addr: &str,
+    auth_token: Option<Vec<u8>>,
+) -> Result<std::net::SocketAddr> {
+    let bind_addr = resolve_bind_addr(coordinator_addr)?;
+    let listener = TcpListener::bind(&bind_addr).map_err(|e| {
+        Error::msg(format!(
+            "failed to bind distributed coordinator on {}: {} (set JACOBI_COORDINATOR_BIND to override)",
+            bind_addr, e
+        ))
+    })?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| Error::msg(format!("failed to query coordinator local_addr: {}", e)))?;
     let state = Arc::new(ServerState {
         map: Mutex::new(HashMap::new()),
         cvar: Condvar::new(),
+        auth_token,
+        active_conns: AtomicUsize::new(0),
     });
     thread::Builder::new()
         .name("jacobi-kv-coordinator".to_string())
         .spawn(move || {
             for conn in listener.incoming().flatten() {
+                let prev = state.active_conns.fetch_add(1, Ordering::Relaxed);
+                if prev >= MAX_CONCURRENT_CONNS {
+                    state.active_conns.fetch_sub(1, Ordering::Relaxed);
+                    let mut c = conn;
+                    let _ = c.write_all(&[STATUS_INTERNAL]);
+                    continue;
+                }
                 let st = Arc::clone(&state);
-                let _ = thread::Builder::new()
+                let spawned = thread::Builder::new()
                     .name("jacobi-kv-conn".to_string())
-                    .spawn(move || handle_client(conn, st));
+                    .spawn(move || {
+                        let _guard = ConnGuard(Arc::clone(&st));
+                        handle_client(conn, st);
+                    });
+                if spawned.is_err() {
+                    state.active_conns.fetch_sub(1, Ordering::Relaxed);
+                }
             }
         })
         .map_err(|e| Error::msg(format!("failed to spawn coordinator thread: {}", e)))?;
-    Ok(())
+    Ok(local_addr)
+}
+
+fn env_auth_token() -> Option<Vec<u8>> {
+    std::env::var("JACOBI_COORDINATOR_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.into_bytes())
 }
 
 pub(crate) struct KvStoreClient {
     coordinator_addr: String,
+    auth_token: Vec<u8>,
 }
 
 impl KvStoreClient {
+    #[cfg(test)]
+    pub(crate) fn new_for_addr(coordinator_addr: String, auth_token: Vec<u8>) -> Self {
+        Self {
+            coordinator_addr,
+            auth_token,
+        }
+    }
+
     pub(crate) fn start(cfg: &DistributedConfig) -> Result<Self> {
+        let token = env_auth_token();
         if cfg.process_id == 0 {
-            spawn_coordinator_server(&cfg.coordinator_addr)?;
+            let _ = spawn_coordinator_server_with_token(&cfg.coordinator_addr, token.clone())?;
         }
         let client = Self {
             coordinator_addr: cfg.coordinator_addr.clone(),
+            auth_token: token.unwrap_or_default(),
         };
 
         let _ = client
@@ -377,6 +488,8 @@ impl KvStoreClient {
             match TcpStream::connect(&self.coordinator_addr) {
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(Some(DEFAULT_IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(DEFAULT_IO_TIMEOUT));
                     return Ok(stream);
                 }
                 Err(e) => {
@@ -392,9 +505,21 @@ impl KvStoreClient {
         }
     }
 
+    fn write_auth_header(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&(self.auth_token.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&self.auth_token);
+    }
+
     pub(crate) fn put(&self, key: &[u8], value: &[u8]) -> std::result::Result<(), KvError> {
+        if key.len() > MAX_KEY_LEN || value.len() > MAX_VAL_LEN {
+            return Err(KvError::Internal(
+                "kv put key or value exceeds maximum allowed size".to_string(),
+            ));
+        }
         let mut stream = self.connect_with_retry(Duration::from_secs(30))?;
-        let mut req = Vec::with_capacity(1 + 4 + 4 + key.len() + 4 + value.len());
+        let mut req =
+            Vec::with_capacity(4 + self.auth_token.len() + 1 + 4 + 4 + key.len() + 4 + value.len());
+        self.write_auth_header(&mut req);
         req.push(OP_PUT);
         req.extend_from_slice(&0i32.to_be_bytes());
         req.extend_from_slice(&(key.len() as u32).to_be_bytes());
@@ -408,24 +533,35 @@ impl KvStoreClient {
         stream
             .read_exact(&mut status)
             .map_err(|e| KvError::Internal(format!("kv put read failed: {}", e)))?;
-        if status[0] == STATUS_OK {
-            Ok(())
-        } else {
-            Err(KvError::Internal(format!(
+        match status[0] {
+            STATUS_OK => Ok(()),
+            STATUS_UNAUTHORIZED => Err(KvError::Internal(
+                "kv put rejected: unauthorized coordinator token".to_string(),
+            )),
+            STATUS_INVALID_ARGUMENT => Err(KvError::Internal(
+                "kv put rejected: invalid frame or oversized payload".to_string(),
+            )),
+            other => Err(KvError::Internal(format!(
                 "kv put server returned status {}",
-                status[0]
-            )))
+                other
+            ))),
         }
     }
 
     pub(crate) fn get(&self, key: &[u8], timeout_ms: i32) -> std::result::Result<Vec<u8>, KvError> {
+        if key.len() > MAX_KEY_LEN {
+            return Err(KvError::Internal(
+                "kv get key exceeds maximum allowed size".to_string(),
+            ));
+        }
         let mut stream = self.connect_with_retry(Duration::from_secs(30))?;
         if timeout_ms > 0 {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(
                 (timeout_ms as u64).saturating_add(5_000),
             )));
         }
-        let mut req = Vec::with_capacity(1 + 4 + 4 + key.len());
+        let mut req = Vec::with_capacity(4 + self.auth_token.len() + 1 + 4 + 4 + key.len());
+        self.write_auth_header(&mut req);
         req.push(OP_GET);
         req.extend_from_slice(&timeout_ms.to_be_bytes());
         req.extend_from_slice(&(key.len() as u32).to_be_bytes());
@@ -442,6 +578,11 @@ impl KvStoreClient {
                 let len = read_u32_be(&mut stream)
                     .map_err(|e| KvError::Internal(format!("kv get len read failed: {}", e)))?
                     as usize;
+                if len > MAX_VAL_LEN {
+                    return Err(KvError::Internal(
+                        "kv get response exceeds maximum allowed size".to_string(),
+                    ));
+                }
                 let mut val = vec![0u8; len];
                 stream
                     .read_exact(&mut val)
@@ -454,6 +595,9 @@ impl KvStoreClient {
                 String::from_utf8_lossy(key)
             ))),
             STATUS_NOT_FOUND => Err(KvError::NotFound),
+            STATUS_UNAUTHORIZED => Err(KvError::Internal(
+                "kv get rejected: unauthorized coordinator token".to_string(),
+            )),
             other => Err(KvError::Internal(format!(
                 "kv get server returned status {}",
                 other
@@ -462,8 +606,14 @@ impl KvStoreClient {
     }
 
     pub(crate) fn try_get(&self, key: &[u8]) -> std::result::Result<Option<Vec<u8>>, KvError> {
+        if key.len() > MAX_KEY_LEN {
+            return Err(KvError::Internal(
+                "kv try_get key exceeds maximum allowed size".to_string(),
+            ));
+        }
         let mut stream = self.connect_with_retry(Duration::from_secs(30))?;
-        let mut req = Vec::with_capacity(1 + 4 + 4 + key.len());
+        let mut req = Vec::with_capacity(4 + self.auth_token.len() + 1 + 4 + 4 + key.len());
+        self.write_auth_header(&mut req);
         req.push(OP_TRY_GET);
         req.extend_from_slice(&0i32.to_be_bytes());
         req.extend_from_slice(&(key.len() as u32).to_be_bytes());
@@ -480,6 +630,11 @@ impl KvStoreClient {
                 let len = read_u32_be(&mut stream)
                     .map_err(|e| KvError::Internal(format!("kv try_get len read failed: {}", e)))?
                     as usize;
+                if len > MAX_VAL_LEN {
+                    return Err(KvError::Internal(
+                        "kv try_get response exceeds maximum allowed size".to_string(),
+                    ));
+                }
                 let mut val = vec![0u8; len];
                 stream
                     .read_exact(&mut val)
@@ -487,10 +642,46 @@ impl KvStoreClient {
                 Ok(Some(val))
             }
             STATUS_NOT_FOUND => Ok(None),
+            STATUS_UNAUTHORIZED => Err(KvError::Internal(
+                "kv try_get rejected: unauthorized coordinator token".to_string(),
+            )),
             other => Err(KvError::Internal(format!(
                 "kv try_get server returned status {}",
                 other
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinator_auth_bounds_and_roundtrip() {
+        let addr = spawn_coordinator_server_with_token("127.0.0.1:0", Some(b"secret123".to_vec()))
+            .expect("spawn coordinator");
+        assert!(addr.ip().is_loopback());
+
+        let good = KvStoreClient::new_for_addr(addr.to_string(), b"secret123".to_vec());
+        let bad = KvStoreClient::new_for_addr(addr.to_string(), b"wrong".to_vec());
+
+        assert!(bad.put(b"k1", b"v1").is_err());
+        good.put(b"k1", b"v1").expect("authorized put");
+        assert_eq!(good.try_get(b"k1").expect("try_get"), Some(b"v1".to_vec()));
+        assert_eq!(good.try_get(b"missing").expect("missing"), None);
+        assert_eq!(good.get(b"k1", 500).expect("get"), b"v1".to_vec());
+        assert!(matches!(
+            good.get(b"never_set", 50),
+            Err(KvError::DeadlineExceeded(_))
+        ));
+
+        let mut raw = TcpStream::connect(addr).expect("raw connect");
+        let mut bad_frame = Vec::new();
+        bad_frame.extend_from_slice(&((MAX_TOKEN_LEN as u32) + 1).to_be_bytes());
+        let _ = raw.write_all(&bad_frame);
+        let mut status = [0u8; 1];
+        raw.read_exact(&mut status).expect("oversized status");
+        assert_eq!(status[0], STATUS_INVALID_ARGUMENT);
     }
 }

@@ -141,10 +141,6 @@ fn l2_clip(x: &Tensor, max_norm: f64) -> Tensor {
     (&xf * &scale).cast(x.dtype())
 }
 
-fn softcap(x: &Tensor, cap: f64) -> Tensor {
-    nn::softcap(x, cap)
-}
-
 fn causal_short_conv(x: &Tensor, w: &Tensor, k: usize) -> Tensor {
     let shape = x.shape();
     let t = shape[1];
@@ -359,24 +355,21 @@ impl InklingShard {
         rms_norm(&h, &self.final_norm_g, cfg.rms_norm_eps)
     }
 
-    fn forward_loss(
-        &self,
-        cfg: &InklingConfig,
-        ep_size: usize,
-        token_ids: &Tensor,
-        squared: bool,
-    ) -> Tensor {
+    fn forward_loss(&self, cfg: &InklingConfig, ep_size: usize, token_ids: &Tensor) -> Tensor {
         let h_out = self.forward_hidden(cfg, ep_size, token_ids);
-        let cap = cfg.final_logit_softcapping;
+        let t = token_ids.shape()[1];
+        let (h_pred, targets) = if t > 1 {
+            (h_out.slice_axis(1, 0, t - 1), token_ids.slice_axis(1, 1, t))
+        } else {
+            (h_out, token_ids.clone())
+        };
+        let cap = (cfg.final_logit_softcapping > 0.0).then_some(cfg.final_logit_softcapping);
         let lm_chunk: usize = std::env::var("JACOBI_LM_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v >= 256)
             .unwrap_or(2048);
-        chunked_lm_head_loss(&h_out, &self.lm_head_w, lm_chunk, |logits| {
-            let l = softcap(&logits.to_f32(), cap);
-            if squared { (&l * &l).mean() } else { l.mean() }
-        })
+        chunked_cross_entropy_with_softcap(&h_pred, &self.lm_head_w, &targets, lm_chunk, cap)
     }
 }
 
@@ -500,9 +493,7 @@ fn main() -> Result<()> {
             mesh.clone(),
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
-            move |(shard, ids): (InklingShard, Tensor)| {
-                shard.forward_loss(&cfg_fwd, ep_size, &ids, false)
-            },
+            move |(shard, ids): (InklingShard, Tensor)| shard.forward_loss(&cfg_fwd, ep_size, &ids),
         );
         let t_aot = Instant::now();
         let _mlir = f.compile_for(&spec_in)?;
@@ -524,7 +515,7 @@ fn main() -> Result<()> {
             move |(shard, ids): (InklingShard, Tensor)| {
                 let (mut loss, grads) = value_and_grad(
                     |p: InklingShard| {
-                        let l = p.forward_loss(&cfg_tr, ep_size, &ids, true);
+                        let l = p.forward_loss(&cfg_tr, ep_size, &ids);
                         if ep_size > 1 {
                             l * (1.0 / ep_size as f64)
                         } else {
@@ -564,7 +555,7 @@ fn main() -> Result<()> {
             move |(mut shard, mut opt, ids): (InklingShard, AdamW<InklingShard>, Tensor)| {
                 let (mut loss, grads) = value_and_grad(
                     |p: InklingShard| {
-                        let l = p.forward_loss(&cfg_tr, ep_size, &ids, true);
+                        let l = p.forward_loss(&cfg_tr, ep_size, &ids);
                         if ep_size > 1 {
                             l * (1.0 / ep_size as f64)
                         } else {
@@ -608,7 +599,7 @@ fn main() -> Result<()> {
                 EfficientAdamW<InklingShard>,
                 Tensor,
             )| {
-                let loss_fn = |p: InklingShard| p.forward_loss(&cfg_tr, ep_size, &ids, true);
+                let loss_fn = |p: InklingShard| p.forward_loss(&cfg_tr, ep_size, &ids);
                 let (loss, grads) = if ep_size > 1 {
                     opt.value_and_grad_hybrid(loss_fn, &shard, &["ep"], |name| {
                         if name.starts_with("w_") {

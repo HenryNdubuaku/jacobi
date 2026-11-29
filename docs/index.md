@@ -18,7 +18,7 @@ hide:
 </div>
 
 <p class="jacobi-lead">
-A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs.
+A machine learning framework for Rust compiled via XLA/PJRT to CPUs, GPUs (CUDA, ROCm), and TPUs, with native AMX/SME2 and Metal acceleration on Apple Silicon.
 </p>
 
 <div class="jacobi-install-row">
@@ -81,18 +81,18 @@ let step = jit(move |(mut m, mut o): (Mlp, AdamW<Mlp>)| {
 | **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
 | **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
 
-Large-scale 4K-context FP8 LLM forward and training throughput across single-GPU, 8x H200 Expert Parallel, and 16x H200 Data + Expert Parallel clusters.
+Random-weight architecture throughput benchmarks at 4,096 token context in FP8 across single-GPU, 8x H200 Expert Parallel, and 16x H200 Data + Expert Parallel clusters.
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput | BF16 MFU | Cost / 1T (Jac / Meg / DS) |
+| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM (dev0 x N) | Throughput | BF16 MFU (Causal / PaLM) | Est. Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s | N/A | N/A |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 174 GB | 36,674 tok/s | 48.5% / 52.0% | **$37.9k** / $39.3k / $49.2k |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW) | FP8 | 8 | 174 GB | 36,674 tok/s | 48.5% / 52.0% | $37.9k |
 | Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 319,291 tok/s | N/A | N/A |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,004 GB | 100,217 tok/s | 38.4% / 43.0% | **$77.6k** / $83.5k / $123.6k |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW) | FP8 | 192 | 1,004 GB | 100,217 tok/s | 38.4% / 43.0% | $77.6k |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080 GB | 215,072 tok/s | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 96 | 2,241 GB | 54,673 tok/s | 36.0% / 47.9% | **$284.5k** / $378.8k / $592.9k |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (rank-32 EfficientAdamW) | FP8 | 96 | 2,241 GB | 54,673 tok/s | 36.0% / 47.9% | $284.5k |
 
-*`BF16 MFU` is `Causal / PaLM`. `Cost / 1T` compares Jacobi vs Megatron-Core (`~50% / ~40% / ~36%` MFU) and DeepSpeed (`~40% / ~27% / ~23%` MFU) at `$5.00/GPU-hr` B200 and `$3.50/GPU-hr` H200.*
+*`Peak RAM` is `device-0 peak HBM x GPU count` for symmetric SPMD shards. `DeepSeek-V4-Flash` training uses rank-32 low-rank gradients (`EfficientAdamW`). `Est. Cost / 1T` uses `$5.00/GPU-hr` (B200) and `$3.50/GPU-hr` (H200).*
 
 [Full hardware benchmarks and MFU analysis &rarr;](examples/benchmark.md)
 

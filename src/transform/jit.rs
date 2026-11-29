@@ -44,6 +44,7 @@ struct CompiledEntry<O> {
     debug_meta: Vec<(String, Dtype)>,
 }
 
+/// Handle to an asynchronously launched [`JitFn`] execution whose results can be polled or awaited.
 pub struct PendingCall<O> {
     engine: Engine,
     _input_buffers: Vec<InputBuf>,
@@ -96,15 +97,22 @@ impl<O: Module> PendingCall<O> {
     }
 }
 
+/// A JIT-compiled callable wrapping a traced function `F: Fn(I) -> O`.
+///
+/// Compiles and caches XLA/PJRT executables keyed by input shapes, dtypes, precision, and
+/// autocast settings, with optional input buffer donation.
 pub struct JitFn<I, O, F> {
     engine: Option<Engine>,
     func: F,
     cache: RefCell<HashMap<SigKey, CompiledEntry<O>>>,
     donate_buffers: bool,
+    strict_donation: bool,
+    donation_copy_count: std::cell::Cell<usize>,
     autocast_dtype: Option<Dtype>,
     _marker: PhantomData<fn(I) -> O>,
 }
 
+/// Traces and JIT-compiles `func` via XLA/PJRT, returning a reusable [`JitFn`].
 pub fn jit<I, O, F>(func: F) -> JitFn<I, O, F>
 where
     I: Module,
@@ -116,11 +124,14 @@ where
         func,
         cache: RefCell::new(HashMap::new()),
         donate_buffers: true,
+        strict_donation: false,
+        donation_copy_count: std::cell::Cell::new(0),
         autocast_dtype: None,
         _marker: PhantomData,
     }
 }
 
+/// Traces and JIT-compiles `func` with mixed-precision autocasting to `dtype`.
 pub fn jit_autocast<I, O, F>(dtype: Dtype, func: F) -> JitFn<I, O, F>
 where
     I: Module,
@@ -130,6 +141,7 @@ where
     jit(func).autocast(dtype)
 }
 
+/// Traces and JIT-compiles `func` bound to a specific [`Engine`].
 pub fn jit_on<I, O, F>(engine: &Engine, func: F) -> JitFn<I, O, F>
 where
     I: Module,
@@ -141,6 +153,8 @@ where
         func,
         cache: RefCell::new(HashMap::new()),
         donate_buffers: true,
+        strict_donation: false,
+        donation_copy_count: std::cell::Cell::new(0),
         autocast_dtype: None,
         _marker: PhantomData,
     }
@@ -155,6 +169,20 @@ where
     pub fn donate(mut self, enabled: bool) -> Self {
         self.donate_buffers = enabled;
         self
+    }
+
+    /// Require donated buffers to have a unique reference count (`Rc::strong_count == 1`).
+    ///
+    /// When enabled, calling the compiled function while another clone of a donated
+    /// tensor is still live returns an error instead of copying the device buffer.
+    pub fn donate_strict(mut self, enabled: bool) -> Self {
+        self.strict_donation = enabled;
+        self
+    }
+
+    /// Number of times a donated input buffer had to be duplicated because another clone was live.
+    pub fn donation_copies(&self) -> usize {
+        self.donation_copy_count.get()
     }
 
     pub fn autocast(mut self, dtype: Dtype) -> Self {
@@ -330,7 +358,13 @@ where
         );
         for (i, t) in in_leaves.into_iter().enumerate() {
             if entry.donated[i] {
-                buffers.push(InputBuf::Owned(t.take_or_duplicate_buffer(&engine)?));
+                let (buf, copied) =
+                    t.take_or_duplicate_buffer_checked(&engine, self.strict_donation)?;
+                if copied {
+                    self.donation_copy_count
+                        .set(self.donation_copy_count.get() + 1);
+                }
+                buffers.push(InputBuf::Owned(buf));
             } else {
                 buffers.push(InputBuf::Shared(t.share_buffer(&engine)?));
             }

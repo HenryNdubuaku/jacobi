@@ -47,6 +47,8 @@ impl MmapFile {
                     len: 0,
                 });
             }
+            // SAFETY: `file` is a valid open descriptor and `len > 0`; `MAP_PRIVATE | PROT_READ`
+            // creates a read-only mapping of `len` bytes starting at offset 0.
             let ptr = unsafe {
                 sys::mmap(
                     std::ptr::null_mut(),
@@ -82,6 +84,8 @@ impl MmapFile {
             if self.len == 0 {
                 &[]
             } else {
+                // SAFETY: `self.ptr` is a non-null read-only mmap region of `self.len` bytes
+                // that remains mapped for the lifetime of `self`.
                 unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
             }
         }
@@ -104,6 +108,8 @@ impl Deref for MmapFile {
 impl Drop for MmapFile {
     fn drop(&mut self) {
         if self.len > 0 {
+            // SAFETY: `self.ptr` and `self.len` come from a successful `mmap` in `MmapFile::open`
+            // and are unmapped exactly once on drop.
             unsafe {
                 let _ = sys::munmap(self.ptr as *mut std::ffi::c_void, self.len);
             }

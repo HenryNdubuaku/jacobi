@@ -327,6 +327,152 @@ pub enum OpKind {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum CseOp {
+    Iota,
+    Constant(u64),
+    Ewise(String),
+    Unary(String),
+    Convert,
+    Broadcast(Vec<usize>),
+    Reshape,
+    Reduce(String, Vec<usize>),
+    Transpose(Vec<usize>),
+    Dot(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>, Precision),
+    Compare(String),
+    Select,
+    Cholesky(bool),
+    TriangularSolve(bool, bool, bool, bool),
+    Gather(usize),
+    Scatter,
+    ScatterSet,
+    Concat(usize),
+    Conv {
+        stride: Vec<usize>,
+        pad: Vec<(i64, i64)>,
+        lhs_dilation: Vec<usize>,
+        rhs_dilation: Vec<usize>,
+        feature_group_count: usize,
+        precision: Precision,
+    },
+    Pad {
+        low: Vec<i64>,
+        high: Vec<i64>,
+        interior: Vec<i64>,
+    },
+    ReduceWindow {
+        reducer: String,
+        window: Vec<usize>,
+        stride: Vec<usize>,
+        pad: Vec<(i64, i64)>,
+    },
+    SelectAndScatter {
+        window: Vec<usize>,
+        stride: Vec<usize>,
+        pad: Vec<(i64, i64)>,
+    },
+    Reverse(Vec<usize>),
+    Slice(usize, usize, usize),
+    DynUpdateSlice,
+}
+
+impl CseOp {
+    fn from_op_kind(kind: &OpKind) -> Option<Self> {
+        match kind {
+            OpKind::Iota => Some(Self::Iota),
+            OpKind::Constant(n) => Some(Self::Constant(n.to_bits())),
+            OpKind::Ewise(op) => Some(Self::Ewise(op.clone())),
+            OpKind::Unary(op) => Some(Self::Unary(op.clone())),
+            OpKind::Convert => Some(Self::Convert),
+            OpKind::Broadcast(dims) => Some(Self::Broadcast(dims.clone())),
+            OpKind::Reshape => Some(Self::Reshape),
+            OpKind::Reduce(op, dims) => Some(Self::Reduce(op.clone(), dims.clone())),
+            OpKind::Transpose(perm) => Some(Self::Transpose(perm.clone())),
+            OpKind::Dot(lb, rb, lc, rc, prec) => Some(Self::Dot(
+                lb.clone(),
+                rb.clone(),
+                lc.clone(),
+                rc.clone(),
+                *prec,
+            )),
+            OpKind::Compare(op) => Some(Self::Compare(op.clone())),
+            OpKind::Select => Some(Self::Select),
+            OpKind::Cholesky { lower } => Some(Self::Cholesky(*lower)),
+            OpKind::TriangularSolve {
+                left_side,
+                lower,
+                transpose_a,
+                unit_diagonal,
+            } => Some(Self::TriangularSolve(
+                *left_side,
+                *lower,
+                *transpose_a,
+                *unit_diagonal,
+            )),
+            OpKind::Gather(axis) => Some(Self::Gather(*axis)),
+            OpKind::Scatter => Some(Self::Scatter),
+            OpKind::ScatterSet => Some(Self::ScatterSet),
+            OpKind::Concat(axis) => Some(Self::Concat(*axis)),
+            OpKind::Conv {
+                stride,
+                pad,
+                lhs_dilation,
+                rhs_dilation,
+                feature_group_count,
+                precision,
+            } => Some(Self::Conv {
+                stride: stride.clone(),
+                pad: pad.clone(),
+                lhs_dilation: lhs_dilation.clone(),
+                rhs_dilation: rhs_dilation.clone(),
+                feature_group_count: *feature_group_count,
+                precision: *precision,
+            }),
+            OpKind::Pad {
+                low,
+                high,
+                interior,
+            } => Some(Self::Pad {
+                low: low.clone(),
+                high: high.clone(),
+                interior: interior.clone(),
+            }),
+            OpKind::ReduceWindow {
+                reducer,
+                window,
+                stride,
+                pad,
+            } => Some(Self::ReduceWindow {
+                reducer: reducer.clone(),
+                window: window.clone(),
+                stride: stride.clone(),
+                pad: pad.clone(),
+            }),
+            OpKind::SelectAndScatter {
+                window,
+                stride,
+                pad,
+            } => Some(Self::SelectAndScatter {
+                window: window.clone(),
+                stride: stride.clone(),
+                pad: pad.clone(),
+            }),
+            OpKind::Reverse(axes) => Some(Self::Reverse(axes.clone())),
+            OpKind::Slice(axis, start, len) => Some(Self::Slice(*axis, *start, *len)),
+            OpKind::DynUpdateSlice => Some(Self::DynUpdateSlice),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CseKey {
+    op: CseOp,
+    inputs: Vec<usize>,
+    shape: Vec<usize>,
+    dtype: Dtype,
+}
+
 #[derive(Debug, Clone)]
 pub struct Node {
     pub kind: OpKind,
@@ -339,7 +485,7 @@ pub struct Node {
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub claimed: std::collections::HashSet<usize>,
-    pub interned: Vec<HashMap<String, usize>>,
+    pub(crate) interned: Vec<HashMap<CseKey, usize>>,
 }
 
 impl Default for Graph {
@@ -381,31 +527,13 @@ impl Graph {
         shape: Vec<usize>,
         dtype: Dtype,
     ) -> Val {
-        let internable = !matches!(
-            kind,
-            OpKind::Input
-                | OpKind::IterArg
-                | OpKind::Proj(_)
-                | OpKind::Barrier
-                | OpKind::OptBarrier
-                | OpKind::StopGrad
-                | OpKind::Remat { .. }
-                | OpKind::CustomVjp { .. }
-                | OpKind::Case { .. }
-                | OpKind::AllReduce { .. }
-                | OpKind::AllGather { .. }
-                | OpKind::AllToAll { .. }
-                | OpKind::ReplicaId { .. }
-                | OpKind::ShardingConstraint { .. }
-                | OpKind::CustomCall { .. }
-                | OpKind::While { .. }
-                | OpKind::Sort { .. }
-                | OpKind::TopK { .. }
-                | OpKind::Fft { .. }
-                | OpKind::DenseConst(_)
-        );
-        if internable {
-            let key = format!("{:?}|{:?}|{:?}|{:?}", kind, inputs, shape, dtype);
+        if let Some(cse_op) = CseOp::from_op_kind(&kind) {
+            let key = CseKey {
+                op: cse_op,
+                inputs: inputs.clone(),
+                shape: shape.clone(),
+                dtype,
+            };
             for frame in self.interned.iter().rev() {
                 if let Some(&id) = frame.get(&key) {
                     return self.val(id);

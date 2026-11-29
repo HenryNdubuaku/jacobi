@@ -317,36 +317,7 @@ fn ensure_backend_plugin(name: &str, auto_download: bool) -> Result<String> {
     install_backend(name)
 }
 
-fn apply_default_cuda_xla_flags() {
-    if std::env::var_os("JACOBI_DISABLE_DEFAULT_XLA_FLAGS").is_some() {
-        return;
-    }
-    let cur = std::env::var("XLA_FLAGS").unwrap_or_default();
-    let mut additions = Vec::new();
-    if !cur.contains("xla_gpu_all_reduce_combine_threshold_bytes") {
-        additions.push("--xla_gpu_all_reduce_combine_threshold_bytes=1073741824");
-    }
-    if !additions.is_empty() {
-        let joined = if cur.trim().is_empty() {
-            additions.join(" ")
-        } else {
-            format!("{} {}", cur.trim(), additions.join(" "))
-        };
-        unsafe { std::env::set_var("XLA_FLAGS", joined) };
-    }
-    if std::env::var_os("JACOBI_GPU_MEMORY_FRACTION").is_none()
-        && std::env::var_os("XLA_PYTHON_CLIENT_MEM_FRACTION").is_none()
-        && std::env::var_os("JACOBI_GPU_PREALLOCATE").is_none()
-        && std::env::var_os("XLA_PYTHON_CLIENT_PREALLOCATE").is_none()
-    {
-        unsafe { std::env::set_var("JACOBI_GPU_MEMORY_FRACTION", "0.92") };
-    }
-}
-
 fn load_client(plugin_path: &str, backend_name: &str) -> Result<(Api, Client)> {
-    if backend_name == "cuda" {
-        apply_default_cuda_xla_flags();
-    }
     let api = Api::load(plugin_path).map_err(|e| {
         Error::msg(format!(
             "cannot load PJRT plugin at {}: {}{}",
@@ -356,7 +327,7 @@ fn load_client(plugin_path: &str, backend_name: &str) -> Result<(Api, Client)> {
         ))
     })?;
     let client = api
-        .create_client()
+        .create_client_for_backend(backend_name)
         .map_err(|e| Error::msg(format!("cannot create PJRT client: {}", e)))?;
     Ok((api, client))
 }
@@ -451,6 +422,9 @@ impl Engine {
                 ("TF_CPP_MAX_VLOG_LEVEL", "0"),
             ] {
                 if std::env::var_os(key).is_none() {
+                    // SAFETY: Called during engine initialization before loading the PJRT plugin
+                    // to configure default native log levels; callers must not concurrently mutate
+                    // process environment variables during engine startup.
                     unsafe { std::env::set_var(key, val) };
                 }
             }

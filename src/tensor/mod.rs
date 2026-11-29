@@ -57,6 +57,11 @@ pub(crate) enum TensorInner {
     Error(Error),
 }
 
+/// An N-dimensional array backed by XLA/PJRT execution.
+///
+/// A `Tensor` may represent a materialized device buffer, a pending lazy computation,
+/// a traced value inside [`jit`](crate::jit)/[`grad`](crate::grad)/[`vmap`](crate::vmap),
+/// or an abstract shape/dtype specification created via [`Tensor::spec`].
 #[derive(Clone)]
 pub struct Tensor {
     pub(crate) inner: TensorInner,
@@ -183,14 +188,29 @@ impl Tensor {
     }
 
     pub(crate) fn take_or_duplicate_buffer(self, engine: &Engine) -> Result<Buffer> {
+        Ok(self.take_or_duplicate_buffer_checked(engine, false)?.0)
+    }
+
+    pub(crate) fn take_or_duplicate_buffer_checked(
+        self,
+        engine: &Engine,
+        strict: bool,
+    ) -> Result<(Buffer, bool)> {
         match self.inner {
             TensorInner::Concrete(c) => {
                 if &c.engine != engine {
                     return Err(Error::msg("tensor belongs to a different Engine instance"));
                 }
                 match Rc::try_unwrap(c.buffer) {
-                    Ok(buf) => Ok(buf),
-                    Err(shared) => engine.duplicate(&shared),
+                    Ok(buf) => Ok((buf, false)),
+                    Err(shared) => {
+                        if strict {
+                            return Err(Error::msg(
+                                "cannot donate buffer: another Tensor clone still references it",
+                            ));
+                        }
+                        Ok((engine.duplicate(&shared)?, true))
+                    }
                 }
             }
             TensorInner::Lazy(h) => {
@@ -211,8 +231,15 @@ impl Tensor {
                 let buffer_rc = c.buffer;
                 drop(h);
                 match Rc::try_unwrap(buffer_rc) {
-                    Ok(buf) => Ok(buf),
-                    Err(shared) => engine.duplicate(&shared),
+                    Ok(buf) => Ok((buf, false)),
+                    Err(shared) => {
+                        if strict {
+                            return Err(Error::msg(
+                                "cannot donate buffer: another Tensor clone still references it",
+                            ));
+                        }
+                        Ok((engine.duplicate(&shared)?, true))
+                    }
                 }
             }
             TensorInner::Traced(_) | TensorInner::Abstract { .. } => Err(Error::msg(
@@ -575,7 +602,16 @@ impl Tensor {
         crate::io::dlpack::from_dlpack(capsule)
     }
 
+    /// Imports a tensor from a raw `DLManagedTensor` pointer, taking ownership and invoking
+    /// its deleter upon completion.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be a valid, uniquely owned `DLManagedTensor` pointer whose `dl_tensor`
+    /// metadata (`shape`, `strides`, `data`, `byte_offset`, `ndim`, `dtype`) accurately describes
+    /// readable host memory, and whose `deleter` (if present) is safe to invoke once on `ptr`.
     pub unsafe fn from_dlpack_ptr(ptr: *mut crate::io::dlpack::DLManagedTensor) -> Result<Self> {
+        // SAFETY: Caller upholds all DLManagedTensor ownership and validity invariants.
         unsafe { crate::io::dlpack::from_dlpack_ptr(ptr) }
     }
 

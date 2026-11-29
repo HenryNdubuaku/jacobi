@@ -1,20 +1,32 @@
 mod attention;
+pub mod audio;
 mod conv;
+pub mod diffusion;
 mod flash_attention;
 mod functional;
 mod layers;
 mod moe;
 mod quant;
+pub mod rl;
 mod sequential;
 
 pub use attention::{KvCache, MultiheadAttention, RoPE};
+pub use audio::{
+    CausalConv1d, ConformerConvModule, ctc_loss, hann_window, log_mel_spectrogram, mel_filterbank,
+    spec_augment, stft_power,
+};
 pub use conv::{Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d};
+pub use diffusion::{
+    NoiseSchedule, ada_ln_zero, flow_matching_interpolate, flow_matching_loss,
+    logit_normal_timesteps, modulate, patchify_2d, rope_2d, timestep_embedding, unpatchify_2d,
+};
 pub use flash_attention::{
     causal_mask, cudnn_fmha_custom_call, flash_attention, flash_attention_masked,
     flash_attention_varlen, kv_cache_mask, scaled_dot_product_attention,
 };
 pub use functional::{
-    bce_with_logits, chunked_cross_entropy, chunked_lm_head_loss, chunked_lm_head_loss_tn,
+    bce_with_logits, chunked_cross_entropy, chunked_cross_entropy_tn,
+    chunked_cross_entropy_with_softcap, chunked_lm_head_loss, chunked_lm_head_loss_tn,
     cosine_similarity, cross_entropy, cross_entropy_with_options, dropout, elu, fused_geglu_linear,
     gelu, gelu_exact, huber_loss, kl_div, l1_loss, layer_norm, leaky_relu, log_sigmoid,
     log_softmax, log_softmax_axis, mish, mse, mse_loss, relu, rms_norm, sample, sample_top_k,
@@ -30,5 +42,9 @@ pub use moe::{
 };
 pub use quant::{
     fp4_linear, fp4_matmul, fp8_linear, fp8_matmul, quantized_linear, quantized_matmul,
+};
+pub use rl::{
+    RolloutKvCache, batched_rollout_loop, dpo_loss, gae_advantages, gather_token_log_probs,
+    grpo_advantages, grpo_loss, kv_cache_attention, ppo_clipped_loss,
 };
 pub use sequential::{Layer, Sequential};

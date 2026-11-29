@@ -281,11 +281,14 @@ impl ActiveTrace {
 const DEFAULT_LAZY_MAX_NODES: usize = 128;
 
 fn lazy_max_nodes() -> usize {
-    std::env::var("JACOBI_LAZY_MAX_NODES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|n| n.max(1))
-        .unwrap_or(DEFAULT_LAZY_MAX_NODES)
+    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("JACOBI_LAZY_MAX_NODES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.max(1))
+            .unwrap_or(DEFAULT_LAZY_MAX_NODES)
+    })
 }
 
 fn upload_scalar_arg(
@@ -500,9 +503,13 @@ pub fn set_debug_nans(enabled: bool) {
     });
 }
 
+fn env_debug_nans_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var("JACOBI_DEBUG_NANS").ok().as_deref() == Some("1"))
+}
+
 pub fn debug_nans_enabled() -> bool {
-    DEBUG_NANS.with(|cell| *cell.borrow())
-        || std::env::var("JACOBI_DEBUG_NANS").ok().as_deref() == Some("1")
+    DEBUG_NANS.with(|cell| *cell.borrow()) || env_debug_nans_enabled()
 }
 
 struct DebugNansGuard {

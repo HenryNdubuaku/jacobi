@@ -1,9 +1,6 @@
-name: Weekly Publish to crates.io
+name: Manual Publish to crates.io
 
 on:
-  schedule:
-    # Every Monday at 09:00 UTC
-    - cron: "0 9 * * 1"
   workflow_dispatch:
     inputs:
       bump:

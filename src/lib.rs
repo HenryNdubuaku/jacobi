@@ -1,20 +1,33 @@
-#![allow(clippy::missing_safety_doc)]
+//! A machine learning framework for Rust compiled via XLA/PJRT to CPUs, GPUs (CUDA, ROCm),
+//! and TPUs, with native AMX/SME2 and Metal acceleration on Apple Silicon.
+//!
+//! Jacobi provides an N-dimensional [`Tensor`] type with lazy/traced execution, functional
+//! program transformations ([`jit`], [`grad`], [`value_and_grad`], [`vmap`], [`pmap`],
+//! [`shard_map`]), neural network layers in [`nn`], optimizers in [`optim`], and checkpoint/token
+//! I/O in [`io`].
 
 extern crate self as jacobi;
 
 pub(crate) mod backend;
 pub(crate) mod ir;
 
+/// Serialization, safetensors weight loading/export, DLPack interop, and text tokenizers.
 pub mod io;
+/// Neural network layers, attention kernels, losses, and domain modules.
 pub mod nn;
+/// Optimizers and learning-rate schedules.
 pub mod optim;
+/// Error types, [`Module`] trait utilities, XLA FFI registration, RNG, and Hub helpers.
 pub mod utils;
 
 #[cfg(feature = "hf")]
 pub use utils::hub;
 pub use utils::{error, ffi, module, rng};
+/// Execution engines, backend selection, device/memory queries, and data loading.
 pub mod runtime;
+/// Core [`Tensor`] type and einsum / linear-algebra / elementwise operations.
 pub mod tensor;
+/// Composable program transformations: JIT compilation, autodiff, vectorization, and sharding.
 pub mod transform;
 
 pub use error::{Error, Result};
@@ -63,6 +76,7 @@ pub use transform::{
     value_and_grad, vmap, while_loop, with_sharding_constraint,
 };
 
+/// Convenience re-exports of the most commonly used Jacobi types, layers, optimizers, and transforms.
 pub mod prelude {
     pub use crate::error::{Error, Result};
     pub use crate::ffi::{
@@ -83,12 +97,13 @@ pub mod prelude {
     };
     pub use crate::module::{Module, Unravel, ravel_module};
     pub use crate::nn::{
-        self, BatchNorm2d, BatchNormStats, Conv1d, Conv2d, Conv3d, ConvTranspose1d,
-        ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, Layer, LayerNorm, Linear,
-        LoraLinear, MoeDispatchConfig, MultiheadAttention, RmsNorm, RoPE, Sequential,
-        chunked_cross_entropy, chunked_lm_head_loss, chunked_lm_head_loss_tn, moe_swiglu_dispatch,
-        moe_swiglu_dispatch_all_to_all, moe_swiglu_dispatch_all_to_all_fused_tn,
-        moe_swiglu_dispatch_local,
+        self, BatchNorm2d, BatchNormStats, CausalConv1d, ConformerConvModule, Conv1d, Conv2d,
+        Conv3d, ConvTranspose1d, ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, Layer,
+        LayerNorm, Linear, LoraLinear, MoeDispatchConfig, MultiheadAttention, NoiseSchedule,
+        RmsNorm, RoPE, RolloutKvCache, Sequential, chunked_cross_entropy, chunked_cross_entropy_tn,
+        chunked_cross_entropy_with_softcap, chunked_lm_head_loss, chunked_lm_head_loss_tn,
+        moe_swiglu_dispatch, moe_swiglu_dispatch_all_to_all,
+        moe_swiglu_dispatch_all_to_all_fused_tn, moe_swiglu_dispatch_local,
     };
     pub use crate::optim::{self, Adam, AdamW, EfficientAdamW, Ema, Muon, RMSprop, Sgd};
     pub use crate::rng::{

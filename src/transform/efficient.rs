@@ -458,6 +458,11 @@ pub(crate) fn factorize_grad_tensor_axes(
         } else {
             q_prev.clone()
         };
+        let q_small = if q_small.dtype() != mat.dtype() {
+            q_small.cast(mat.dtype())
+        } else {
+            q_small
+        };
         let z = transpose_last2(&mat).matmul(&q_small);
         mat.matmul(&z)
     } else {
@@ -633,6 +638,11 @@ pub(crate) fn project_grad_tensor_axes(
         return factorize_grad_tensor_axes(g, cfg, None, sync_axes);
     };
     let work_dt = state_dtype(g.dtype());
+    let basis_w = if basis.dtype() != work_dt {
+        basis.cast(work_dt)
+    } else {
+        basis.clone()
+    };
     let nd = shape.len();
     let (m, n) = (shape[nd - 2], shape[nd - 1]);
     let basis_on_right = m > n;
@@ -640,12 +650,12 @@ pub(crate) fn project_grad_tensor_axes(
     if basis_on_right {
         let mut left = if stream_axis0 {
             let l_dim0 = shape[0];
-            let r_dim = basis.shape()[nd - 2];
+            let r_dim = basis_w.shape()[nd - 2];
             let mut out_shape = shape.clone();
             out_shape[nd - 1] = r_dim;
             let init = Tensor::full(&out_shape, 0.0, work_dt);
             let g_ref = g.clone();
-            let b_ref = basis.clone();
+            let b_ref = basis_w.clone();
             crate::transform::for_loop(l_dim0, init, move |idx, acc| {
                 let gl = g_ref.dynamic_slice(&idx, 1);
                 let gl_w = decode_grad_slice(gl, work_dt);
@@ -655,25 +665,25 @@ pub(crate) fn project_grad_tensor_axes(
             })
         } else {
             let g_work = decode_grad_slice(g.clone(), work_dt);
-            g_work.matmul(&transpose_last2(basis))
+            g_work.matmul(&transpose_last2(&basis_w))
         };
         if !sync_axes.is_empty() {
             left = pmean_over_axes(&left, sync_axes);
         }
         FactoredTensor {
             left,
-            right: Some(basis.clone()),
+            right: Some(basis_w),
             basis_on_right: true,
         }
     } else {
         let mut right = if stream_axis0 {
             let l_dim0 = shape[0];
-            let r_dim = basis.shape()[nd - 1];
+            let r_dim = basis_w.shape()[nd - 1];
             let mut out_shape = shape.clone();
             out_shape[nd - 2] = r_dim;
             let init = Tensor::full(&out_shape, 0.0, work_dt);
             let g_ref = g.clone();
-            let b_ref = basis.clone();
+            let b_ref = basis_w.clone();
             crate::transform::for_loop(l_dim0, init, move |idx, acc| {
                 let gl = g_ref.dynamic_slice(&idx, 1);
                 let gl_w = decode_grad_slice(gl, work_dt);
@@ -683,13 +693,13 @@ pub(crate) fn project_grad_tensor_axes(
             })
         } else {
             let g_work = decode_grad_slice(g.clone(), work_dt);
-            transpose_last2(basis).matmul(&g_work)
+            transpose_last2(&basis_w).matmul(&g_work)
         };
         if !sync_axes.is_empty() {
             right = pmean_over_axes(&right, sync_axes);
         }
         FactoredTensor {
-            left: basis.clone(),
+            left: basis_w,
             right: Some(right),
             basis_on_right: false,
         }

@@ -130,6 +130,9 @@ unsafe extern "C" fn jacobi_dlpack_deleter(managed: *mut DLManagedTensor) {
     if managed.is_null() {
         return;
     }
+    // SAFETY: `managed` was allocated via `Box::into_raw` in `to_dlpack`, its `manager_ctx`
+    // (when non-null) was allocated via `Box::into_raw(Box<DlPackOwner>)`, and DLPack guarantees
+    // the deleter is called at most once.
     unsafe {
         let boxed_managed = Box::from_raw(managed);
         if !boxed_managed.manager_ctx.is_null() {
@@ -157,6 +160,13 @@ pub struct DlPackCapsule {
 }
 
 impl DlPackCapsule {
+    /// Wraps a raw `DLManagedTensor` pointer in an owning [`DlPackCapsule`].
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be null (returns an error) or a uniquely owned, properly initialized
+    /// `DLManagedTensor` whose `dl_tensor` fields remain valid until its `deleter` is invoked
+    /// on drop.
     pub unsafe fn from_raw(ptr: *mut DLManagedTensor) -> Result<Self> {
         if ptr.is_null() {
             return Err(Error::msg("DLManagedTensor pointer is null"));
@@ -175,6 +185,7 @@ impl DlPackCapsule {
     }
 
     pub fn dl_tensor(&self) -> &DLTensor {
+        // SAFETY: `self.ptr` is guaranteed non-null and valid for the lifetime of `self`.
         unsafe { &(*self.ptr).dl_tensor }
     }
 
@@ -191,6 +202,8 @@ impl DlPackCapsule {
         if t.ndim <= 0 || t.shape.is_null() {
             return Vec::new();
         }
+        // SAFETY: `t.ndim > 0` and `t.shape` is non-null; the DLManagedTensor contract guarantees
+        // `t.shape` points to `t.ndim` initialized `i64` dimensions.
         let s = unsafe { std::slice::from_raw_parts(t.shape, t.ndim as usize) };
         s.iter().map(|&d| d as usize).collect()
     }
@@ -205,6 +218,8 @@ impl Drop for DlPackCapsule {
         if !self.ptr.is_null() {
             let p = self.ptr;
             self.ptr = ptr::null_mut();
+            // SAFETY: `self` uniquely owns `p`; nulling `self.ptr` first ensures the DLPack
+            // deleter is invoked at most once.
             unsafe {
                 if let Some(del) = (*p).deleter {
                     del(p);
@@ -308,10 +323,21 @@ pub fn to_dlpack(tensor: &Tensor) -> Result<DlPackCapsule> {
 
 pub fn from_dlpack(capsule: DlPackCapsule) -> Result<Tensor> {
     let raw = capsule.into_raw();
+    // SAFETY: `capsule` owned a valid `DLManagedTensor` pointer, and `into_raw()` transfers
+    // unique ownership directly to `from_dlpack_ptr`.
     unsafe { from_dlpack_ptr(raw) }
 }
 
+/// Imports a [`Tensor`] from a raw `DLManagedTensor` pointer, taking ownership of the capsule
+/// and invoking its deleter before returning.
+///
+/// # Safety
+///
+/// `ptr` must be a valid, uniquely owned `DLManagedTensor` pointer whose `dl_tensor` metadata
+/// (`shape`, `strides`, `data`, `byte_offset`, `ndim`, `dtype`) describes valid readable host
+/// memory for the tensor's elements, and whose `deleter` (if present) is safe to call once.
 pub unsafe fn from_dlpack_ptr(ptr: *mut DLManagedTensor) -> Result<Tensor> {
+    // SAFETY: Caller guarantees `ptr` is a uniquely owned, valid `DLManagedTensor` pointer.
     let capsule = unsafe { DlPackCapsule::from_raw(ptr)? };
     let dl = capsule.dl_tensor();
     let dtype = dl.dtype.to_dtype()?;
@@ -325,6 +351,7 @@ pub unsafe fn from_dlpack_ptr(ptr: *mut DLManagedTensor) -> Result<Tensor> {
         if dl.shape.is_null() {
             return Err(Error::msg("DLTensor has ndim > 0 but null shape pointer"));
         }
+        // SAFETY: `dl.shape` is non-null and valid for `ndim` initialized `i64` elements per DLPack.
         let raw_shape = unsafe { std::slice::from_raw_parts(dl.shape, ndim) };
         let mut out = Vec::with_capacity(ndim);
         for &d in raw_shape {
@@ -358,11 +385,13 @@ pub unsafe fn from_dlpack_ptr(ptr: *mut DLManagedTensor) -> Result<Tensor> {
         ));
     }
 
+    // SAFETY: `dl.data` is non-null and `dl.byte_offset` lies within the tensor's backing allocation.
     let base_ptr = unsafe { (dl.data as *const u8).add(dl.byte_offset as usize) };
     let expected_strides = c_contiguous_strides(&shape);
     let is_contiguous = if dl.strides.is_null() || ndim == 0 {
         true
     } else {
+        // SAFETY: `dl.strides` is non-null and valid for `ndim` initialized `i64` elements per DLPack.
         let strides = unsafe { std::slice::from_raw_parts(dl.strides, ndim) };
         strides
             .iter()
@@ -372,9 +401,11 @@ pub unsafe fn from_dlpack_ptr(ptr: *mut DLManagedTensor) -> Result<Tensor> {
     };
 
     if is_contiguous {
+        // SAFETY: Contiguous host-readable DLPack buffer has `numel * elem_size` initialized bytes at `base_ptr`.
         let bytes = unsafe { std::slice::from_raw_parts(base_ptr, numel * elem_size) };
         Tensor::from_raw_bytes(bytes, &shape, dtype)
     } else {
+        // SAFETY: `dl.strides` is non-null (otherwise `is_contiguous` is true) and valid for `ndim` elements.
         let strides = unsafe { std::slice::from_raw_parts(dl.strides, ndim) };
         let mut out = Vec::with_capacity(numel * elem_size);
         let mut coords = vec![0usize; ndim];
@@ -383,7 +414,9 @@ pub unsafe fn from_dlpack_ptr(ptr: *mut DLManagedTensor) -> Result<Tensor> {
             for d in 0..ndim {
                 elem_off += coords[d] as isize * strides[d] as isize;
             }
+            // SAFETY: Each strided coordinate `(coords)` maps to an in-bounds element within the DLPack buffer.
             let src = unsafe { base_ptr.offset(elem_off * elem_size as isize) };
+            // SAFETY: `src` points to `elem_size` readable bytes for this tensor element.
             let chunk = unsafe { std::slice::from_raw_parts(src, elem_size) };
             out.extend_from_slice(chunk);
 

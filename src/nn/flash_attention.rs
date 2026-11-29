@@ -493,6 +493,11 @@ pub(crate) fn tiled_flash_attention_bwd(
     (dq, dk, dv)
 }
 
+/// Computes memory-efficient FlashAttention over 4D `[B, H, S, D]` query, key, and value tensors.
+///
+/// Supports grouped-query attention (`H_q % H_kv == 0`), optional causal masking, and an optional
+/// custom attention scale (defaults to `1 / sqrt(D)`). Dispatches to cuDNN fused FMHA on CUDA
+/// when eligible and falls back to tiled or standard attention otherwise.
 pub fn flash_attention(
     q: &Tensor,
     k: &Tensor,
@@ -732,6 +737,11 @@ pub fn flash_attention(
     }
 }
 
+/// Computes variable-length attention over padded 4D `[B, H, S, D]` tensors using per-batch
+/// `q_seq_lens` and `kv_seq_lens` length vectors (`[B]`), with optional causal masking and scale.
+///
+/// Supports grouped-query attention (`H_q % H_kv == 0`) and zeroes out outputs past each sequence's
+/// active query length.
 pub fn flash_attention_varlen(
     q: &Tensor,
     k: &Tensor,
@@ -810,6 +820,11 @@ pub fn flash_attention_varlen(
     out * q_keep
 }
 
+/// Computes attention over 4D `[B, H, S, D]` tensors with an optional additive or boolean `mask`
+/// and optional per-batch `q_seq_lens` / `kv_seq_lens` padding lengths.
+///
+/// Supports grouped-query attention (`H_q % H_kv == 0`) and delegates to [`flash_attention`] or
+/// [`flash_attention_varlen`] when no custom mask is supplied.
 pub fn flash_attention_masked(
     q: &Tensor,
     k: &Tensor,

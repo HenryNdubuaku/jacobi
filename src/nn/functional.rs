@@ -487,19 +487,30 @@ pub fn chunked_lm_head_loss_tn(
     }
 }
 
-pub fn chunked_cross_entropy(
+/// Memory-efficient chunked next-token cross-entropy with `[H, V]` LM head and optional logit softcapping.
+pub fn chunked_cross_entropy_with_softcap(
     hidden: &Tensor,
     lm_head_w: &Tensor,
     targets: &Tensor,
     chunk_tokens: usize,
+    logit_softcap: Option<f64>,
 ) -> Tensor {
     let shape = hidden.shape();
     let h = *shape.last().unwrap_or(&1);
     let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
     let h_flat = hidden.reshape(&[total_tokens, h]);
     let t_flat = targets.reshape(&[total_tokens]);
+    let loss_chunk = |hc: &Tensor, tc: &Tensor| {
+        let mut logits = hc.matmul(lm_head_w).to_f32();
+        if let Some(cap) = logit_softcap {
+            if cap > 0.0 {
+                logits = softcap(&logits, cap);
+            }
+        }
+        cross_entropy(&logits, tc)
+    };
     if chunk_tokens == 0 || total_tokens <= chunk_tokens {
-        return cross_entropy(&h_flat.matmul(lm_head_w).to_f32(), &t_flat);
+        return loss_chunk(&h_flat, &t_flat);
     }
     let n_chunks = total_tokens / chunk_tokens;
     let rem = total_tokens % chunk_tokens;
@@ -517,15 +528,77 @@ pub fn chunked_cross_entropy(
     let main_sum = crate::transform::for_loop(n_chunks, Tensor::scalar(0.0), |c, acc| {
         let hc = h_chunks.dynamic_slice(&c, 1).squeeze(0);
         let tc = t_chunks.dynamic_slice(&c, 1).squeeze(0);
-        let logits_c = hc.matmul(lm_head_w).to_f32();
-        acc + cross_entropy(&logits_c, &tc)
+        acc + loss_chunk(&hc, &tc)
     });
     if rem == 0 {
         main_sum * (1.0 / n_chunks as f64)
     } else {
         let h_rem = h_flat.slice_axis(0, main_tokens, total_tokens);
         let t_rem = t_flat.slice_axis(0, main_tokens, total_tokens);
-        let rem_loss = cross_entropy(&h_rem.matmul(lm_head_w).to_f32(), &t_rem);
+        let rem_loss = loss_chunk(&h_rem, &t_rem);
         (main_sum * (chunk_tokens as f64) + rem_loss * (rem as f64)) * (1.0 / total_tokens as f64)
     }
+}
+
+/// Memory-efficient chunked next-token cross-entropy with tied `[V, H]` embedding/LM head weight and optional softcapping.
+pub fn chunked_cross_entropy_tn(
+    hidden: &Tensor,
+    lm_head_w_tn: &Tensor,
+    targets: &Tensor,
+    chunk_tokens: usize,
+    logit_softcap: Option<f64>,
+) -> Tensor {
+    let shape = hidden.shape();
+    let h = *shape.last().unwrap_or(&1);
+    let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+    let h_flat = hidden.reshape(&[total_tokens, h]);
+    let t_flat = targets.reshape(&[total_tokens]);
+    let loss_chunk = |hc: &Tensor, tc: &Tensor| {
+        let mut logits =
+            crate::tensor::einsum_in("mk,nk->mn", &[hc, lm_head_w_tn], hc.dtype()).to_f32();
+        if let Some(cap) = logit_softcap {
+            if cap > 0.0 {
+                logits = softcap(&logits, cap);
+            }
+        }
+        cross_entropy(&logits, tc)
+    };
+    if chunk_tokens == 0 || total_tokens <= chunk_tokens {
+        return loss_chunk(&h_flat, &t_flat);
+    }
+    let n_chunks = total_tokens / chunk_tokens;
+    let rem = total_tokens % chunk_tokens;
+    let main_tokens = n_chunks * chunk_tokens;
+    let (h_main, t_main) = if rem == 0 {
+        (h_flat.clone(), t_flat.clone())
+    } else {
+        (
+            h_flat.slice_axis(0, 0, main_tokens),
+            t_flat.slice_axis(0, 0, main_tokens),
+        )
+    };
+    let h_chunks = h_main.reshape(&[n_chunks, chunk_tokens, h]);
+    let t_chunks = t_main.reshape(&[n_chunks, chunk_tokens]);
+    let main_sum = crate::transform::for_loop(n_chunks, Tensor::scalar(0.0), |c, acc| {
+        let hc = h_chunks.dynamic_slice(&c, 1).squeeze(0);
+        let tc = t_chunks.dynamic_slice(&c, 1).squeeze(0);
+        acc + loss_chunk(&hc, &tc)
+    });
+    if rem == 0 {
+        main_sum * (1.0 / n_chunks as f64)
+    } else {
+        let h_rem = h_flat.slice_axis(0, main_tokens, total_tokens);
+        let t_rem = t_flat.slice_axis(0, main_tokens, total_tokens);
+        let rem_loss = loss_chunk(&h_rem, &t_rem);
+        (main_sum * (chunk_tokens as f64) + rem_loss * (rem as f64)) * (1.0 / total_tokens as f64)
+    }
+}
+
+pub fn chunked_cross_entropy(
+    hidden: &Tensor,
+    lm_head_w: &Tensor,
+    targets: &Tensor,
+    chunk_tokens: usize,
+) -> Tensor {
+    chunked_cross_entropy_with_softcap(hidden, lm_head_w, targets, chunk_tokens, None)
 }

@@ -13,6 +13,7 @@ struct Executable {
 
 impl Drop for Executable {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` is an owned `PJRT_Executable` destroyed exactly once on drop.
         unsafe {
             if let Some(destroy_fn) = self.api.raw().PJRT_Executable_Destroy {
                 let mut args = PJRT_Executable_Destroy_Args {
@@ -31,6 +32,7 @@ impl Drop for Executable {
 
 impl Executable {
     fn num_outputs(&self) -> Result<usize> {
+        // SAFETY: `self.ptr` is a live `PJRT_Executable` owned by `self`.
         unsafe {
             let f = self
                 .api
@@ -49,6 +51,8 @@ impl Executable {
     }
 
     fn serialize(&self) -> Result<Vec<u8>> {
+        // SAFETY: `self.ptr` is a live `PJRT_Executable`; serialized bytes are copied into a `Vec`
+        // before invoking the plugin-provided `serialized_executable_deleter`.
         unsafe {
             let f = self
                 .api
@@ -90,6 +94,8 @@ pub struct LoadedExecutable {
 
 impl Drop for LoadedExecutable {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` is an owned `PJRT_LoadedExecutable` destroyed once on drop while
+        // `self.client` keeps the parent `PJRT_Client` alive.
         unsafe {
             if let Some(destroy_fn) = self.client.api().raw().PJRT_LoadedExecutable_Destroy {
                 let mut args = PJRT_LoadedExecutable_Destroy_Args {
@@ -116,6 +122,7 @@ impl PendingEvent {
         if self.ptr.is_null() {
             return Ok(true);
         }
+        // SAFETY: `self.ptr` is a non-null owned `PJRT_Event` still live until `wait` or `drop`.
         unsafe {
             let Some(ready_fn) = self.api.raw().PJRT_Event_IsReady else {
                 return Ok(false);
@@ -133,6 +140,7 @@ impl PendingEvent {
 
     pub fn wait(mut self) -> Result<()> {
         let ev = std::mem::replace(&mut self.ptr, ptr::null_mut());
+        // SAFETY: Nulling `self.ptr` transfers sole ownership of `ev` to `await_event`, which destroys it.
         unsafe { self.api.await_event(ev) }
     }
 }
@@ -141,6 +149,8 @@ impl Drop for PendingEvent {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             let ev = std::mem::replace(&mut self.ptr, ptr::null_mut());
+            // SAFETY: Nulling `self.ptr` transfers sole ownership of `ev` to `await_event` so it is
+            // awaited and destroyed exactly once.
             unsafe {
                 let _ = self.api.await_event(ev);
             }
@@ -160,6 +170,8 @@ impl LoadedExecutable {
     }
 
     fn executable(&self) -> Result<Executable> {
+        // SAFETY: `self.ptr` is a live `PJRT_LoadedExecutable`; the returned non-null `PJRT_Executable`
+        // is immediately wrapped in an owning `Executable`.
         unsafe {
             let f = self
                 .client
@@ -200,6 +212,9 @@ impl LoadedExecutable {
         let out_lists: [*mut *mut PJRT_Buffer; 1] = [out_ptrs.as_mut_ptr()];
         let mut complete_events: [*mut PJRT_Event; 1] = [ptr::null_mut()];
 
+        // SAFETY: `self.ptr` and all input `PJRT_Buffer` handles are live; `arg_lists`, `out_lists`,
+        // `complete_events`, and zeroed `PJRT_ExecuteOptions` remain valid across `exec_fn`; output
+        // buffers and completion event are immediately wrapped in owning Rust types.
         unsafe {
             let exec_fn = self
                 .client
@@ -275,6 +290,9 @@ impl LoadedExecutable {
             out_vecs.iter_mut().map(|v| v.as_mut_ptr()).collect();
         let mut complete_events: Vec<*mut PJRT_Event> = vec![ptr::null_mut(); num_devices];
 
+        // SAFETY: `self.ptr` and all per-device `PJRT_Buffer` handles are live; pointer arrays and
+        // zeroed `PJRT_ExecuteOptions` outlive `exec_fn`; every completion event is awaited and every
+        // output buffer is wrapped in an owning `Buffer`.
         unsafe {
             let exec_fn = self
                 .client
@@ -329,6 +347,8 @@ pub struct Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` is an owned `PJRT_Buffer` destroyed once on drop while `self.client`
+        // keeps the parent `PJRT_Client` alive.
         unsafe {
             if let Some(destroy_fn) = self.client.api().raw().PJRT_Buffer_Destroy {
                 let mut args = PJRT_Buffer_Destroy_Args {
@@ -345,6 +365,7 @@ impl Drop for Buffer {
 
 impl Buffer {
     pub fn element_type(&self) -> Result<BufferType> {
+        // SAFETY: `self.ptr` is a live `PJRT_Buffer` owned by `self`.
         unsafe {
             let f = self
                 .client
@@ -364,6 +385,8 @@ impl Buffer {
     }
 
     pub fn dims(&self) -> Result<Vec<usize>> {
+        // SAFETY: `self.ptr` is a live `PJRT_Buffer`; on success `args.dims` points to `args.num_dims`
+        // readable `i64` dimensions owned by the buffer for its lifetime.
         unsafe {
             let f = self
                 .client
@@ -388,6 +411,7 @@ impl Buffer {
     }
 
     fn device(&self) -> Result<*mut PJRT_Device> {
+        // SAFETY: `self.ptr` is a live `PJRT_Buffer` owned by `self`.
         unsafe {
             let f = self
                 .client
@@ -410,6 +434,8 @@ impl Buffer {
     }
 
     fn await_ready(&self) -> Result<()> {
+        // SAFETY: `self.ptr` is a live `PJRT_Buffer`; `args.event` (if non-null) is owned and
+        // immediately awaited and destroyed by `await_event`.
         unsafe {
             let f = self
                 .client
@@ -445,6 +471,8 @@ impl Buffer {
                 devs.len()
             ))
         })?;
+        // SAFETY: `self.ptr` is a live `PJRT_Buffer` and `dst_dev` is a live `PJRT_Device` from
+        // `addressable_devices()`; any non-null `args.dst_buffer` is wrapped in an owning `Buffer`.
         let copy_res = unsafe {
             let f = self
                 .client
@@ -489,6 +517,9 @@ impl Buffer {
 
     pub fn acquire_external_data_ptr(&self) -> Result<*mut c_void> {
         self.await_ready()?;
+        // SAFETY: `raw_api.struct_size` is checked before reading the external-reference/data-pointer
+        // function slots; `self.ptr` is a live ready `PJRT_Buffer`, and the external refcount is
+        // decremented on error.
         unsafe {
             let api = self.client.api();
             let raw_api = api.raw();
@@ -537,6 +568,8 @@ impl Buffer {
     }
 
     pub fn release_external_ref(&self) -> Result<()> {
+        // SAFETY: `raw_api.struct_size` is checked before reading `PJRT_Buffer_DecreaseExternalReferenceCount`,
+        // and `self.ptr` is a live `PJRT_Buffer` with a matching prior external reference increment.
         unsafe {
             let api = self.client.api();
             let raw_api = api.raw();
@@ -562,6 +595,8 @@ impl Buffer {
     pub fn to_host_bytes(&self) -> Result<(BufferType, Vec<usize>, Vec<u8>)> {
         let ty = self.element_type()?;
         let dims = self.dims()?;
+        // SAFETY: `self.ptr` is a live `PJRT_Buffer`; the first call queries `args.dst_size`,
+        // `buf` is allocated to that exact byte size, and `await_event` completes before returning `buf`.
         unsafe {
             let f = self
                 .client

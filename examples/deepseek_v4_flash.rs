@@ -426,18 +426,23 @@ impl DeepSeekV4Shard {
         cfg: &DeepSeekV4FlashConfig,
         ep_size: usize,
         token_ids: &Tensor,
-        squared: bool,
     ) -> Tensor {
         let h_norm = self.forward_hidden(cfg, ep_size, token_ids);
+        let t = token_ids.shape()[1];
+        let (h_pred, targets) = if t > 1 {
+            (
+                h_norm.slice_axis(1, 0, t - 1),
+                token_ids.slice_axis(1, 1, t),
+            )
+        } else {
+            (h_norm, token_ids.clone())
+        };
         let lm_chunk: usize = std::env::var("JACOBI_LM_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v >= 256)
             .unwrap_or(2048);
-        chunked_lm_head_loss(&h_norm, &self.lm_head_w, lm_chunk, |logits| {
-            let l = logits.to_f32();
-            if squared { (&l * &l).mean() } else { l.mean() }
-        })
+        chunked_cross_entropy(&h_pred, &self.lm_head_w, &targets, lm_chunk)
     }
 }
 
@@ -611,7 +616,7 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
             move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
-                shard.forward_loss(&cfg_fwd, ep_size, &ids, false)
+                shard.forward_loss(&cfg_fwd, ep_size, &ids)
             },
         );
         let t_aot = Instant::now();
@@ -634,7 +639,7 @@ fn main() -> Result<()> {
             move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
                 let (mut loss, g) = value_and_grad(
                     |s: DeepSeekV4Shard| {
-                        let l = s.forward_loss(&cfg_tr, ep_size, &ids, true);
+                        let l = s.forward_loss(&cfg_tr, ep_size, &ids);
                         if ep_size > 1 {
                             l * (1.0 / ep_size as f64)
                         } else {
@@ -677,7 +682,7 @@ fn main() -> Result<()> {
             move |(mut shard, mut opt, ids): (DeepSeekV4Shard, AdamW<DeepSeekV4Shard>, Tensor)| {
                 let (mut loss, g) = value_and_grad(
                     |s: DeepSeekV4Shard| {
-                        let l = s.forward_loss(&cfg_tr, ep_size, &ids, true);
+                        let l = s.forward_loss(&cfg_tr, ep_size, &ids);
                         if ep_size > 1 {
                             l * (1.0 / ep_size as f64)
                         } else {
@@ -724,7 +729,7 @@ fn main() -> Result<()> {
                 EfficientAdamW<DeepSeekV4Shard>,
                 Tensor,
             )| {
-                let loss_fn = |s: DeepSeekV4Shard| s.forward_loss(&cfg_tr, ep_size, &ids, true);
+                let loss_fn = |s: DeepSeekV4Shard| s.forward_loss(&cfg_tr, ep_size, &ids);
                 let mut loss_axes: Vec<&str> = Vec::new();
                 if ep_size > 1 {
                     loss_axes.push("ep");

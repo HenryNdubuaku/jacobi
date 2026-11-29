@@ -67,6 +67,12 @@ impl Conv1d {
         self
     }
 
+    /// Set asymmetric `(left, right)` padding along the sequence axis (e.g. `(kernel_size - 1, 0)` for causal convolution).
+    pub fn padding_pair(mut self, left: i64, right: i64) -> Self {
+        self.pad = (left, right);
+        self
+    }
+
     pub fn forward(&self, x: &Tensor) -> Tensor {
         x.conv1d_grouped(&self.kernel, self.stride, self.pad, self.groups) + &self.bias
     }
@@ -317,6 +323,12 @@ impl ConvTranspose1d {
 
     pub fn padding(mut self, p: i64) -> Self {
         self.pad = (p, p);
+        self
+    }
+
+    /// Set asymmetric `(left, right)` padding along the sequence axis (e.g. `(kernel_size - 1, 0)` for causal convolution).
+    pub fn padding_pair(mut self, left: i64, right: i64) -> Self {
+        self.pad = (left, right);
         self
     }
 

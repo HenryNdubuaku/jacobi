@@ -154,17 +154,23 @@ pub fn dropout(x: &Tensor, p: f64) -> Tensor {
     Tensor::where_select(&keep, &scaled, &zeros)
 }
 
+/// Sample categorical indices along the last axis of `logits` (`[..., V] -> [...]`) via Gumbel-max.
 pub fn sample(logits: &Tensor) -> Tensor {
     let shape = logits.shape();
-    if shape.len() != 1 {
+    if shape.is_empty() {
         return Tensor::from_error(Error::msg(format!(
-            "sample expects a 1D logits vector, got shape {:?}",
+            "sample expects logits with rank >= 1, got shape {:?}",
             shape
         )));
     }
     let u = rand(&shape).clamp(1e-7, 1.0 - 1e-7);
     let gumbel = -(-u.log()).log();
-    (logits + gumbel).argmax()
+    let perturbed = logits.to_f32() + gumbel;
+    if shape.len() == 1 {
+        perturbed.argmax()
+    } else {
+        perturbed.argmax_axis(shape.len() - 1)
+    }
 }
 
 pub fn bernoulli(p: f64, shape: &[usize]) -> Tensor {
@@ -481,15 +487,20 @@ impl Key {
 
     pub fn sample(&self, logits: &Tensor) -> Tensor {
         let shape = logits.shape();
-        if shape.len() != 1 {
+        if shape.is_empty() {
             return Tensor::from_error(Error::msg(format!(
-                "sample expects a 1D logits vector, got shape {:?}",
+                "sample expects logits with rank >= 1, got shape {:?}",
                 shape
             )));
         }
         let u = self.uniform(&shape).clamp(1e-7, 1.0 - 1e-7);
         let gumbel = -(-u.log()).log();
-        (logits + gumbel).argmax()
+        let perturbed = logits.to_f32() + gumbel;
+        if shape.len() == 1 {
+            perturbed.argmax()
+        } else {
+            perturbed.argmax_axis(shape.len() - 1)
+        }
     }
 
     pub fn random_windows(&self, data: &Tensor, count: usize, size: usize) -> Tensor {

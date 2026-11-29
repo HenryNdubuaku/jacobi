@@ -17,7 +17,10 @@ pub struct Api {
     minor: i32,
 }
 
+// SAFETY: `PJRT_Api` is a static, immutable C vtable loaded for the process lifetime and safe to
+// transfer across threads.
 unsafe impl Send for Api {}
+// SAFETY: `PJRT_Api` is an immutable table of thread-safe PJRT C API function pointers.
 unsafe impl Sync for Api {}
 
 static PLUGIN_CACHE: OnceLock<Mutex<HashMap<String, Api>>> = OnceLock::new();
@@ -33,6 +36,9 @@ impl Api {
         }
 
         let _silence = NativeLogSilencer::new(true);
+        // SAFETY: Loads the PJRT shared library, resolves its `GetPjrtApi` C entry point, reads
+        // the static `PJRT_Api` vtable (checked non-null), and calls `PJRT_Plugin_Initialize` once
+        // while `PLUGIN_CACHE`'s mutex is held.
         let api = unsafe {
             let handle = dl::open(path)?;
             let sym = dl::symbol(handle, b"GetPjrtApi\0")?;
@@ -67,6 +73,8 @@ impl Api {
     }
 
     fn find_extension(&self, ext_type: c_uint) -> Option<*const PJRT_Extension_Base> {
+        // SAFETY: `self.raw()` points to a valid `PJRT_Api` whose `extension_start` is null or
+        // the head of a valid, null-terminated linked list of `PJRT_Extension_Base` structs.
         unsafe {
             let mut cur = self.raw().extension_start as *const PJRT_Extension_Base;
             let mut steps = 0;
@@ -98,6 +106,8 @@ impl Api {
         let ext_ptr = self
             .find_extension(PJRT_EXTENSION_TYPE_FFI)
             .ok_or_else(|| Error::msg("PJRT plugin does not expose PJRT_FFI_Extension"))?;
+        // SAFETY: `ext_ptr` matched `PJRT_EXTENSION_TYPE_FFI`, `struct_size` is checked before
+        // accessing `register_handler`, `handler` is non-null, and the string slices live through the call.
         unsafe {
             let ffi_ext = &*(ext_ptr as *const PJRT_FFI_Extension);
             let min_size = std::mem::offset_of!(PJRT_FFI_Extension, register_handler)
@@ -125,6 +135,7 @@ impl Api {
 
     #[inline]
     pub(super) unsafe fn raw(&self) -> &PJRT_Api {
+        // SAFETY: `self.ptr` was verified non-null in `Api::load` and points to a static `PJRT_Api`.
         unsafe { &*self.ptr }
     }
 
@@ -132,6 +143,7 @@ impl Api {
         if err.is_null() {
             return Ok(());
         }
+        // SAFETY: `self.raw()` returns the valid static `PJRT_Api` vtable.
         let msg = if let Some(msg_fn) = unsafe { self.raw().PJRT_Error_Message } {
             let mut args = PJRT_Error_Message_Args {
                 struct_size: std::mem::size_of::<PJRT_Error_Message_Args>(),
@@ -140,8 +152,11 @@ impl Api {
                 message: ptr::null(),
                 message_size: 0,
             };
+            // SAFETY: Caller passes an owned non-null `PJRT_Error` valid until `PJRT_Error_Destroy`.
             unsafe { msg_fn(&mut args) };
             if !args.message.is_null() && args.message_size > 0 {
+                // SAFETY: `PJRT_Error_Message` populates `args.message` with `args.message_size`
+                // readable bytes valid until `err` is destroyed below.
                 let bytes =
                     unsafe { slice::from_raw_parts(args.message as *const u8, args.message_size) };
                 String::from_utf8_lossy(bytes).into_owned()
@@ -152,12 +167,14 @@ impl Api {
             "PJRT error".to_string()
         };
 
+        // SAFETY: `self.raw()` returns the valid static `PJRT_Api` vtable.
         if let Some(destroy_fn) = unsafe { self.raw().PJRT_Error_Destroy } {
             let mut args = PJRT_Error_Destroy_Args {
                 struct_size: std::mem::size_of::<PJRT_Error_Destroy_Args>(),
                 extension_start: ptr::null_mut(),
                 error: err,
             };
+            // SAFETY: Destroys the owned non-null `PJRT_Error` exactly once after reading its message.
             unsafe { destroy_fn(&mut args) };
         }
         Err(Error::msg(msg))
@@ -173,6 +190,7 @@ impl Api {
         }
         impl Drop for EventGuard {
             fn drop(&mut self) {
+                // SAFETY: `self.event` is an owned non-null `PJRT_Event` destroyed once on scope exit.
                 unsafe {
                     if let Some(destroy_fn) = self.api.raw().PJRT_Event_Destroy {
                         let mut args = PJRT_Event_Destroy_Args {
@@ -188,6 +206,7 @@ impl Api {
         }
         let _guard = EventGuard { api: *self, event };
 
+        // SAFETY: `self.raw()` returns the valid static `PJRT_Api` vtable.
         let await_fn = unsafe { self.raw().PJRT_Event_Await }
             .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Event_Await"))?;
         let mut await_args = PJRT_Event_Await_Args {
@@ -195,20 +214,27 @@ impl Api {
             extension_start: ptr::null_mut(),
             event,
         };
+        // SAFETY: `event` is a valid owned `PJRT_Event` kept alive by `_guard`; `check_err` consumes any error.
         unsafe { self.check_err(await_fn(&mut await_args))? };
 
+        // SAFETY: `self.raw()` returns the valid static `PJRT_Api` vtable.
         if let Some(err_fn) = unsafe { self.raw().PJRT_Event_Error } {
             let mut err_args = PJRT_Event_Error_Args {
                 struct_size: std::mem::size_of::<PJRT_Event_Error_Args>(),
                 extension_start: ptr::null_mut(),
                 event,
             };
+            // SAFETY: `event` has completed (`PJRT_Event_Await` succeeded) and remains live until `_guard` drops.
             unsafe { self.check_err(err_fn(&mut err_args))? };
         }
         Ok(())
     }
 
     pub fn create_client(&self) -> Result<Client> {
+        self.create_client_for_backend("")
+    }
+
+    pub fn create_client_for_backend(&self, backend_name: &str) -> Result<Client> {
         let dist_cfg = DistributedConfig::from_env_or_config()?;
         let (kv_ptr, num_processes, process_id) = if let Some(ref dcfg) = dist_cfg {
             let kv = KvStoreClient::start(dcfg)?;
@@ -221,6 +247,9 @@ impl Api {
             (None, 1, 0)
         };
 
+        // SAFETY: `self.raw()` points to a valid `PJRT_Api` table; `PJRT_Client_Create_Args` is a
+        // C struct valid when zeroed; all option buffers remain live across `create_fn`; and any
+        // boxed `KvStoreClient` is reclaimed via `Box::from_raw` on error or transferred to `ClientRaw`.
         unsafe {
             let create_fn = self
                 .raw()
@@ -230,7 +259,7 @@ impl Api {
             let mut opt_str_vals: Vec<Vec<u8>> = Vec::new();
             let mut options: Vec<PJRT_NamedValue> = Vec::new();
 
-            let mem_frac = std::env::var("JACOBI_GPU_MEMORY_FRACTION")
+            let mut mem_frac = std::env::var("JACOBI_GPU_MEMORY_FRACTION")
                 .or_else(|_| std::env::var("XLA_PYTHON_CLIENT_MEM_FRACTION"))
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
@@ -244,6 +273,13 @@ impl Api {
                         "0" | "false" | "no" | "off"
                     )
                 });
+            if backend_name == "cuda"
+                && mem_frac.is_none()
+                && prealloc.is_none()
+                && std::env::var_os("JACOBI_DISABLE_DEFAULT_XLA_FLAGS").is_none()
+            {
+                mem_frac = Some(0.92);
+            }
             let allocator = std::env::var("JACOBI_GPU_ALLOCATOR")
                 .or_else(|_| std::env::var("XLA_PYTHON_CLIENT_ALLOCATOR"))
                 .ok()
@@ -394,6 +430,8 @@ pub(super) struct ClientRaw {
 
 impl Drop for ClientRaw {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` is an owned `PJRT_Client` destroyed once here before reclaiming the
+        // boxed `KvStoreClient` (via `Option::take`) so KV callbacks cannot fire after free.
         unsafe {
             if let Some(destroy_fn) = self.api.raw().PJRT_Client_Destroy {
                 let mut args = PJRT_Client_Destroy_Args {
@@ -424,6 +462,8 @@ impl Client {
     }
 
     pub(super) fn addressable_devices(&self) -> Result<Vec<*mut PJRT_Device>> {
+        // SAFETY: `self.raw.ptr` is a live `PJRT_Client`; on success `args.addressable_devices`
+        // points to `args.num_addressable_devices` device handles owned by the client.
         unsafe {
             let devs_fn = self
                 .raw
@@ -453,6 +493,8 @@ impl Client {
     }
 
     fn all_devices_raw(&self) -> Result<Vec<*mut PJRT_Device>> {
+        // SAFETY: `self.raw.ptr` is a live `PJRT_Client`; on success `args.devices` points to
+        // `args.num_devices` device handles owned by the client.
         unsafe {
             let Some(devs_fn) = self.raw.api.raw().PJRT_Client_Devices else {
                 return self.addressable_devices();
@@ -482,6 +524,8 @@ impl Client {
     }
 
     pub fn process_index(&self) -> usize {
+        // SAFETY: `self.raw.ptr` is a live `PJRT_Client` and `PJRT_Client_ProcessIndex_Args` has
+        // its ABI `struct_size` initialized.
         unsafe {
             if let Some(f) = self.raw.api.raw().PJRT_Client_ProcessIndex {
                 let mut args = PJRT_Client_ProcessIndex_Args {
@@ -507,6 +551,8 @@ impl Client {
                 devs.len()
             ))
         })?;
+        // SAFETY: `dev` is a live `PJRT_Device` from `self.addressable_devices()`, and
+        // `PJRT_Device_MemoryStats_Args` is a C ABI struct valid when zeroed with `struct_size` set.
         unsafe {
             let f = self
                 .raw
@@ -557,6 +603,8 @@ impl Client {
             let mut local_hardware_id = index as i32;
             let mut kind = String::new();
             let mut debug_string = String::new();
+            // SAFETY: `dev` is a live `PJRT_Device` owned by `self`; any returned description and
+            // string pointers remain valid for the client's lifetime and are copied into owned `String`s.
             unsafe {
                 let raw_api = self.raw.api.raw();
                 if let Some(hw_fn) = raw_api.PJRT_Device_LocalHardwareId {
@@ -675,6 +723,8 @@ impl Client {
         use_spmd: bool,
     ) -> Result<LoadedExecutable> {
         let compile_opts = encode_compile_options(num_replicas, num_partitions, use_spmd);
+        // SAFETY: `self.raw.ptr` is a live `PJRT_Client`; `nul_buf`, `format`, `program`, and
+        // `compile_opts` remain live for the duration of `PJRT_Client_Compile`.
         unsafe {
             let compile_fn = self
                 .raw
@@ -716,6 +766,8 @@ impl Client {
     }
 
     pub fn deserialize_and_load(&self, bytes: &[u8]) -> Result<LoadedExecutable> {
+        // SAFETY: `self.raw.ptr` is a live `PJRT_Client` and `bytes` remains valid for the
+        // synchronous `PJRT_Executable_DeserializeAndLoad` call.
         unsafe {
             let load_fn = self
                 .raw
@@ -767,6 +819,8 @@ impl Client {
                 devs.len()
             ))
         })?;
+        // SAFETY: `self.raw.ptr` and `device` are live PJRT handles; `data` and `dims` stay live
+        // until `await_event(args.done_with_host_buffer)` completes as required by host buffer semantics.
         unsafe {
             let transfer_fn = self
                 .raw

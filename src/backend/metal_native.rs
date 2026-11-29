@@ -390,6 +390,8 @@ kernel void gemv_nn_col4_f32(
     impl Drop for MetalExecutable {
         fn drop(&mut self) {
             if !self.prog.is_null() {
+                // SAFETY: `self.prog` was returned by `jacobi_metal_compile`, is uniquely owned
+                // by `self`, and is freed exactly once before nulling the pointer.
                 unsafe { jacobi_metal_free(self.prog) };
                 self.prog = std::ptr::null_mut();
             }
@@ -1636,6 +1638,7 @@ kernel void gemv_nn_col4_f32(
         params: &[usize],
         outputs: &[Val],
     ) -> Option<MetalExecutable> {
+        // SAFETY: `jacobi_metal4_available` is a stateless C FFI probe with no pointer arguments.
         if unsafe { jacobi_metal4_available() } == 0 {
             return None;
         }
@@ -1697,6 +1700,8 @@ kernel void gemv_nn_col4_f32(
             .collect::<Option<Vec<_>>>()?;
         let name_ptrs: Vec<*const c_char> = c_names.iter().map(|s| s.as_ptr()).collect();
 
+        // SAFETY: `c_src` and every entry in `name_ptrs` are NUL-terminated C strings live for
+        // this call, and `builder.buf_sizes` is a valid slice of `num_bufs` byte lengths.
         let prog = unsafe {
             jacobi_metal_compile(
                 c_src.as_ptr(),
@@ -1711,11 +1716,15 @@ kernel void gemv_nn_col4_f32(
         }
 
         for (bidx, data) in &builder.init_bytes {
+            // SAFETY: `prog` is a valid compiled Metal program and `*bidx` was allocated in `builder.buf_sizes`.
             let ptr = unsafe { jacobi_metal_buf_ptr(prog, *bidx) } as *mut u8;
             if ptr.is_null() {
+                // SAFETY: `prog` is owned here and not yet wrapped in `MetalExecutable`, so freeing prevents a leak.
                 unsafe { jacobi_metal_free(prog) };
                 return None;
             }
+            // SAFETY: `ptr` points to a Metal shared buffer of at least `data.len()` bytes,
+            // disjoint from the Rust slice `data`.
             unsafe {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
             }
@@ -1769,15 +1778,19 @@ kernel void gemv_nn_col4_f32(
                         expected_bytes
                     )));
                 }
+                // SAFETY: `self.prog` is a valid Metal program and `bidx` is a valid allocated parameter buffer index.
                 let dst = unsafe { jacobi_metal_buf_ptr(self.prog, bidx) } as *mut u8;
                 if dst.is_null() {
                     return Err(Error::msg("metal4 null input buffer pointer"));
                 }
+                // SAFETY: `raw.len() == expected_bytes` matches the allocated size of `dst`, and
+                // the host `Vec<u8>` does not overlap the Metal shared buffer.
                 unsafe {
                     std::ptr::copy_nonoverlapping(raw.as_ptr(), dst, raw.len());
                 }
             }
 
+            // SAFETY: `self.prog` is valid and `self.ops` is a contiguous slice of `JacobiMetalDispatch` descriptors.
             let ok = unsafe { jacobi_metal_execute(self.prog, self.ops.as_ptr(), self.ops.len()) };
             if ok == 0 {
                 return Err(Error::msg("Metal 4 NAX command buffer execution failed"));
@@ -1786,10 +1799,13 @@ kernel void gemv_nn_col4_f32(
             let mut out = Vec::with_capacity(self.out_bufs.len());
             for (bidx, shape, dtype) in &self.out_bufs {
                 let len = byte_len(shape, *dtype);
+                // SAFETY: `self.prog` is valid and `*bidx` is a valid allocated output buffer index.
                 let src = unsafe { jacobi_metal_buf_ptr(self.prog, *bidx) } as *const u8;
                 if src.is_null() {
                     return Err(Error::msg("metal4 null output buffer pointer"));
                 }
+                // SAFETY: `jacobi_metal_execute` completed synchronously and `src` is a readable
+                // shared buffer of at least `len` bytes.
                 let bytes = unsafe { std::slice::from_raw_parts(src, len) };
                 out.push(engine.upload_raw(bytes, shape, *dtype)?);
             }

@@ -2,6 +2,7 @@ use jacobi::prelude::*;
 
 mod autodiff;
 mod core;
+mod domains;
 mod linalg;
 mod nn;
 

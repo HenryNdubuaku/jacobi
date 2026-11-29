@@ -4,6 +4,8 @@ use crate::error::{Error, Result};
 use crate::ir::graph::Dtype;
 
 pub(super) fn slice_as_bytes<T>(s: &[T]) -> &[u8] {
+    // SAFETY: Crate-internal callers only pass slices of primitive numeric types with no padding;
+    // `s` is valid for `size_of_val(s)` bytes and `u8` has alignment 1.
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
 }
 

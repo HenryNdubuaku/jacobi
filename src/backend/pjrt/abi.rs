@@ -768,6 +768,8 @@ unsafe fn make_cb_error(
     if cb_err.is_null() {
         return ptr::null_mut();
     }
+    // SAFETY: Caller guarantees `cb_err` is a valid non-null PJRT callback error constructor
+    // provided in the KV callback args; `msg` bytes remain valid for the duration of the call.
     unsafe { (*cb_err)(code, msg.as_ptr() as *const c_char, msg.len()) }
 }
 
@@ -777,6 +779,9 @@ pub(super) unsafe extern "C" fn pjrt_kv_get_cb(
     if args.is_null() {
         return ptr::null_mut();
     }
+    // SAFETY: PJRT passes a valid mutable `PJRT_KeyValueGetCallback_Args` with `key`/`key_size`
+    // pointing to readable bytes and `user_arg` pointing to the `KvStoreClient` boxed in `ClientRaw`,
+    // which outlives the PJRT client.
     unsafe {
         let a = &mut *args;
         if a.user_arg.is_null() {
@@ -819,6 +824,8 @@ pub(super) unsafe extern "C" fn pjrt_kv_try_get_cb(
     if args.is_null() {
         return ptr::null_mut();
     }
+    // SAFETY: PJRT passes a valid mutable `PJRT_KeyValueTryGetCallback_Args` with `key`/`key_size`
+    // pointing to readable bytes and `user_arg` pointing to the `KvStoreClient` boxed in `ClientRaw`.
     unsafe {
         let a = &mut *args;
         if a.user_arg.is_null() {
@@ -862,6 +869,8 @@ pub(super) unsafe extern "C" fn pjrt_kv_put_cb(
     if args.is_null() {
         return ptr::null_mut();
     }
+    // SAFETY: PJRT passes a valid `PJRT_KeyValuePutCallback_Args` with readable `key`/`value`
+    // byte buffers and `user_arg` pointing to the `KvStoreClient` boxed in `ClientRaw`.
     unsafe {
         let a = &*args;
         if a.user_arg.is_null() {

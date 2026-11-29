@@ -6,6 +6,8 @@ use crate::module::{Module, leaves, named_leaves, unflatten};
 use crate::tensor::Tensor;
 use crate::transform::{EfficientGrad, EfficientGradConfig};
 
+/// Per-parameter optimizer state for [`EfficientAdamW`], storing either a low-rank projected
+/// subspace state or dense moments for small/non-matrix leaves.
 #[module]
 #[derive(Debug, Clone)]
 pub struct EfficientAdamLeaf {
@@ -13,6 +15,7 @@ pub struct EfficientAdamLeaf {
     pub m: Tensor,
     pub v: Tensor,
     pub v_col: Option<Tensor>,
+    pub master: Option<Tensor>,
     pub basis_on_right: bool,
 }
 
@@ -28,10 +31,16 @@ impl EfficientAdamLeaf {
             .v_col
             .as_ref()
             .map_or(0, |t| t.numel() * t.dtype().byte_size());
-        b + m + v + vc
+        let mw = self
+            .master
+            .as_ref()
+            .map_or(0, |t| t.numel() * t.dtype().byte_size());
+        b + m + v + vc + mw
     }
 }
 
+/// Memory-efficient low-rank AdamW optimizer that projects matrix gradients and optimizer states
+/// into a periodically refreshed rank-`r` subspace with optional Adafactor-style factorized variance.
 #[module]
 #[derive(Debug)]
 pub struct EfficientAdamW<M> {
@@ -76,6 +85,10 @@ impl<M: Module> EfficientAdamW<M> {
             .map(|p| {
                 let shape = p.shape();
                 let dt = crate::transform::state_dtype(p.dtype());
+                let master = p
+                    .dtype()
+                    .is_fp8_or_fp4()
+                    .then(|| Tensor::spec(&shape, crate::ir::graph::Dtype::F32));
                 if crate::transform::should_factorize(&shape, p.dtype(), cfg) {
                     let nd = shape.len();
                     let batch = &shape[..nd - 2];
@@ -98,6 +111,7 @@ impl<M: Module> EfficientAdamW<M> {
                                 &crate::transform::append_dims(batch, 1, large),
                                 dt,
                             )),
+                            master,
                             basis_on_right,
                         }
                     } else {
@@ -106,6 +120,7 @@ impl<M: Module> EfficientAdamW<M> {
                             m: m_buf,
                             v: Tensor::spec(&crate::transform::append_dims(batch, rank, large), dt),
                             v_col: None,
+                            master,
                             basis_on_right,
                         }
                     }
@@ -115,6 +130,7 @@ impl<M: Module> EfficientAdamW<M> {
                         m: Tensor::spec(&shape, dt),
                         v: Tensor::spec(&shape, dt),
                         v_col: None,
+                        master,
                         basis_on_right: false,
                     }
                 }
@@ -150,6 +166,7 @@ impl<M: Module> EfficientAdamW<M> {
             .map(|p| {
                 let shape = p.shape();
                 let dt = crate::transform::state_dtype(p.dtype());
+                let master = p.dtype().is_fp8_or_fp4().then(|| p.to_f32());
                 if crate::transform::should_factorize(&shape, p.dtype(), cfg) {
                     let nd = shape.len();
                     let batch = &shape[..nd - 2];
@@ -175,6 +192,7 @@ impl<M: Module> EfficientAdamW<M> {
                                 Tensor::zeros(&crate::transform::append_dims(batch, 1, large))
                                     .to_dtype(dt),
                             ),
+                            master,
                             basis_on_right,
                         }
                     } else {
@@ -184,6 +202,7 @@ impl<M: Module> EfficientAdamW<M> {
                             v: Tensor::zeros(&crate::transform::append_dims(batch, rank, large))
                                 .to_dtype(dt),
                             v_col: None,
+                            master,
                             basis_on_right,
                         }
                     }
@@ -193,6 +212,7 @@ impl<M: Module> EfficientAdamW<M> {
                         m: Tensor::zeros(&shape).to_dtype(dt),
                         v: Tensor::zeros(&shape).to_dtype(dt),
                         v_col: None,
+                        master,
                         basis_on_right: false,
                     }
                 }
@@ -338,14 +358,24 @@ impl<M: Module> EfficientAdamW<M> {
             let st_dt = st.m.dtype();
             match (&st.basis, &g.right) {
                 (Some(q_old), Some(g_right)) => {
+                    let g_left_st = if g.left.dtype() != st_dt {
+                        g.left.cast(st_dt)
+                    } else {
+                        g.left.clone()
+                    };
+                    let g_right_st = if g_right.dtype() != st_dt {
+                        g_right.cast(st_dt)
+                    } else {
+                        g_right.clone()
+                    };
                     let (q_new, r_grad, q_old_canon) = if g.basis_on_right {
                         (
-                            crate::transform::transpose_last2(g_right),
-                            crate::transform::transpose_last2(&g.left),
+                            crate::transform::transpose_last2(&g_right_st),
+                            crate::transform::transpose_last2(&g_left_st),
                             crate::transform::transpose_last2(q_old),
                         )
                     } else {
-                        (g.left.clone(), g_right.clone(), q_old.clone())
+                        (g_left_st, g_right_st.clone(), q_old.clone())
                     };
                     let r_shape = r_grad.shape();
                     let nd = r_shape.len();
@@ -411,48 +441,85 @@ impl<M: Module> EfficientAdamW<M> {
                     };
 
                     let upd_sub = upd_sub_f.cast(st_dt);
-                    let next_p = if p.ndim() >= 3 && p.numel() >= 67_108_864 {
+                    let (next_p, next_master) = if p.ndim() >= 3 && p.numel() >= 67_108_864 {
                         let l_dim0 = p.shape()[0];
                         let basis_on_right = g.basis_on_right;
                         let scale = self.scale;
                         let wd = self.weight_decay;
                         let lr = self.lr.clone();
                         let q_src = if basis_on_right {
-                            g_right.clone()
+                            g_right_st.clone()
                         } else {
                             q_new.clone()
                         };
-                        crate::transform::for_loop(l_dim0, p.clone(), move |idx, p_acc| {
-                            let p_l = p_acc.dynamic_slice(&idx, 1);
-                            let u_l = upd_sub.dynamic_slice(&idx, 1);
-                            let q_l = q_src.dynamic_slice(&idx, 1);
-                            let full_upd_l = if basis_on_right {
-                                crate::transform::transpose_last2(&u_l).matmul(&q_l)
-                            } else {
-                                q_l.matmul(&u_l)
-                            };
-                            let scaled_l = if (scale - 1.0).abs() > 1e-12 {
-                                full_upd_l.to_f32() * scale
-                            } else {
-                                full_upd_l.to_f32()
-                            };
-                            let p32 = p_l.to_f32();
-                            let next_p32 = if wd != 0.0 {
-                                &p32 - (&scaled_l + &p32 * wd) * &lr
-                            } else {
-                                &p32 - &scaled_l * &lr
-                            };
-                            let next_p_l = if p_dt.is_fp8_or_fp4() {
-                                let lim = p_dt.max_finite();
-                                next_p32.clamp(-lim, lim).cast(p_dt)
-                            } else {
-                                next_p32.cast(p_dt)
-                            };
-                            p_acc.dynamic_update_slice_axis(&next_p_l, 0, &idx)
-                        })
+                        if let Some(ref mw) = st.master {
+                            let (p_out, m_out) = crate::transform::for_loop(
+                                l_dim0,
+                                (p.clone(), mw.clone()),
+                                move |idx, (p_acc, m_acc)| {
+                                    let m_l = m_acc.dynamic_slice(&idx, 1);
+                                    let u_l = upd_sub.dynamic_slice(&idx, 1);
+                                    let q_l = q_src.dynamic_slice(&idx, 1);
+                                    let full_upd_l = if basis_on_right {
+                                        crate::transform::transpose_last2(&u_l).matmul(&q_l)
+                                    } else {
+                                        q_l.matmul(&u_l)
+                                    };
+                                    let scaled_l = if (scale - 1.0).abs() > 1e-12 {
+                                        full_upd_l.to_f32() * scale
+                                    } else {
+                                        full_upd_l.to_f32()
+                                    };
+                                    let next_m_l = if wd != 0.0 {
+                                        &m_l - (&scaled_l + &m_l * wd) * &lr
+                                    } else {
+                                        &m_l - &scaled_l * &lr
+                                    };
+                                    let lim = p_dt.max_finite();
+                                    let clamped = next_m_l.clamp(-lim, lim);
+                                    let next_p_l = clamped.cast(p_dt);
+                                    (
+                                        p_acc.dynamic_update_slice_axis(&next_p_l, 0, &idx),
+                                        m_acc.dynamic_update_slice_axis(&clamped, 0, &idx),
+                                    )
+                                },
+                            );
+                            (p_out, Some(m_out))
+                        } else {
+                            let p_out =
+                                crate::transform::for_loop(l_dim0, p.clone(), move |idx, p_acc| {
+                                    let p_l = p_acc.dynamic_slice(&idx, 1);
+                                    let u_l = upd_sub.dynamic_slice(&idx, 1);
+                                    let q_l = q_src.dynamic_slice(&idx, 1);
+                                    let full_upd_l = if basis_on_right {
+                                        crate::transform::transpose_last2(&u_l).matmul(&q_l)
+                                    } else {
+                                        q_l.matmul(&u_l)
+                                    };
+                                    let scaled_l = if (scale - 1.0).abs() > 1e-12 {
+                                        full_upd_l.to_f32() * scale
+                                    } else {
+                                        full_upd_l.to_f32()
+                                    };
+                                    let p32 = p_l.to_f32();
+                                    let next_p32 = if wd != 0.0 {
+                                        &p32 - (&scaled_l + &p32 * wd) * &lr
+                                    } else {
+                                        &p32 - &scaled_l * &lr
+                                    };
+                                    let next_p_l = if p_dt.is_fp8_or_fp4() {
+                                        let lim = p_dt.max_finite();
+                                        next_p32.clamp(-lim, lim).cast(p_dt)
+                                    } else {
+                                        next_p32.cast(p_dt)
+                                    };
+                                    p_acc.dynamic_update_slice_axis(&next_p_l, 0, &idx)
+                                });
+                            (p_out, None)
+                        }
                     } else {
                         let full_upd = if g.basis_on_right {
-                            crate::transform::transpose_last2(&upd_sub).matmul(g_right)
+                            crate::transform::transpose_last2(&upd_sub).matmul(&g_right_st)
                         } else {
                             q_new.matmul(&upd_sub)
                         };
@@ -461,7 +528,10 @@ impl<M: Module> EfficientAdamW<M> {
                         } else {
                             full_upd.to_f32()
                         };
-                        let p32 = p.to_f32();
+                        let p32 = match st.master {
+                            Some(ref mw) => mw.clone(),
+                            None => p.to_f32(),
+                        };
                         let next_p32 = if self.weight_decay != 0.0 {
                             &p32 - (&scaled_upd + &p32 * self.weight_decay) * &self.lr
                         } else {
@@ -469,9 +539,11 @@ impl<M: Module> EfficientAdamW<M> {
                         };
                         if p_dt.is_fp8_or_fp4() {
                             let lim = p_dt.max_finite();
-                            next_p32.clamp(-lim, lim).cast(p_dt)
+                            let clamped = next_p32.clamp(-lim, lim);
+                            let nm = st.master.as_ref().map(|_| clamped.clone());
+                            (clamped.cast(p_dt), nm)
                         } else {
-                            next_p32.cast(p_dt)
+                            (next_p32.cast(p_dt), None)
                         }
                     };
                     let stored_basis = if g.basis_on_right {
@@ -485,6 +557,7 @@ impl<M: Module> EfficientAdamW<M> {
                         m: next_m_f.cast(st_dt),
                         v: next_v_f.cast(st_dt),
                         v_col: next_v_col_f.map(|t| t.cast(st_dt)),
+                        master: next_master,
                         basis_on_right: g.basis_on_right,
                     });
                 }
@@ -496,17 +569,22 @@ impl<M: Module> EfficientAdamW<M> {
                     let vh = &next_v / &bc2;
                     let upd = mh / (vh.sqrt() + self.eps);
                     let apply_wd = self.weight_decay != 0.0 && p.ndim() >= 2;
-                    let p32 = p.to_f32();
+                    let p32 = match st.master {
+                        Some(ref mw) => mw.clone(),
+                        None => p.to_f32(),
+                    };
                     let next_p32 = if apply_wd {
                         &p32 - (upd + &p32 * self.weight_decay) * &self.lr
                     } else {
                         &p32 - upd * &self.lr
                     };
-                    let next_p = if p_dt.is_fp8_or_fp4() {
+                    let (next_p, next_master) = if p_dt.is_fp8_or_fp4() {
                         let lim = p_dt.max_finite();
-                        next_p32.clamp(-lim, lim).cast(p_dt)
+                        let clamped = next_p32.clamp(-lim, lim);
+                        let nm = st.master.as_ref().map(|_| clamped.clone());
+                        (clamped.cast(p_dt), nm)
                     } else {
-                        next_p32.cast(p_dt)
+                        (next_p32.cast(p_dt), None)
                     };
                     new_params.push(next_p);
                     new_states.push(EfficientAdamLeaf {
@@ -514,6 +592,7 @@ impl<M: Module> EfficientAdamW<M> {
                         m: next_m.cast(st_dt),
                         v: next_v.cast(st_dt),
                         v_col: None,
+                        master: next_master,
                         basis_on_right: false,
                     });
                 }

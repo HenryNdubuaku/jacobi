@@ -75,7 +75,9 @@ for name, dev in devices.items():
             t0 = time.perf_counter()
             trained = jax.block_until_ready(train(p))
             times.append(time.perf_counter() - t0)
-        print(f"{name}: ok — loss {before:.4f} -> {float(loss(trained)):.4f} (trained in {statistics.median(times):.2f}s median of 5)")
+        med = statistics.median(times)
+        t_str = f"{med:.4f}s" if med < 1.0 else f"{med:.2f}s"
+        print(f"{name}: ok — loss {before:.4f} -> {float(loss(trained)):.4f} (trained in {t_str} median of 5)")
 EOF
 )"; then
     printf '%s\n' "$JAX_OUT" | tee -a "$OUT"
@@ -154,7 +156,9 @@ for device in devices:
                 times.append(time.perf_counter() - t0)
             with torch.no_grad():
                 after = float(loss(trained, x, t))
-            print(f"{device} ({name}): ok — loss {before:.4f} -> {after:.4f} (trained in {statistics.median(times):.2f}s median of 5)")
+            med = statistics.median(times)
+            t_str = f"{med:.4f}s" if med < 1.0 else f"{med:.2f}s"
+            print(f"{device} ({name}): ok — loss {before:.4f} -> {after:.4f} (trained in {t_str} median of 5)")
         except Exception as e:
             print(f"{device} ({name}): skipped ({type(e).__name__})")
 EOF
@@ -162,6 +166,66 @@ EOF
     printf '%s\n' "$TORCH_OUT" | tee -a "$OUT"
 else
     echo "pytorch not installed (pip install torch); skipped"
+fi
+echo
+
+echo "== python/mlx =="
+if MLX_OUT="$($PYTHON - <<'EOF' 2>/dev/null
+import os, time, math, statistics
+import mlx.core as mx
+
+n, h, lr = 2048, 1024, 1e-3
+steps = int(os.environ["BENCH_STEPS"])
+
+def init():
+    return dict(
+        w1=mx.sin(mx.arange(h, dtype=mx.float32)).reshape(1, h),
+        b1=mx.zeros((h,), dtype=mx.float32),
+        w2=mx.sin(mx.arange(h * h, dtype=mx.float32)).reshape(h, h) * 0.03,
+        b2=mx.zeros((h,), dtype=mx.float32),
+        w3=mx.sin(mx.arange(h, dtype=mx.float32)).reshape(h, 1) * 0.05,
+    )
+
+for name, dev in [("cpu", mx.cpu), ("gpu", mx.gpu)]:
+    try:
+        mx.set_default_device(dev)
+        x = mx.linspace(-math.pi, math.pi, n, dtype=mx.float32).reshape(n, 1)
+        t = mx.sin(x)
+
+        def loss(p):
+            h1 = mx.tanh(x @ p["w1"] + p["b1"])
+            h2 = mx.tanh(h1 @ p["w2"] + p["b2"])
+            d = h2 @ p["w3"] - t
+            return mx.mean(d * d)
+
+        grad_fn = mx.grad(loss)
+        step = mx.compile(lambda p: {k: p[k] - lr * g for k, g in grad_fn(p).items()})
+
+        def run():
+            p = init()
+            for _ in range(steps):
+                p = step(p)
+            mx.eval(p)
+            return p
+
+        p0 = init()
+        before = float(loss(p0).item())
+        trained = run()
+        times = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            trained = run()
+            times.append(time.perf_counter() - t0)
+        med = statistics.median(times)
+        t_str = f"{med:.4f}s" if med < 1.0 else f"{med:.2f}s"
+        print(f"{name}: ok — loss {before:.4f} -> {float(loss(trained).item()):.4f} (trained in {t_str} median of 5)")
+    except Exception as e:
+        print(f"{name}: skipped ({type(e).__name__})")
+EOF
+)"; then
+    printf '%s\n' "$MLX_OUT" | tee -a "$OUT"
+else
+    echo "mlx not installed (pip install mlx); skipped"
 fi
 echo
 

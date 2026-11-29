@@ -26,10 +26,17 @@ pub struct XlaFfiBuffer {
 }
 
 impl XlaFfiBuffer {
+    /// Returns the total number of elements described by `self.dims` and `self.rank`.
+    ///
+    /// # Safety
+    ///
+    /// If `self.rank > 0` and `self.dims` is non-null, `self.dims` must point to at least
+    /// `self.rank` readable, initialized `i64` dimension values valid for the duration of this call.
     pub unsafe fn numel(&self) -> usize {
         if self.rank <= 0 || self.dims.is_null() {
             return 1;
         }
+        // SAFETY: Caller guarantees `self.dims` points to `self.rank` valid `i64` elements.
         let slice = unsafe { std::slice::from_raw_parts(self.dims, self.rank as usize) };
         slice.iter().map(|&d| d as usize).product()
     }
@@ -106,9 +113,22 @@ pub struct XlaFfiCallFrame {
 }
 
 impl XlaFfiCallFrame {
+    /// Handles an XLA FFI metadata query extension if present in `self.extension_start`,
+    /// populating the API version and handler `traits`.
+    ///
+    /// Returns `true` if a metadata extension was found and handled.
+    ///
+    /// # Safety
+    ///
+    /// `self.extension_start` and every `next` pointer in the extension linked list must be either
+    /// null or valid for reads as `XlaFfiInternalExtension`. Any node with `ext_type == 1` must be
+    /// a valid `XlaFfiMetadataExtension` whose non-null `metadata` field is valid for mutable
+    /// writes as `XlaFfiMetadata`.
     pub unsafe fn handle_metadata(&mut self, traits: u32) -> bool {
         let mut ext = self.extension_start;
         while !ext.is_null() {
+            // SAFETY: Caller guarantees `ext` is a valid node in the XLA FFI extension chain,
+            // and nodes with `ext_type == 1` are `XlaFfiMetadataExtension` with writable `metadata`.
             unsafe {
                 if (*ext).ext_type == 1 {
                     let meta_ext = ext as *mut XlaFfiMetadataExtension;
