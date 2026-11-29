@@ -28,25 +28,30 @@ At 2,000 steps on Nvidia B200 (`0.3586 -> 0.0006`), Jacobi runs in `0.1682s` and
 
 Standard AdamW training stores three full-size copies of every large weight matrix (`M x N`) in addition to the weights themselves, one for the gradient, one for the running mean (momentum), and one for the running variance. Those three buffers consume 3x as much memory as the model weights.
 
-Jacobi's `efficient_grad` and `EfficientAdamW` shrink all three buffers directly inside `jit` and `for_loop` without leaving XLA. Instead of storing a dense `M x N` gradient, Jacobi compresses it into two thin matrices `left` (`M x r`) and `right` (`r x N`) whose product `left @ right` reconstructs the update direction. The running mean stays inside the compact `r x N` projection, and the running variance is factorized into two 1D vectors (`r x 1` and `1 x N`) instead of a full 2D table. Every few steps, the basis `left` refreshes and smoothly rotates the optimizer state so training tracks full-rank convergence while cutting gradient and optimizer RAM by up to 95.6%. Measured with `cargo run --release --example efficient_grad`.
+Jacobi's `efficient_grad` and `EfficientAdamW` shrink all three buffers directly inside `jit` and `for_loop` without leaving XLA. Instead of storing a dense `M x N` gradient, Jacobi compresses it into two thin matrices `left` (`M x r`) and `right` (`r x N`) whose product `left @ right` reconstructs the update direction. The running mean stays inside the compact `r x N` projection, and the running variance is factorized into two 1D vectors (`r x 1` and `1 x N`) instead of a full 2D table. Every few steps, the basis `left` refreshes and smoothly rotates the optimizer state so training tracks full-rank convergence while cutting total training RAM (weights, gradients, and optimizer state combined) by up to 71.7%. Measured with `cargo run --release --example efficient_grad`.
 
-| Model | Method | Rank | Grad RAM | Optimizer RAM | RAM Saved | Final Loss |
-| --- | --- | --- | --- | --- | --- | --- |
-| 4-Layer MLP (`1-1024-1024-1024-1`) | Full-Rank `grad` + `AdamW` | Full | 8.02 MB | 16.04 MB | 0.0% | 0.1460 |
-| 4-Layer MLP (`1-1024-1024-1024-1`) | `efficient_grad` + `EfficientAdamW` | 32 | 0.52 MB | 0.55 MB | **95.6%** | **0.1460** |
-| 4-Layer Transformer LM (`d=512, ff=1536`) | Full-Rank `grad` + `AdamW` | Full | 53.10 MB | 106.21 MB | 0.0% | 0.0001 |
-| 4-Layer Transformer LM (`d=512, ff=1536`) | `efficient_grad` + `EfficientAdamW` | 32 | 5.29 MB | 5.51 MB | **93.2%** | 0.0010 |
+| Model | Method | Rank | Weights | Gradients | Optimizer | Total RAM | Total RAM Saved | Final Loss |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 4-Layer MLP (`1-1024-1024-1024-1`) | Full-Rank `grad` + `AdamW` | Full | 8.02 MB | 8.02 MB | 16.04 MB | 32.08 MB | 0.0% | 0.1460 |
+| 4-Layer MLP (`1-1024-1024-1024-1`) | `efficient_grad` + `EfficientAdamW` | 32 | 8.02 MB | 0.52 MB | 0.55 MB | 9.09 MB | **71.7%** | **0.1460** |
+| 4-Layer Transformer LM (`d=512, ff=1536`) | Full-Rank `grad` + `AdamW` | Full | 53.10 MB | 53.10 MB | 106.21 MB | 212.41 MB | 0.0% | 0.0001 |
+| 4-Layer Transformer LM (`d=512, ff=1536`) | `efficient_grad` + `EfficientAdamW` | 32 | 53.10 MB | 5.29 MB | 5.51 MB | 63.90 MB | **69.9%** | 0.0010 |
 
 ## Large-Model Max-Throughput Benchmarks
 
 Best-configuration throughput (`tokens/sec`) for Forward, Train, and Efficient Train using pure-Rust `shard_map` and AOT `compile_for` with zero Python overhead. Models are [`inkling_mini_2_26b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs) and [`deepseek_v4_flash.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs).
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch | Sequence | Latency | Throughput |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Inkling-2-Mini (25.85B, 48L) | 16x Nvidia RTX PRO 6000 MIG 24GB | Expert Parallel (16 GPUs) | Forward | BF16 | 4 | 128 | 0.1335s | 3,834.9 tok/s |
-| Inkling-2-Mini (25.85B, 48L) | 16x Nvidia RTX PRO 6000 MIG 24GB | Expert Parallel (16 GPUs) | Train | BF16 | 4 | 128 | 0.6306s | 811.9 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Forward | BF16 | 4 | 128 | 0.0209s | 24,441.7 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Train | BF16 | 4 | 128 | 0.1517s | 3,374.8 tok/s |
+| Model | Hardware | Parallelism | Mode | Precision | Batch | Sequence | Total Peak RAM | Latency | Throughput |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Inkling-2-Mini (25.85B, 48L) | 16x Nvidia RTX PRO 6000 MIG 24GB | Expert Parallel (16 GPUs) | Forward | BF16 | 32 | 512 | 81.44 GB | 2.7174s | 6,029.3 tok/s |
+| Inkling-2-Mini (25.85B, 48L) | 16x Nvidia RTX PRO 6000 MIG 24GB | Expert Parallel (16 GPUs) | Train | BF16 | 8 | 128 | 329.44 GB | 0.9562s | 1,070.9 tok/s |
+| Inkling-2-Mini (25.85B, 48L) | 1x Nvidia B200 180GB | Single GPU | Forward | BF16 | 64 | 256 | 58.41 GB | 1.5215s | 10,768.6 tok/s |
+| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia B200 180GB | Single GPU | Forward | BF16 | 64 | 512 | 23.99 GB | 0.3588s | 91,334.3 tok/s |
+| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia B200 180GB | Single GPU | Train | BF16 | 32 | 512 | 157.40 GB | 0.5491s | 29,838.9 tok/s |
+| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia B200 180GB | Single GPU | Efficient Train (rank 32) | BF16 | 64 | 512 | 153.75 GB | 1.0610s | **30,884.4 tok/s** |
+| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Forward | BF16 | 32 | 512 | 19.64 GB | 0.3677s | 44,557.2 tok/s |
+| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Train | BF16 | 16 | 256 | 69.64 GB | 0.4302s | 9,522.1 tok/s |
+| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Efficient Train (rank 32) | BF16 | 32 | 256 | 64.77 GB | 0.7611s | **10,763.8 tok/s** |
 
 ## Running the Benchmark
 

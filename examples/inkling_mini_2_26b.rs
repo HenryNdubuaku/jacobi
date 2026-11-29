@@ -611,7 +611,7 @@ fn main() -> Result<()> {
         vec![PartitionSpec::replicated()],
         move |(): ()| InklingShard::init_local(&cfg_init, ep_size),
     );
-    let shards = init_fn.call_sharded(vec![(); ep_size])?;
+    let mut shards = Some(init_fn.call_sharded(vec![(); ep_size])?);
     barrier()?;
     println!(
         "  initialized {:.2}B BF16 weights on {} devices in {:.2}s",
@@ -628,9 +628,10 @@ fn main() -> Result<()> {
     let rep_ids = replicate_n(&base_ids, ep_size)?;
 
     if let Some(ref fwd_fn) = fwd_fn {
+        let sref = shards.as_ref().unwrap();
         let t_warm = Instant::now();
         let warm_in: Vec<(InklingShard, Tensor)> =
-            shards.iter().cloned().zip(rep_ids.iter().cloned()).collect();
+            sref.iter().cloned().zip(rep_ids.iter().cloned()).collect();
         let warm = fwd_fn.call_sharded(warm_in)?;
         let warm_val = warm[0].item_f32()?;
         assert!(warm_val.is_finite(), "non-finite output: {warm_val}");
@@ -643,7 +644,7 @@ fn main() -> Result<()> {
         let mut times = Vec::with_capacity(runs);
         for _ in 0..runs {
             let inp: Vec<(InklingShard, Tensor)> =
-                shards.iter().cloned().zip(rep_ids.iter().cloned()).collect();
+                sref.iter().cloned().zip(rep_ids.iter().cloned()).collect();
             barrier()?;
             let t0 = Instant::now();
             let out = fwd_fn.call_sharded(inp)?;
@@ -666,7 +667,11 @@ fn main() -> Result<()> {
     // 4. Verify & benchmark distributed training step (forward + backward + SGD)
     if let Some(train_step) = train_step {
         let t_warm = Instant::now();
-        let mut cur_shards = shards.clone();
+        let mut cur_shards = if eff_train_step.is_none() {
+            shards.take().unwrap()
+        } else {
+            shards.as_ref().unwrap().clone()
+        };
         let out = train_step.call_sharded(
             cur_shards
                 .into_iter()
@@ -711,22 +716,22 @@ fn main() -> Result<()> {
 
     // 5. Verify & benchmark distributed memory-efficient training (`efficient_grad` + `EfficientAdamW`)
     if let Some(eff_step) = eff_train_step {
+        let mut cur_shards = shards.take().unwrap();
         let opt_init = shard_map(
             mesh,
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
             move |shard: InklingShard| EfficientAdamW::new(&shard, 1e-4, eff_rank),
         );
-        let mut cur_opts = opt_init.call_sharded(shards.clone())?;
+        let mut cur_opts = opt_init.call_sharded(cur_shards.clone())?;
         let eff_gb = cur_opts[0].state_bytes() as f64 / 1e9;
-        let full_gb = EfficientAdamW::dense_adamw_bytes(&shards[0]) as f64 / 1e9;
+        let full_gb = EfficientAdamW::dense_adamw_bytes(&cur_shards[0]) as f64 / 1e9;
         let saved_pct = (1.0 - eff_gb / full_gb.max(1e-9)) * 100.0;
         println!(
             "  EfficientAdamW (rank={}) state: {:.2} GB/GPU vs {:.2} GB/GPU full AdamW ({:.1}% saved)",
             eff_rank, eff_gb, full_gb, saved_pct
         );
 
-        let mut cur_shards = shards;
         let t_warm = Instant::now();
         let warm_inp: Vec<(InklingShard, EfficientAdamW<InklingShard>, Tensor)> = cur_shards
             .into_iter()
