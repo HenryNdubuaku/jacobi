@@ -678,28 +678,72 @@ impl<M: Module> EfficientAdamW<M> {
                     };
 
                     // Project adaptive update back to weight space: Q_new @ upd_sub (or transposed).
+                    // For large stacked layer tensors (e.g. `[L, E, M, N]` MoE experts), stream
+                    // layer-by-layer over axis 0 via `for_loop` so the full `[L, ...]` dense
+                    // update is never materialized in HBM (`L`x smaller peak optimizer workspace).
                     let upd_sub = upd_sub_f.cast(st_dt);
-                    let full_upd = if g.basis_on_right {
-                        crate::transform::transpose_last2(&upd_sub).matmul(g_right)
+                    let next_p = if p.ndim() >= 3 && p.numel() >= 67_108_864 {
+                        let l_dim0 = p.shape()[0];
+                        let basis_on_right = g.basis_on_right;
+                        let scale = self.scale;
+                        let wd = self.weight_decay;
+                        let lr = self.lr.clone();
+                        let q_src = if basis_on_right {
+                            g_right.clone()
+                        } else {
+                            q_new.clone()
+                        };
+                        crate::transform::for_loop(l_dim0, p.clone(), move |idx, p_acc| {
+                            let p_l = p_acc.dynamic_slice(&idx, 1);
+                            let u_l = upd_sub.dynamic_slice(&idx, 1);
+                            let q_l = q_src.dynamic_slice(&idx, 1);
+                            let full_upd_l = if basis_on_right {
+                                crate::transform::transpose_last2(&u_l).matmul(&q_l)
+                            } else {
+                                q_l.matmul(&u_l)
+                            };
+                            let scaled_l = if (scale - 1.0).abs() > 1e-12 {
+                                full_upd_l.to_f32() * scale
+                            } else {
+                                full_upd_l.to_f32()
+                            };
+                            let p32 = p_l.to_f32();
+                            let next_p32 = if wd != 0.0 {
+                                &p32 - (&scaled_l + &p32 * wd) * &lr
+                            } else {
+                                &p32 - &scaled_l * &lr
+                            };
+                            let next_p_l = if p_dt.is_fp8_or_fp4() {
+                                let lim = p_dt.max_finite();
+                                next_p32.clamp(-lim, lim).cast(p_dt)
+                            } else {
+                                next_p32.cast(p_dt)
+                            };
+                            p_acc.dynamic_update_slice_axis(&next_p_l, 0, &idx)
+                        })
                     } else {
-                        q_new.matmul(&upd_sub)
-                    };
-                    let scaled_upd = if (self.scale - 1.0).abs() > 1e-12 {
-                        full_upd.to_f32() * self.scale
-                    } else {
-                        full_upd.to_f32()
-                    };
-                    let p32 = p.to_f32();
-                    let next_p32 = if self.weight_decay != 0.0 {
-                        &p32 - (&scaled_upd + &p32 * self.weight_decay) * &self.lr
-                    } else {
-                        &p32 - &scaled_upd * &self.lr
-                    };
-                    let next_p = if p_dt.is_fp8_or_fp4() {
-                        let lim = p_dt.max_finite();
-                        next_p32.clamp(-lim, lim).cast(p_dt)
-                    } else {
-                        next_p32.cast(p_dt)
+                        let full_upd = if g.basis_on_right {
+                            crate::transform::transpose_last2(&upd_sub).matmul(g_right)
+                        } else {
+                            q_new.matmul(&upd_sub)
+                        };
+                        let scaled_upd = if (self.scale - 1.0).abs() > 1e-12 {
+                            full_upd.to_f32() * self.scale
+                        } else {
+                            full_upd.to_f32()
+                        };
+                        let p32 = p.to_f32();
+                        let next_p32 = if self.weight_decay != 0.0 {
+                            &p32 - (&scaled_upd + &p32 * self.weight_decay) * &self.lr
+                        } else {
+                            &p32 - &scaled_upd * &self.lr
+                        };
+                        if p_dt.is_fp8_or_fp4() {
+                            let lim = p_dt.max_finite();
+                            next_p32.clamp(-lim, lim).cast(p_dt)
+                        } else {
+                            next_p32.cast(p_dt)
+                        }
                     };
                     let stored_basis = if g.basis_on_right {
                         g_right.cast(st_dt)

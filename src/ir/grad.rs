@@ -1992,7 +1992,9 @@ impl Graph {
         if g.dtype != Dtype::BF16 || other.dtype != Dtype::F8E4M3FN {
             return false;
         }
-        if std::env::var("JACOBI_FP8_BWD").ok().as_deref() == Some("0") {
+        // Opt-in via `JACOBI_FP8_BWD=1`: Hopper cuBLASLt FP8 GEMM requires TN layout and extra
+        // dynamic absmax reductions/transposes in backward, so BF16 backward is faster by default.
+        if std::env::var("JACOBI_FP8_BWD").ok().as_deref() != Some("1") {
             return false;
         }
         matches!(

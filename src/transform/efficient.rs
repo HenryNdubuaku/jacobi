@@ -389,17 +389,115 @@ pub(crate) fn factorize_grad_tensor_axes(
         return FactoredTensor::dense(pmean_over_axes(g, sync_axes));
     }
     let work_dt = state_dtype(g.dtype());
+    let nd = shape.len();
+    let batch = &shape[..nd - 2];
+    let (m, n) = (shape[nd - 2], shape[nd - 1]);
+    let r = cfg.rank;
+    let basis_on_right = m > n;
+    let small = m.min(n);
+    let large = m.max(n);
+
+    // For large stacked layer tensors (e.g. `[L, E, M, N]` FP8/BF16 MoE experts), stream
+    // range estimation and projection layer-by-layer over axis 0 via `for_loop` so neither
+    // full-stack `BF16` casts nor full-stack transposes are ever materialized in HBM.
+    if nd >= 3 && g.numel() >= 67_108_864 {
+        let l_dim0 = shape[0];
+        let y_shape = append_dims(batch, small, r);
+        let y_init = Tensor::full(&y_shape, 0.0, work_dt);
+        let g_ref1 = g.clone();
+        let wb_opt = warm_basis.cloned();
+        let mut y = crate::transform::for_loop(l_dim0, y_init, move |idx, y_acc| {
+            let gl = g_ref1.dynamic_slice(&idx, 1);
+            let gl_w = if gl.dtype() == work_dt {
+                gl
+            } else {
+                gl.cast(work_dt)
+            };
+            let mat_l = if basis_on_right {
+                transpose_last2(&gl_w)
+            } else {
+                gl_w
+            };
+            let mut y_l = if let Some(ref q_prev) = wb_opt {
+                let qp_l = q_prev.dynamic_slice(&idx, 1);
+                let q_small = if basis_on_right {
+                    transpose_last2(&qp_l)
+                } else {
+                    qp_l
+                };
+                let z = transpose_last2(&mat_l).matmul(&q_small);
+                mat_l.matmul(&z)
+            } else {
+                let omega2d = deterministic_sketch(large, r, work_dt);
+                let mut slice_batch = vec![1usize];
+                slice_batch.extend_from_slice(&batch[1..]);
+                let ones = vec![1usize; slice_batch.len()];
+                let omega = omega2d
+                    .reshape(&append_dims(&ones, large, r))
+                    .broadcast_to(&append_dims(&slice_batch, large, r));
+                let mut y0 = mat_l.matmul(&omega);
+                for _ in 0..cfg.power_iters {
+                    let z = transpose_last2(&mat_l).matmul(&y0);
+                    y0 = mat_l.matmul(&z);
+                }
+                y0
+            };
+            if wb_opt.is_some() && cfg.power_iters > 1 {
+                for _ in 1..cfg.power_iters {
+                    let z = transpose_last2(&mat_l).matmul(&y_l);
+                    y_l = mat_l.matmul(&z);
+                }
+            }
+            y_acc.dynamic_update_slice_axis(&y_l, 0, &idx)
+        });
+        if !sync_axes.is_empty() {
+            y = pmean_over_axes(&y, sync_axes);
+        }
+        let q = orthonormalize_columns(&y);
+        let proj_shape = append_dims(batch, r, large);
+        let proj_init = Tensor::full(&proj_shape, 0.0, work_dt);
+        let g_ref2 = g.clone();
+        let q_ref = q.clone();
+        let mut proj = crate::transform::for_loop(l_dim0, proj_init, move |idx, p_acc| {
+            let gl = g_ref2.dynamic_slice(&idx, 1);
+            let gl_w = if gl.dtype() == work_dt {
+                gl
+            } else {
+                gl.cast(work_dt)
+            };
+            let mat_l = if basis_on_right {
+                transpose_last2(&gl_w)
+            } else {
+                gl_w
+            };
+            let q_l = q_ref.dynamic_slice(&idx, 1);
+            let proj_l = transpose_last2(&q_l).matmul(&mat_l);
+            p_acc.dynamic_update_slice_axis(&proj_l, 0, &idx)
+        });
+        if !sync_axes.is_empty() {
+            proj = pmean_over_axes(&proj, sync_axes);
+        }
+        return if basis_on_right {
+            FactoredTensor {
+                left: transpose_last2(&proj),
+                right: Some(transpose_last2(&q)),
+                basis_on_right: true,
+            }
+        } else {
+            FactoredTensor {
+                left: q,
+                right: Some(proj),
+                basis_on_right: false,
+            }
+        };
+    }
+
     let g_work = if g.dtype() == work_dt {
         g.clone()
     } else {
         g.cast(work_dt)
     };
     let g = &g_work;
-    let nd = shape.len();
-    let batch = &shape[..nd - 2];
-    let (m, n) = (shape[nd - 2], shape[nd - 1]);
-    let r = cfg.rank;
-    let basis_on_right = m > n;
 
     // Work on `mat` of shape `[...batch, small, large]` where `small <= large`.
     let mat = if basis_on_right {
@@ -407,7 +505,6 @@ pub(crate) fn factorize_grad_tensor_axes(
     } else {
         g.clone()
     };
-    let large = m.max(n);
 
     // Step 1: form range estimate Y: [...batch, small, r].
     let mut y = if let Some(q_prev) = warm_basis {
@@ -615,18 +712,39 @@ pub(crate) fn project_grad_tensor_axes(
         return factorize_grad_tensor_axes(g, cfg, None, sync_axes);
     };
     let work_dt = state_dtype(g.dtype());
-    let g_work = if g.dtype() == work_dt {
-        g.clone()
-    } else {
-        g.cast(work_dt)
-    };
-    let g = &g_work;
     let nd = shape.len();
     let (m, n) = (shape[nd - 2], shape[nd - 1]);
     let basis_on_right = m > n;
+    let stream_axis0 = nd >= 3 && g.numel() >= 67_108_864;
     if basis_on_right {
         // basis is Q^T: [...batch, r, n], left = G @ Q: [...batch, m, r]
-        let mut left = g.matmul(&transpose_last2(basis));
+        let mut left = if stream_axis0 {
+            let l_dim0 = shape[0];
+            let r_dim = basis.shape()[nd - 2];
+            let mut out_shape = shape.clone();
+            out_shape[nd - 1] = r_dim;
+            let init = Tensor::full(&out_shape, 0.0, work_dt);
+            let g_ref = g.clone();
+            let b_ref = basis.clone();
+            crate::transform::for_loop(l_dim0, init, move |idx, acc| {
+                let gl = g_ref.dynamic_slice(&idx, 1);
+                let gl_w = if gl.dtype() == work_dt {
+                    gl
+                } else {
+                    gl.cast(work_dt)
+                };
+                let bl = b_ref.dynamic_slice(&idx, 1);
+                let proj_l = gl_w.matmul(&transpose_last2(&bl));
+                acc.dynamic_update_slice_axis(&proj_l, 0, &idx)
+            })
+        } else {
+            let g_work = if g.dtype() == work_dt {
+                g.clone()
+            } else {
+                g.cast(work_dt)
+            };
+            g_work.matmul(&transpose_last2(basis))
+        };
         if !sync_axes.is_empty() {
             left = pmean_over_axes(&left, sync_axes);
         }
@@ -637,7 +755,33 @@ pub(crate) fn project_grad_tensor_axes(
         }
     } else {
         // basis is Q: [...batch, m, r], right = Q^T @ G: [...batch, r, n]
-        let mut right = transpose_last2(basis).matmul(g);
+        let mut right = if stream_axis0 {
+            let l_dim0 = shape[0];
+            let r_dim = basis.shape()[nd - 1];
+            let mut out_shape = shape.clone();
+            out_shape[nd - 2] = r_dim;
+            let init = Tensor::full(&out_shape, 0.0, work_dt);
+            let g_ref = g.clone();
+            let b_ref = basis.clone();
+            crate::transform::for_loop(l_dim0, init, move |idx, acc| {
+                let gl = g_ref.dynamic_slice(&idx, 1);
+                let gl_w = if gl.dtype() == work_dt {
+                    gl
+                } else {
+                    gl.cast(work_dt)
+                };
+                let bl = b_ref.dynamic_slice(&idx, 1);
+                let proj_l = transpose_last2(&bl).matmul(&gl_w);
+                acc.dynamic_update_slice_axis(&proj_l, 0, &idx)
+            })
+        } else {
+            let g_work = if g.dtype() == work_dt {
+                g.clone()
+            } else {
+                g.cast(work_dt)
+            };
+            transpose_last2(basis).matmul(&g_work)
+        };
         if !sync_axes.is_empty() {
             right = pmean_over_axes(&right, sync_axes);
         }
