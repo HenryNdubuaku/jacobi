@@ -88,7 +88,8 @@ pub mod prelude {
         ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, Layer, LayerNorm, Linear,
         LoraLinear, MoeDispatchConfig, MultiheadAttention, RmsNorm, RoPE, Sequential,
         chunked_cross_entropy, chunked_lm_head_loss, moe_swiglu_dispatch,
-        moe_swiglu_dispatch_all_to_all, moe_swiglu_dispatch_local,
+        moe_swiglu_dispatch_all_to_all, moe_swiglu_dispatch_all_to_all_fused_tn,
+        moe_swiglu_dispatch_local,
     };
     pub use crate::optim::{self, Adam, AdamW, EfficientAdamW, Ema, Muon, RMSprop, Sgd};
     pub use crate::rng::{

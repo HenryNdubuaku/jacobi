@@ -120,21 +120,21 @@ impl Gemma4Model {
         Self {
             embed_w: Tensor::spec(&[cfg.vocab_size, h], Dtype::BF16),
             ple_embed_w: Tensor::spec(&[cfg.vocab_size, l * cfg.ple_dim], w_dt),
-            ple_model_proj: Tensor::spec(&[h, l * cfg.ple_dim], w_dt),
+            ple_model_proj: Tensor::spec(&[l * cfg.ple_dim, h], w_dt),
             ple_proj_norm_g: Tensor::spec(&[cfg.ple_dim], Dtype::F32),
             final_norm_g: Tensor::spec(&[h], Dtype::F32),
             input_norm_g: Tensor::spec(&[l, h], Dtype::F32),
             q_norm_g: Tensor::spec(&[l, cfg.head_dim], Dtype::F32),
             k_norm_g: Tensor::spec(&[l, cfg.head_dim], Dtype::F32),
-            wqkv: Tensor::spec(&[l, h, qd + 2 * kvd], w_dt),
-            wo: Tensor::spec(&[l, qd, h], w_dt),
+            wqkv: Tensor::spec(&[l, qd + 2 * kvd, h], w_dt),
+            wo: Tensor::spec(&[l, h, qd], w_dt),
             post_attn_norm_g: Tensor::spec(&[l, h], Dtype::F32),
             pre_ff_norm_g: Tensor::spec(&[l, h], Dtype::F32),
-            w_gate_up: Tensor::spec(&[l, h, 2 * cfg.intermediate_size], w_dt),
-            w_down: Tensor::spec(&[l, cfg.intermediate_size, h], w_dt),
+            w_gate_up: Tensor::spec(&[l, 2 * cfg.intermediate_size, h], w_dt),
+            w_down: Tensor::spec(&[l, h, cfg.intermediate_size], w_dt),
             post_ff_norm_g: Tensor::spec(&[l, h], Dtype::F32),
-            ple_gate_w: Tensor::spec(&[l, h, cfg.ple_dim], w_dt),
-            ple_proj_w: Tensor::spec(&[l, cfg.ple_dim, h], w_dt),
+            ple_gate_w: Tensor::spec(&[l, cfg.ple_dim, h], w_dt),
+            ple_proj_w: Tensor::spec(&[l, h, cfg.ple_dim], w_dt),
             ple_post_norm_g: Tensor::spec(&[l, h], Dtype::F32),
         }
     }
@@ -156,27 +156,27 @@ impl Gemma4Model {
         Self {
             embed_w: (Tensor::randn(&[cfg.vocab_size, h]) * 0.02).to_bf16(),
             ple_embed_w: (Tensor::randn(&[cfg.vocab_size, l * cfg.ple_dim]) * 0.02).cast(w_dt),
-            ple_model_proj: (Tensor::randn(&[h, l * cfg.ple_dim]) * scale).cast(w_dt),
+            ple_model_proj: (Tensor::randn(&[l * cfg.ple_dim, h]) * scale).cast(w_dt),
             ple_proj_norm_g: Tensor::ones(&[cfg.ple_dim]),
             final_norm_g: Tensor::ones(&[h]),
             input_norm_g: Tensor::ones(&[l, h]),
             q_norm_g: Tensor::ones(&[l, cfg.head_dim]),
             k_norm_g: Tensor::ones(&[l, cfg.head_dim]),
-            wqkv: (Tensor::randn(&[l, h, qd + 2 * kvd]) * scale).cast(w_dt),
-            wo: (Tensor::randn(&[l, qd, h]) * (1.0 / (qd as f64).sqrt())).cast(w_dt),
+            wqkv: (Tensor::randn(&[l, qd + 2 * kvd, h]) * scale).cast(w_dt),
+            wo: (Tensor::randn(&[l, h, qd]) * (1.0 / (qd as f64).sqrt())).cast(w_dt),
             post_attn_norm_g: Tensor::ones(&[l, h]),
             pre_ff_norm_g: Tensor::ones(&[l, h]),
-            w_gate_up: (Tensor::randn(&[l, h, 2 * cfg.intermediate_size]) * scale).cast(w_dt),
-            w_down: (Tensor::randn(&[l, cfg.intermediate_size, h]) * mlp_scale).cast(w_dt),
+            w_gate_up: (Tensor::randn(&[l, 2 * cfg.intermediate_size, h]) * scale).cast(w_dt),
+            w_down: (Tensor::randn(&[l, h, cfg.intermediate_size]) * mlp_scale).cast(w_dt),
             post_ff_norm_g: Tensor::ones(&[l, h]),
-            ple_gate_w: (Tensor::randn(&[l, h, cfg.ple_dim]) * scale).cast(w_dt),
-            ple_proj_w: (Tensor::randn(&[l, cfg.ple_dim, h]) * ple_scale).cast(w_dt),
+            ple_gate_w: (Tensor::randn(&[l, cfg.ple_dim, h]) * scale).cast(w_dt),
+            ple_proj_w: (Tensor::randn(&[l, h, cfg.ple_dim]) * ple_scale).cast(w_dt),
             ple_post_norm_g: Tensor::ones(&[l, h]),
         }
     }
 
     fn lin(&self, _cfg: &Gemma4Config, inp: &Tensor, w: &Tensor) -> Tensor {
-        nn::quantized_matmul(inp, w)
+        nn::quantized_linear(inp, w)
     }
 
     fn run_layer(

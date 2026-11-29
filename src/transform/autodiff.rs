@@ -69,9 +69,14 @@ where
         let mut cot_args = Vec::with_capacity(out_bvals.len());
         let mut cot_tensors = Vec::with_capacity(out_bvals.len());
         for b in &out_bvals {
+            let cot_dt = if b.val.dtype.is_fp8_or_fp4() {
+                crate::ir::graph::Dtype::BF16
+            } else {
+                b.val.dtype
+            };
             let arg = tr
                 .graph
-                .emit(OpKind::IterArg, vec![], b.val.shape.clone(), b.val.dtype);
+                .emit(OpKind::IterArg, vec![], b.val.shape.clone(), cot_dt);
             cot_args.push(arg.id);
             cot_tensors.push(tr.wrap(BVal {
                 val: arg,

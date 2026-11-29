@@ -92,3 +92,44 @@ pub fn quantized_matmul(x: &Tensor, w: &Tensor) -> Tensor {
         x.matmul(&w.to_bf16())
     }
 }
+
+pub fn quantized_linear(x: &Tensor, w_out_in: &Tensor) -> Tensor {
+    let x_shape = x.shape();
+    let w_shape = w_out_in.shape();
+    if x_shape.len() < 2 || w_shape.len() != 2 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "quantized_linear expects x [..., K] and w [N, K], got x={x_shape:?}, w={w_shape:?}"
+        )));
+    }
+    let k = *x_shape.last().unwrap();
+    let n = w_shape[0];
+    let m: usize = x_shape[..x_shape.len() - 1].iter().product();
+    let x2 = if x_shape.len() == 2 {
+        x.clone()
+    } else {
+        x.reshape(&[m, k])
+    };
+    let w_dt = w_out_in.dtype();
+    let out2 = if !w_dt.is_fp8_or_fp4() {
+        crate::tensor::einsum("mk,nk->mn", &[&x2, w_out_in])
+    } else {
+        let native_dot = matches!(
+            crate::runtime::backend_name().ok().as_deref(),
+            Some("cuda" | "tpu")
+        );
+        if native_dot {
+            let lim = w_dt.max_finite();
+            let xq = x2.clamp(-lim, lim).cast(w_dt);
+            crate::tensor::einsum_in("mk,nk->mn", &[&xq, w_out_in], crate::ir::graph::Dtype::BF16)
+        } else {
+            crate::tensor::einsum("mk,nk->mn", &[&x2, &w_out_in.to_bf16()])
+        }
+    };
+    if x_shape.len() == 2 {
+        out2
+    } else {
+        let mut out_shape = x_shape[..x_shape.len() - 1].to_vec();
+        out_shape.push(n);
+        out2.reshape(&out_shape)
+    }
+}

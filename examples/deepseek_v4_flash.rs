@@ -118,8 +118,7 @@ struct DeepSeekV4Shard {
     shared_gate_up: Tensor,
     shared_down: Tensor,
     router_w: Tensor,
-    w_gate: Tensor,
-    w_up: Tensor,
+    w_gate_up: Tensor,
     w_down: Tensor,
 }
 
@@ -173,19 +172,18 @@ impl DeepSeekV4Shard {
             hc_pre_moe: Tensor::spec(&[l, cfg.hc_mult], Dtype::F32),
             hc_post_moe: Tensor::spec(&[l, cfg.hc_mult], Dtype::F32),
             attn_norm_g: Tensor::spec(&[l, h], Dtype::F32),
-            wq_a: Tensor::spec(&[l, h, cfg.q_lora_rank], exp_dt),
+            wq_a: Tensor::spec(&[l, cfg.q_lora_rank, h], exp_dt),
             q_norm_g: Tensor::spec(&[l, cfg.q_lora_rank], Dtype::F32),
-            wq_b: Tensor::spec(&[l, cfg.q_lora_rank, q_out], exp_dt),
-            wkv: Tensor::spec(&[l, h, 2 * kv_out], exp_dt),
-            wo_a: Tensor::spec(&[l, q_out, cfg.o_lora_rank], exp_dt),
-            wo_b: Tensor::spec(&[l, cfg.o_lora_rank, h], exp_dt),
+            wq_b: Tensor::spec(&[l, q_out, cfg.q_lora_rank], exp_dt),
+            wkv: Tensor::spec(&[l, 2 * kv_out, h], exp_dt),
+            wo_a: Tensor::spec(&[l, cfg.o_lora_rank, q_out], exp_dt),
+            wo_b: Tensor::spec(&[l, h, cfg.o_lora_rank], exp_dt),
             moe_norm_g: Tensor::spec(&[l, h], Dtype::F32),
-            shared_gate_up: Tensor::spec(&[l, h, 2 * cfg.moe_intermediate_size], exp_dt),
-            shared_down: Tensor::spec(&[l, cfg.moe_intermediate_size, h], exp_dt),
+            shared_gate_up: Tensor::spec(&[l, 2 * cfg.moe_intermediate_size, h], exp_dt),
+            shared_down: Tensor::spec(&[l, h, cfg.moe_intermediate_size], exp_dt),
             router_w: Tensor::spec(&[l, h, cfg.n_routed_experts], Dtype::BF16),
-            w_gate: Tensor::spec(&[l, e_local, h, cfg.moe_intermediate_size], exp_dt),
-            w_up: Tensor::spec(&[l, e_local, h, cfg.moe_intermediate_size], exp_dt),
-            w_down: Tensor::spec(&[l, e_local, cfg.moe_intermediate_size, h], exp_dt),
+            w_gate_up: Tensor::spec(&[l, e_local, 2 * cfg.moe_intermediate_size, h], exp_dt),
+            w_down: Tensor::spec(&[l, e_local, h, cfg.moe_intermediate_size], exp_dt),
         }
     }
 
@@ -219,27 +217,26 @@ impl DeepSeekV4Shard {
             hc_pre_moe: Tensor::zeros(&[l, cfg.hc_mult]),
             hc_post_moe: Tensor::zeros(&[l, cfg.hc_mult]),
             attn_norm_g: Tensor::ones(&[l, h]),
-            wq_a: (Tensor::randn(&[l, h, cfg.q_lora_rank]) * scale).cast(exp_dt),
+            wq_a: (Tensor::randn(&[l, cfg.q_lora_rank, h]) * scale).cast(exp_dt),
             q_norm_g: Tensor::ones(&[l, cfg.q_lora_rank]),
-            wq_b: (Tensor::randn(&[l, cfg.q_lora_rank, q_out])
+            wq_b: (Tensor::randn(&[l, q_out, cfg.q_lora_rank])
                 * (1.0 / (cfg.q_lora_rank as f64).sqrt()))
             .cast(exp_dt),
-            wkv: (Tensor::randn(&[l, h, 2 * kv_out]) * scale).cast(exp_dt),
-            wo_a: (Tensor::randn(&[l, q_out, cfg.o_lora_rank]) * (1.0 / (q_out as f64).sqrt()))
+            wkv: (Tensor::randn(&[l, 2 * kv_out, h]) * scale).cast(exp_dt),
+            wo_a: (Tensor::randn(&[l, cfg.o_lora_rank, q_out]) * (1.0 / (q_out as f64).sqrt()))
                 .cast(exp_dt),
-            wo_b: (Tensor::randn(&[l, cfg.o_lora_rank, h])
+            wo_b: (Tensor::randn(&[l, h, cfg.o_lora_rank])
                 * (1.0 / (cfg.o_lora_rank as f64).sqrt()))
             .cast(exp_dt),
             moe_norm_g: Tensor::ones(&[l, h]),
-            shared_gate_up: (Tensor::randn(&[l, h, 2 * cfg.moe_intermediate_size]) * scale)
+            shared_gate_up: (Tensor::randn(&[l, 2 * cfg.moe_intermediate_size, h]) * scale)
                 .cast(exp_dt),
-            shared_down: (Tensor::randn(&[l, cfg.moe_intermediate_size, h]) * moe_scale)
+            shared_down: (Tensor::randn(&[l, h, cfg.moe_intermediate_size]) * moe_scale)
                 .cast(exp_dt),
             router_w: (Tensor::randn(&[l, h, cfg.n_routed_experts]) * 0.02).to_bf16(),
-            w_gate: (Tensor::randn(&[l, e_local, h, cfg.moe_intermediate_size]) * scale)
+            w_gate_up: (Tensor::randn(&[l, e_local, 2 * cfg.moe_intermediate_size, h]) * scale)
                 .cast(exp_dt),
-            w_up: (Tensor::randn(&[l, e_local, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
-            w_down: (Tensor::randn(&[l, e_local, cfg.moe_intermediate_size, h]) * moe_scale)
+            w_down: (Tensor::randn(&[l, e_local, h, cfg.moe_intermediate_size]) * moe_scale)
                 .cast(exp_dt),
         }
     }
@@ -254,7 +251,7 @@ impl DeepSeekV4Shard {
     ) -> Tensor {
         let shape = streams.shape();
         let (b, t, h) = (shape[0], shape[1], shape[3]);
-        let lin = |inp: &Tensor, w: &Tensor| -> Tensor { nn::quantized_matmul(inp, w) };
+        let lin = |inp: &Tensor, w: &Tensor| -> Tensor { nn::quantized_linear(inp, w) };
 
         let hc_logits = self.hc_res_logits.dynamic_slice(layer_idx, 1).squeeze(0);
         let hc_mix = sinkhorn_doubly_stochastic(&hc_logits, cfg.hc_sinkhorn_iters, cfg.hc_eps);
@@ -327,17 +324,15 @@ impl DeepSeekV4Shard {
         let top_sum = top_vals.sum_axis(1).unsqueeze(1) + 1e-12;
         let r_weights = (&top_vals / &top_sum) * cfg.routed_scaling_factor;
 
-        let wg_l = self.w_gate.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wu_l = self.w_up.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wgu_l = self.w_gate_up.dynamic_slice(layer_idx, 1).squeeze(0);
         let wd_l = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0);
 
         let moe_cfg = MoeDispatchConfig::default().swiglu_clamp(cfg.swiglu_limit);
-        let routed_out = moe_swiglu_dispatch_all_to_all(
+        let routed_out = moe_swiglu_dispatch_all_to_all_fused_tn(
             &m_in,
             &top_idx,
             &r_weights,
-            &wg_l,
-            &wu_l,
+            &wgu_l,
             &wd_l,
             cfg.n_routed_experts,
             ep_size,

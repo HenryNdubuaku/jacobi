@@ -79,12 +79,25 @@ pub fn cudnn_fmha_custom_call(
     let fwd_cfg = format!(
         "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{{shared_cfg}, \"bmm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"3\"], \"lhs_batch_dimensions\": [\"0\", \"2\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": 0, \"max_seg_per_batch\": 1, \"is_paged_attention\": false}}}}"
     );
+    let bwd_ws_bytes: usize = std::env::var("JACOBI_CUDNN_FMHA_BWD_WS_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(0);
+    let bwd_shared_cfg = if bwd_ws_bytes > 0 {
+        format!(
+            "\"algorithm\": {{\"algo_id\": \"0\", \"math_type\": \"TENSOR_OP_MATH\", \"tuning_knobs\": {{\"17\": \"1\", \"24\": \"0\"}}, \"is_cudnn_frontend\": true, \"workspace_size\": \"{bwd_ws_bytes}\"}}, \"fmha_scale\": {scale:?}, \"intermediate_tensor_shape\": {{\"element_type\": \"{elem}\", \"dimensions\": [\"{b}\", \"{h_q}\", \"{s_q}\", \"{s_kv}\"], \"tuple_shapes\": [], \"layout\": {{\"dim_level_types\": [], \"dim_unique\": [], \"dim_ordered\": [], \"minor_to_major\": [\"3\", \"2\", \"1\", \"0\"], \"tiles\": [], \"element_size_in_bits\": \"0\", \"memory_space\": \"0\", \"index_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"pointer_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"dynamic_shape_metadata_prefix_bytes\": \"0\"}}, \"is_dynamic_dimension\": [false, false, false, false]}}, \"is_flash_attention\": true, \"mask_type\": \"{mask_type}\""
+        )
+    } else {
+        shared_cfg.clone()
+    };
     let bwd_cfg = format!(
-        "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{{shared_cfg}, \"bmm1_grad_gemm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"2\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm1_grad_gemm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_grad_gemm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"2\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_grad_gemm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"3\"], \"lhs_batch_dimensions\": [\"0\", \"2\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": 0, \"max_seg_per_batch\": 1, \"is_paged_attention\": false}}}}"
+        "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{{bwd_shared_cfg}, \"bmm1_grad_gemm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"2\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm1_grad_gemm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_grad_gemm1_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"2\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"bmm2_grad_gemm2_dot_dimension_numbers\": {{\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"3\"], \"lhs_batch_dimensions\": [\"0\", \"2\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": 0, \"max_seg_per_batch\": 1, \"is_paged_attention\": false}}}}"
     );
 
     let use_cudnn_bwd =
         d <= 128 || std::env::var("JACOBI_CUDNN_FMHA_BWD_256").ok().as_deref() == Some("1");
+    let use_cudnn_stats_bwd = std::env::var("JACOBI_CUDNN_STATS_BWD").ok().as_deref() != Some("0");
 
     crate::transform::custom_vjp(
         &(q.clone(), k.clone(), v.clone()),
@@ -125,7 +138,7 @@ pub fn cudnn_fmha_custom_call(
                 let dq_shape = [b, h_q, s_q, d];
                 let dk_shape = [b, h_kv, s_kv, d];
                 let dv_shape = [b, h_kv, s_kv, d];
-                let scratch_shape = [0usize];
+                let scratch_shape = [bwd_ws_bytes];
                 let bwd_outs = crate::ffi::custom_call_with_layouts(
                     "__cudnn$fmhaSoftmaxBackward",
                     &[&q_saved, &k_saved, &v_saved, &stats, &dout_bshd, &out_bshd],
@@ -160,17 +173,28 @@ pub fn cudnn_fmha_custom_call(
                 );
             }
 
-            tiled_flash_attention_bwd(&q_saved, &k_saved, &v_saved, &out, &dout_dt, causal, scale)
+            tiled_flash_attention_bwd(
+                &q_saved,
+                &k_saved,
+                &v_saved,
+                &out,
+                &dout_dt,
+                use_cudnn_stats_bwd.then_some(&stats),
+                causal,
+                scale,
+            )
         },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn tiled_flash_attention_bwd(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     out: &Tensor,
     dout: &Tensor,
+    lse: Option<&Tensor>,
     causal: bool,
     scale: f64,
 ) -> (Tensor, Tensor, Tensor) {
@@ -185,8 +209,15 @@ pub(crate) fn tiled_flash_attention_bwd(
     let d_row = (dout.to_f32() * out.to_f32())
         .sum_axis(3)
         .reshape(&[b, h_kv, group, s_q, 1]);
+    let lse_g = lse.map(|t| t.to_f32().reshape(&[b, h_kv, group, s_q, 1]));
 
     const Q_TILE: usize = 512;
+    let use_fp8_bwd = dt == crate::ir::graph::Dtype::BF16
+        && std::env::var("JACOBI_FMHA_BWD_FP8").ok().as_deref() == Some("1")
+        && matches!(
+            crate::runtime::backend_name().ok().as_deref(),
+            Some("cuda" | "tpu")
+        );
     if causal && s_q == s_kv && s_q >= 2 * Q_TILE && s_q % Q_TILE == 0 {
         let q_g = q.reshape(&[b, h_kv, group, s_q, d]);
         let dout_g = dout.reshape(&[b, h_kv, group, s_q, d_v]);
@@ -195,64 +226,188 @@ pub(crate) fn tiled_flash_attention_bwd(
         let mut dk_blocks: Vec<Option<Tensor>> = vec![None; n_tiles];
         let mut dv_blocks: Vec<Option<Tensor>> = vec![None; n_tiles];
         let gq = group * Q_TILE;
+
+        let quant_e4m3 = |t: &Tensor| -> (Tensor, Tensor) {
+            let f = t.to_f32();
+            let amax = f.abs().max().max_scalar(1e-12);
+            let qmax = crate::ir::graph::Dtype::F8E4M3FN.max_finite();
+            let sc = &Tensor::scalar(qmax) / &amax;
+            let inv = &amax / qmax;
+            let qv = (&f * &sc)
+                .clamp(-qmax, qmax)
+                .cast(crate::ir::graph::Dtype::F8E4M3FN);
+            (qv, inv)
+        };
+        let quant_e5m2 = |t: &Tensor| -> (Tensor, Tensor) {
+            let amax = t.abs().max().max_scalar(1e-12);
+            let qmax = crate::ir::graph::Dtype::F8E5M2.max_finite();
+            let sc = &Tensor::scalar(qmax) / &amax;
+            let inv = &amax / qmax;
+            let qv = (t * &sc)
+                .clamp(-qmax, qmax)
+                .cast(crate::ir::graph::Dtype::F8E5M2);
+            (qv, inv)
+        };
+
+        let fp8_cached = if use_fp8_bwd {
+            let (qq, iq) = quant_e4m3(&q_g);
+            let (kq, ik) = quant_e4m3(k);
+            let (vq, iv) = quant_e4m3(v);
+            let (doq, ido) = quant_e4m3(&dout_g);
+            Some((qq, iq, kq, ik, vq, iv, doq, ido))
+        } else {
+            None
+        };
+
         for t in 0..n_tiles {
             let q_start = t * Q_TILE;
             let k_end = (t + 1) * Q_TILE;
-            let qt = q_g.slice_axis(3, q_start, k_end).reshape(&[b, h_kv, gq, d]);
-            let dot = dout_g
-                .slice_axis(3, q_start, k_end)
-                .reshape(&[b, h_kv, gq, d_v]);
             let dt_row = d_row.slice_axis(3, q_start, k_end);
-            let kt = k.slice_axis(2, 0, k_end);
-            let vt = v.slice_axis(2, 0, k_end);
 
-            let kt_t = kt.permute(&[0, 1, 3, 2]);
-            let sc_raw = if dt.is_low_precision() {
-                qt.matmul_in(&kt_t, dt).to_f32() * scale
-            } else {
-                qt.matmul(&kt_t) * scale
-            };
-            let mut sc = sc_raw.reshape(&[b, h_kv, group, Q_TILE, k_end]);
-            let q_pos =
-                Tensor::arange(q_start as f64, k_end as f64, 1.0).reshape(&[1, 1, 1, Q_TILE, 1]);
-            let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
-            sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
-            let p = sc.softmax();
+            let (dq_t, dk_t, dv_t) = if let Some((
+                ref qq_all,
+                ref iq,
+                ref kq_all,
+                ref ik,
+                ref vq_all,
+                ref iv,
+                ref doq_all,
+                ref ido,
+            )) = fp8_cached
+            {
+                let qt_q = qq_all
+                    .slice_axis(3, q_start, k_end)
+                    .reshape(&[b, h_kv, gq, d]);
+                let dot_q = doq_all
+                    .slice_axis(3, q_start, k_end)
+                    .reshape(&[b, h_kv, gq, d_v]);
+                let kt_q = kq_all.slice_axis(2, 0, k_end);
+                let vt_q = vq_all.slice_axis(2, 0, k_end);
 
-            let p_flat = if dt.is_low_precision() {
-                p.to_dtype(dt).reshape(&[b, h_kv, gq, k_end])
-            } else {
-                p.reshape(&[b, h_kv, gq, k_end])
-            };
-            let dv_t = if dt.is_low_precision() {
-                p_flat.permute(&[0, 1, 3, 2]).matmul_in(&dot, dt)
-            } else {
-                p_flat.permute(&[0, 1, 3, 2]).matmul(&dot)
-            };
+                let sc_raw = crate::tensor::einsum_in(
+                    "bhgd,bhkd->bhgk",
+                    &[&qt_q, &kt_q],
+                    crate::ir::graph::Dtype::BF16,
+                )
+                .to_f32()
+                    * (&(iq * ik) * scale);
+                let mut sc = sc_raw.reshape(&[b, h_kv, group, Q_TILE, k_end]);
+                let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
+                    .reshape(&[1, 1, 1, Q_TILE, 1]);
+                let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
+                sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
+                let p = if let Some(ref lg) = lse_g {
+                    let lse_t = lg.slice_axis(3, q_start, k_end);
+                    (sc - &lse_t).exp()
+                } else {
+                    sc.softmax()
+                };
 
-            let vt_t = vt.permute(&[0, 1, 3, 2]);
-            let dp = if dt.is_low_precision() {
-                dot.matmul_in(&vt_t, dt).to_f32()
+                let p_qmax = crate::ir::graph::Dtype::F8E4M3FN.max_finite();
+                let p_q_t = (&p * p_qmax)
+                    .clamp(0.0, p_qmax)
+                    .cast(crate::ir::graph::Dtype::F8E4M3FN)
+                    .reshape(&[b, h_kv, gq, k_end])
+                    .permute(&[0, 1, 3, 2]);
+                let dot_q_t = dot_q.permute(&[0, 1, 3, 2]);
+                let dv_raw = crate::tensor::einsum_in(
+                    "bhkg,bhdg->bhkd",
+                    &[&p_q_t, &dot_q_t],
+                    crate::ir::graph::Dtype::BF16,
+                );
+                let dv_t = dv_raw * (ido / p_qmax).cast(dt);
+
+                let dp = crate::tensor::einsum_in(
+                    "bhgd,bhkd->bhgk",
+                    &[&dot_q, &vt_q],
+                    crate::ir::graph::Dtype::BF16,
+                )
+                .to_f32()
+                    * (ido * iv);
+                let dp = dp.reshape(&[b, h_kv, group, Q_TILE, k_end]);
+                let ds_f32 = &p * &(dp - &dt_row) * scale;
+                let (ds_q_5, ids) = quant_e5m2(&ds_f32);
+                let ds_q = ds_q_5.reshape(&[b, h_kv, gq, k_end]);
+
+                let kt_q_t = kt_q.permute(&[0, 1, 3, 2]);
+                let dq_raw = crate::tensor::einsum_in(
+                    "bhgk,bhdk->bhgd",
+                    &[&ds_q, &kt_q_t],
+                    crate::ir::graph::Dtype::BF16,
+                );
+                let dq_t = (dq_raw * (&ids * ik).cast(dt)).reshape(&[b, h_kv, group, Q_TILE, d]);
+
+                let ds_q_t = ds_q.permute(&[0, 1, 3, 2]);
+                let qt_q_t = qt_q.permute(&[0, 1, 3, 2]);
+                let dk_raw = crate::tensor::einsum_in(
+                    "bhkg,bhdg->bhkd",
+                    &[&ds_q_t, &qt_q_t],
+                    crate::ir::graph::Dtype::BF16,
+                );
+                let dk_t = dk_raw * (&ids * iq).cast(dt);
+                (dq_t, dk_t, dv_t)
             } else {
-                dot.matmul(&vt_t)
-            }
-            .reshape(&[b, h_kv, group, Q_TILE, k_end]);
-            let ds_f32 = &p * &(dp - &dt_row) * scale;
-            let ds_flat = if dt.is_low_precision() {
-                ds_f32.to_dtype(dt).reshape(&[b, h_kv, gq, k_end])
-            } else {
-                ds_f32.reshape(&[b, h_kv, gq, k_end])
-            };
-            let dq_t = if dt.is_low_precision() {
-                ds_flat.matmul_in(&kt, dt)
-            } else {
-                ds_flat.matmul(&kt)
-            }
-            .reshape(&[b, h_kv, group, Q_TILE, d]);
-            let dk_t = if dt.is_low_precision() {
-                ds_flat.permute(&[0, 1, 3, 2]).matmul_in(&qt, dt)
-            } else {
-                ds_flat.permute(&[0, 1, 3, 2]).matmul(&qt)
+                let qt = q_g.slice_axis(3, q_start, k_end).reshape(&[b, h_kv, gq, d]);
+                let dot = dout_g
+                    .slice_axis(3, q_start, k_end)
+                    .reshape(&[b, h_kv, gq, d_v]);
+                let kt = k.slice_axis(2, 0, k_end);
+                let vt = v.slice_axis(2, 0, k_end);
+
+                let kt_t = kt.permute(&[0, 1, 3, 2]);
+                let sc_raw = if dt.is_low_precision() {
+                    qt.matmul_in(&kt_t, dt).to_f32() * scale
+                } else {
+                    qt.matmul(&kt_t) * scale
+                };
+                let mut sc = sc_raw.reshape(&[b, h_kv, group, Q_TILE, k_end]);
+                let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
+                    .reshape(&[1, 1, 1, Q_TILE, 1]);
+                let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
+                sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
+                let p = if let Some(ref lg) = lse_g {
+                    let lse_t = lg.slice_axis(3, q_start, k_end);
+                    (sc - &lse_t).exp()
+                } else {
+                    sc.softmax()
+                };
+
+                let p_flat = if dt.is_low_precision() {
+                    p.to_dtype(dt).reshape(&[b, h_kv, gq, k_end])
+                } else {
+                    p.reshape(&[b, h_kv, gq, k_end])
+                };
+                let dv_t = if dt.is_low_precision() {
+                    p_flat.permute(&[0, 1, 3, 2]).matmul_in(&dot, dt)
+                } else {
+                    p_flat.permute(&[0, 1, 3, 2]).matmul(&dot)
+                };
+
+                let vt_t = vt.permute(&[0, 1, 3, 2]);
+                let dp = if dt.is_low_precision() {
+                    dot.matmul_in(&vt_t, dt).to_f32()
+                } else {
+                    dot.matmul(&vt_t)
+                }
+                .reshape(&[b, h_kv, group, Q_TILE, k_end]);
+                let ds_f32 = &p * &(dp - &dt_row) * scale;
+                let ds_flat = if dt.is_low_precision() {
+                    ds_f32.to_dtype(dt).reshape(&[b, h_kv, gq, k_end])
+                } else {
+                    ds_f32.reshape(&[b, h_kv, gq, k_end])
+                };
+                let dq_t = if dt.is_low_precision() {
+                    ds_flat.matmul_in(&kt, dt)
+                } else {
+                    ds_flat.matmul(&kt)
+                }
+                .reshape(&[b, h_kv, group, Q_TILE, d]);
+                let dk_t = if dt.is_low_precision() {
+                    ds_flat.permute(&[0, 1, 3, 2]).matmul_in(&qt, dt)
+                } else {
+                    ds_flat.permute(&[0, 1, 3, 2]).matmul(&qt)
+                };
+                (dq_t, dk_t, dv_t)
             };
 
             dq_blocks.push(dq_t);
@@ -392,6 +547,7 @@ pub fn flash_attention(
                 let n_tiles = s_q / Q_TILE;
                 let gq = group * Q_TILE;
                 let mut tiles = Vec::with_capacity(n_tiles);
+                let mut lse_tiles = Vec::with_capacity(n_tiles);
                 for t in 0..n_tiles {
                     let q_start = t * Q_TILE;
                     let k_end = (t + 1) * Q_TILE;
@@ -410,7 +566,11 @@ pub fn flash_attention(
                     let k_pos =
                         Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
                     sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
-                    let probs = sc.softmax();
+                    let sc_max = sc.max_axis(4).unsqueeze(4);
+                    let ex = (&sc - &sc_max).exp();
+                    let ex_sum = ex.sum_axis(4).unsqueeze(4);
+                    let lse_t = &sc_max + &ex_sum.log();
+                    let probs = &ex / &ex_sum;
                     let p_flat = if orig_dtype.is_low_precision() {
                         probs.to_dtype(orig_dtype).reshape(&[b, h_kv, gq, k_end])
                     } else {
@@ -423,14 +583,26 @@ pub fn flash_attention(
                     }
                     .reshape(&[b, h_kv, group, Q_TILE, d_v]);
                     tiles.push(out_t);
+                    lse_tiles.push(lse_t.squeeze(4));
                 }
                 let tile_refs: Vec<&Tensor> = tiles.iter().collect();
+                let lse_refs: Vec<&Tensor> = lse_tiles.iter().collect();
                 let out = Tensor::concat(&tile_refs, 3).reshape(&[b, h_q, s_q, d_v]);
-                (out.clone(), (q_in, k_in, v_in, out))
+                let lse = Tensor::concat(&lse_refs, 3).reshape(&[b, h_q, s_q]);
+                (out.clone(), (q_in, k_in, v_in, out, lse))
             },
-            move |(q_s, k_s, v_s, out_s), dout| {
+            move |(q_s, k_s, v_s, out_s, lse_s), dout| {
                 let dout_dt = dout.cast(orig_dtype);
-                tiled_flash_attention_bwd(&q_s, &k_s, &v_s, &out_s, &dout_dt, true, scale_val)
+                tiled_flash_attention_bwd(
+                    &q_s,
+                    &k_s,
+                    &v_s,
+                    &out_s,
+                    &dout_dt,
+                    Some(&lse_s),
+                    true,
+                    scale_val,
+                )
             },
         );
     }
@@ -579,7 +751,7 @@ mod fmha_tests {
                     (out.clone(), (qi, ki, vi, out))
                 },
                 move |(qs, ks, vs, out), dout| {
-                    tiled_flash_attention_bwd(&qs, &ks, &vs, &out, &dout, true, scale)
+                    tiled_flash_attention_bwd(&qs, &ks, &vs, &out, &dout, None, true, scale)
                 },
             );
             (&y * &y).mean()

@@ -26,7 +26,9 @@ pub use layers::{
 };
 pub use moe::{
     MoeDispatchConfig, moe_swiglu_dispatch, moe_swiglu_dispatch_all_to_all,
-    moe_swiglu_dispatch_local,
+    moe_swiglu_dispatch_all_to_all_fused_tn, moe_swiglu_dispatch_local,
 };
-pub use quant::{fp4_linear, fp4_matmul, fp8_linear, fp8_matmul, quantized_matmul};
+pub use quant::{
+    fp4_linear, fp4_matmul, fp8_linear, fp8_matmul, quantized_linear, quantized_matmul,
+};
 pub use sequential::{Layer, Sequential};

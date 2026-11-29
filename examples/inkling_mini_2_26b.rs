@@ -114,8 +114,7 @@ struct InklingShard {
     router_w: Tensor,
     router_b: Tensor,
 
-    w_gate: Tensor,
-    w_up: Tensor,
+    w_gate_up: Tensor,
     w_down: Tensor,
 
     loop_gate_down: Tensor,
@@ -176,15 +175,14 @@ impl InklingShard {
             lm_head_w: Tensor::spec(&[h, cfg.vocab_size], Dtype::BF16),
             final_norm_g: Tensor::spec(&[h], Dtype::F32),
             attn_norm_g: Tensor::spec(&[l, h], Dtype::F32),
-            wqkv: Tensor::spec(&[l, h, qd + 2 * kvd], w_dt),
-            wo: Tensor::spec(&[l, qd, h], w_dt),
+            wqkv: Tensor::spec(&[l, qd + 2 * kvd, h], w_dt),
+            wo: Tensor::spec(&[l, h, qd], w_dt),
             sconv_w: Tensor::spec(&[l, cfg.sconv_kernel_size, h], Dtype::BF16),
             mlp_norm_g: Tensor::spec(&[l, h], Dtype::F32),
             router_w: Tensor::spec(&[l, h, cfg.n_routed_experts], Dtype::F32),
             router_b: Tensor::spec(&[l, cfg.n_routed_experts], Dtype::F32),
-            w_gate: Tensor::spec(&[l, e_local, h, cfg.intermediate_size], w_dt),
-            w_up: Tensor::spec(&[l, e_local, h, cfg.intermediate_size], w_dt),
-            w_down: Tensor::spec(&[l, e_local, cfg.intermediate_size, h], w_dt),
+            w_gate_up: Tensor::spec(&[l, e_local, 2 * cfg.intermediate_size, h], w_dt),
+            w_down: Tensor::spec(&[l, e_local, h, cfg.intermediate_size], w_dt),
             loop_gate_down: Tensor::spec(&[cfg.num_passes, h, cfg.gate_rank], Dtype::BF16),
             loop_gate_up: Tensor::spec(&[cfg.num_passes, cfg.gate_rank, h], Dtype::BF16),
         }
@@ -209,17 +207,17 @@ impl InklingShard {
             lm_head_w: (Tensor::randn(&[h, cfg.vocab_size]) * 0.02).to_bf16(),
             final_norm_g: Tensor::ones(&[h]),
             attn_norm_g: Tensor::ones(&[l, h]),
-            wqkv: (Tensor::randn(&[l, h, qd + 2 * kvd]) * scale).cast(w_dt),
-            wo: (Tensor::randn(&[l, qd, h]) * scale).cast(w_dt),
+            wqkv: (Tensor::randn(&[l, qd + 2 * kvd, h]) * scale).cast(w_dt),
+            wo: (Tensor::randn(&[l, h, qd]) * scale).cast(w_dt),
             sconv_w: (Tensor::ones(&[l, cfg.sconv_kernel_size, h])
                 * (1.0 / cfg.sconv_kernel_size as f64))
                 .to_bf16(),
             mlp_norm_g: Tensor::ones(&[l, h]),
             router_w: Tensor::randn(&[l, h, cfg.n_routed_experts]) * 0.02,
             router_b: Tensor::zeros(&[l, cfg.n_routed_experts]),
-            w_gate: (Tensor::randn(&[l, e_local, h, cfg.intermediate_size]) * scale).cast(w_dt),
-            w_up: (Tensor::randn(&[l, e_local, h, cfg.intermediate_size]) * scale).cast(w_dt),
-            w_down: (Tensor::randn(&[l, e_local, cfg.intermediate_size, h]) * moe_scale).cast(w_dt),
+            w_gate_up: (Tensor::randn(&[l, e_local, 2 * cfg.intermediate_size, h]) * scale)
+                .cast(w_dt),
+            w_down: (Tensor::randn(&[l, e_local, h, cfg.intermediate_size]) * moe_scale).cast(w_dt),
             loop_gate_down: (Tensor::randn(&[cfg.num_passes, h, cfg.gate_rank]) * 0.02).to_bf16(),
             loop_gate_up: (Tensor::randn(&[cfg.num_passes, cfg.gate_rank, h]) * 0.02).to_bf16(),
         }
@@ -244,7 +242,7 @@ impl InklingShard {
         let h_norm = rms_norm(x, &an_g, cfg.rms_norm_eps);
         let h_conv = causal_short_conv(&h_norm, &sc, cfg.sconv_kernel_size);
         let h_flat = h_conv.reshape(&[b * t, h]);
-        let lin = |inp: &Tensor, w: &Tensor| -> Tensor { nn::quantized_matmul(inp, w) };
+        let lin = |inp: &Tensor, w: &Tensor| -> Tensor { nn::quantized_linear(inp, w) };
         let qd = cfg.num_attention_heads * cfg.head_dim;
         let kvd = cfg.num_key_value_heads * cfg.head_dim;
         let qkv = lin(&h_flat, &wqkv);
@@ -275,8 +273,7 @@ impl InklingShard {
         let mn_g = self.mlp_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let rw = self.router_w.dynamic_slice(layer_idx, 1).squeeze(0);
         let rb = self.router_b.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wg = self.w_gate.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wu = self.w_up.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wgu = self.w_gate_up.dynamic_slice(layer_idx, 1).squeeze(0);
         let wd = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0);
 
         let m_in = rms_norm(&x, &mn_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
@@ -286,12 +283,11 @@ impl InklingShard {
 
         let moe_cfg =
             MoeDispatchConfig::default().softcap(cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
-        let moe_out = moe_swiglu_dispatch_all_to_all(
+        let moe_out = moe_swiglu_dispatch_all_to_all_fused_tn(
             &m_in,
             &top_idx,
             &r_weights,
-            &wg,
-            &wu,
+            &wgu,
             &wd,
             cfg.n_routed_experts,
             ep_size,
