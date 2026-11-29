@@ -81,16 +81,13 @@ let step = jit(move |(mut m, mut o): (Mlp, AdamW<Mlp>)| {
 | **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
 | **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
 
-Large-scale 4K-context FP8 LLM forward and training throughput across single-GPU, 8x H200 Expert Parallel, and 16x H200 Data + Expert Parallel clusters.
+Large-scale 4K-context FP8 LLM forward and training benchmarks (`Causal / PaLM` BF16 MFU, estimated 1T-token training cost at `$5.00/GPU-hr` B200 and `$3.50/GPU-hr` H200).
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput | Jacobi BF16 MFU (Causal / PaLM) | Est. Cost / 1T (Jacobi) | Est. Cost / 1T (DeepSpeed) | Est. Cost / 1T (Megatron-Core) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s | N/A | N/A | N/A | N/A |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 174 GB | 36,674 tok/s | 48.5% / 52.0% | $37.9k | $49.2k (~40% MFU) | $39.3k (~50% MFU) |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 319,291 tok/s | N/A | N/A | N/A | N/A |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,004 GB | 100,217 tok/s | 38.4% / 43.0% | $77.6k | $123.6k (~27% MFU) | $83.5k (~40% MFU) |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080 GB | 215,072 tok/s | N/A | N/A | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 96 | 2,241 GB | 54,673 tok/s | 36.0% / 47.9% | $284.5k | $592.9k (~23% MFU) | $378.8k (~36% MFU) |
+| Model (Hardware & Parallelism) | Fwd / Train Throughput | Peak RAM (Fwd / Train) | BF16 MFU (Causal / PaLM) | Jacobi / 1T | DeepSpeed / 1T | Megatron / 1T |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Gemma-4-E4B (7.4B)**<br>1x B200 180GB · Single GPU · B=16/8 | 161,131 / **36,674 tok/s** | 76 / 174 GB | **48.5% / 52.0%** | **$37.9k** | $49.2k (~40%) | $39.3k (~50%) |
+| **Inkling-2-Mini (26B)**<br>8x H200 141GB · EP=8 · B=192 | 319,291 / **100,217 tok/s** | 210 / 1,004 GB | **38.4% / 43.0%** | **$77.6k** | $123.6k (~27%) | $83.5k (~40%) |
+| **DeepSeek-V4-Flash (283B)**<br>16x H200 141GB · DP=2xEP=8 · B=64/96 | 215,072 / **54,673 tok/s** | 1,080 / 2,241 GB | **36.0% / 47.9%** | **$284.5k** | $592.9k (~23%) | $378.8k (~36%) |
 
 [Full hardware benchmarks and MFU analysis &rarr;](examples/benchmark.md)
 
