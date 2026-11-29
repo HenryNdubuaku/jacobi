@@ -5,7 +5,7 @@ use jacobi_macros::module;
 use crate::module::{Module, leaves, module_map, module_zip_map, named_leaves, unflatten};
 use crate::tensor::Tensor;
 use crate::transform::{
-    EfficientGrad, EfficientGradConfig, value_and_efficient_grad_warm,
+    CloneViaLeaves, EfficientGrad, EfficientGradConfig, value_and_efficient_grad_warm,
 };
 
 /// PyTorch-style SGD optimizer with optional momentum and weight decay.
@@ -100,11 +100,34 @@ pub struct Adam<M> {
 
 impl<M: Module> Adam<M> {
     pub fn new(model: &M, lr: f64) -> Self {
+        let state_zeros = module_map(model, |t| {
+            let dt = crate::transform::state_dtype(t.dtype());
+            Tensor::zeros(&t.shape()).to_dtype(dt)
+        });
         Self {
-            m: model.zeros_like(),
-            v: model.zeros_like(),
+            m: state_zeros.clone_via_leaves(),
+            v: state_zeros,
             step: Tensor::scalar(0.0),
             lr: Tensor::scalar(lr as f32),
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            decay_mask: None,
+        }
+    }
+
+    /// Zero-allocation shape/dtype specification matching [`Adam::new`] for AOT `compile_for`.
+    pub fn spec_for(model_spec: &M) -> Self {
+        let state_spec = module_map(model_spec, |t| {
+            let dt = crate::transform::state_dtype(t.dtype());
+            Tensor::spec(&t.shape(), dt)
+        });
+        Self {
+            m: state_spec.clone_via_leaves(),
+            v: state_spec,
+            step: Tensor::spec(&[], crate::ir::graph::Dtype::F32),
+            lr: Tensor::spec(&[], crate::ir::graph::Dtype::F32),
             beta1: 0.9,
             beta2: 0.999,
             eps: 1e-8,
@@ -158,10 +181,15 @@ impl<M: Module> Adam<M> {
         let next_step = &self.step + 1.0;
         let b1 = self.beta1;
         let b2 = self.beta2;
-        let next_m = module_zip_map(&self.m, grads, |m, g| m * b1 + g * (1.0 - b1))
-            .expect("adam m/grads structure match");
-        let next_v = module_zip_map(&self.v, grads, |v, g| v * b2 + (g * g) * (1.0 - b2))
-            .expect("adam v/grads structure match");
+        let next_m = module_zip_map(&self.m, grads, |m, g| {
+            (m.to_f32() * b1 + g.to_f32() * (1.0 - b1)).cast(m.dtype())
+        })
+        .expect("adam m/grads structure match");
+        let next_v = module_zip_map(&self.v, grads, |v, g| {
+            let gf = g.to_f32();
+            (v.to_f32() * b2 + (&gf * &gf) * (1.0 - b2)).cast(v.dtype())
+        })
+        .expect("adam v/grads structure match");
         let bc1 = 1.0 - Tensor::constant(b1, self.step.dtype()).pow(&next_step);
         let bc2 = 1.0 - Tensor::constant(b2, self.step.dtype()).pow(&next_step);
 
@@ -174,15 +202,23 @@ impl<M: Module> Adam<M> {
             .zip(&v_leaves)
             .enumerate()
             .map(|(i, ((p, mi), vi))| {
-                let mh = mi / &bc1;
-                let vh = vi / &bc2;
+                let p_dt = p.dtype();
+                let mh = mi.to_f32() / &bc1;
+                let vh = vi.to_f32() / &bc2;
                 let upd = mh / (vh.sqrt() + self.eps);
                 let apply_wd =
                     self.weight_decay != 0.0 && self.decay_mask.as_ref().is_none_or(|mask| mask[i]);
-                if apply_wd {
-                    p - (upd + p * self.weight_decay) * &self.lr
+                let p32 = p.to_f32();
+                let next_p32 = if apply_wd {
+                    &p32 - (upd + &p32 * self.weight_decay) * &self.lr
                 } else {
-                    p - upd * &self.lr
+                    &p32 - upd * &self.lr
+                };
+                if p_dt.is_fp8_or_fp4() {
+                    let lim = p_dt.max_finite();
+                    next_p32.clamp(-lim, lim).cast(p_dt)
+                } else {
+                    next_p32.cast(p_dt)
                 }
             })
             .collect();
@@ -685,6 +721,13 @@ impl<M: Module> AdamW<M> {
     pub fn new(model: &M, lr: f64) -> Self {
         Self {
             inner: Adam::new(model, lr).weight_decay(0.01),
+        }
+    }
+
+    /// Zero-allocation shape/dtype specification matching [`AdamW::new`] for AOT `compile_for`.
+    pub fn spec_for(model_spec: &M) -> Self {
+        Self {
+            inner: Adam::spec_for(model_spec).weight_decay(0.01),
         }
     }
 

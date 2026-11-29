@@ -470,6 +470,7 @@ fn main() -> Result<()> {
     let small = args.iter().any(|a| a == "--small");
     let use_fp8 = args.iter().any(|a| a == "--fp8");
     let do_train = small || args.iter().any(|a| a == "--train");
+    let do_adamw = args.iter().any(|a| a == "--adamw");
     let do_efficient_train = args.iter().any(|a| a == "--efficient-train");
     let skip_fwd = args.iter().any(|a| a == "--skip-fwd");
     let eff_rank: usize = args
@@ -603,6 +604,40 @@ fn main() -> Result<()> {
         None
     };
 
+    let adamw_step = if do_adamw {
+        let cfg_tr = cfg.clone();
+        let f = shard_map(
+            mesh.clone(),
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |(mut shard, mut opt, ids): (InklingShard, AdamW<InklingShard>, Tensor)| {
+                let (loss, grads) = value_and_grad(
+                    |p: InklingShard| {
+                        let logits = p.forward(&cfg_tr, ep_size, &ids).to_f32();
+                        (&logits * &logits).mean()
+                    },
+                    &shard,
+                );
+                opt.step(&mut shard, &grads);
+                (shard, opt, loss)
+            },
+        );
+        let t_aot = Instant::now();
+        let opt_spec = AdamW::spec_for(&spec_shard);
+        let _ = f.compile_for(&(
+            spec_shard.clone(),
+            opt_spec,
+            Tensor::spec(&[batch, seq_len], Dtype::I32),
+        ))?;
+        println!(
+            "  AOT compiled full AdamW train step in {:.2}s (zero HBM used)",
+            t_aot.elapsed().as_secs_f64()
+        );
+        Some(f)
+    } else {
+        None
+    };
+
     let eff_train_step = if do_efficient_train {
         let cfg_tr = cfg.clone();
         let f = shard_map(
@@ -703,7 +738,7 @@ fn main() -> Result<()> {
     // 4. Verify & benchmark distributed training step (forward + backward + SGD)
     if let Some(train_step) = train_step {
         let t_warm = Instant::now();
-        let mut cur_shards = if eff_train_step.is_none() {
+        let mut cur_shards = if eff_train_step.is_none() && adamw_step.is_none() {
             shards.take().unwrap()
         } else {
             shards.as_ref().unwrap().clone()
@@ -746,6 +781,76 @@ fn main() -> Result<()> {
             train_runs,
             tr_med,
             (batch * seq_len) as f64 / tr_med,
+            last_loss
+        );
+    }
+
+    // 4b. Verify & benchmark full-rank AdamW training step
+    if let Some(adamw_step) = adamw_step {
+        let mut cur_shards = if eff_train_step.is_none() {
+            shards.take().unwrap()
+        } else {
+            shards.as_ref().unwrap().clone()
+        };
+        let opt_init = shard_map(
+            mesh.clone(),
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |shard: InklingShard| AdamW::new(&shard, 1e-4),
+        );
+        let mut cur_opts = opt_init.call_sharded(cur_shards.clone())?;
+        let t_warm = Instant::now();
+        let warm_inp: Vec<(InklingShard, AdamW<InklingShard>, Tensor)> = cur_shards
+            .into_iter()
+            .zip(cur_opts)
+            .zip(rep_ids.iter().cloned())
+            .map(|((s, o), ids)| (s, o, ids))
+            .collect();
+        let warm_out = adamw_step.call_sharded(warm_inp)?;
+        let loss0 = warm_out[0].2.item_f32()?;
+        assert!(loss0.is_finite(), "non-finite adamw loss: {loss0}");
+        cur_shards = Vec::with_capacity(ep_size);
+        cur_opts = Vec::with_capacity(ep_size);
+        for (s, o, _) in warm_out {
+            cur_shards.push(s);
+            cur_opts.push(o);
+        }
+        println!(
+            "  full AdamW train warmup: {:.4}s, loss={:.6}",
+            t_warm.elapsed().as_secs_f64(),
+            loss0
+        );
+
+        let mut aw_times = Vec::with_capacity(runs);
+        let mut last_loss = loss0;
+        for _ in 0..runs {
+            let inp: Vec<(InklingShard, AdamW<InklingShard>, Tensor)> = cur_shards
+                .into_iter()
+                .zip(cur_opts)
+                .zip(rep_ids.iter().cloned())
+                .map(|((s, o), ids)| (s, o, ids))
+                .collect();
+            barrier()?;
+            let t0 = Instant::now();
+            let step_out = adamw_step.call_sharded(inp)?;
+            last_loss = step_out[0].2.item_f32()?;
+            aw_times.push(t0.elapsed().as_secs_f64());
+            cur_shards = Vec::with_capacity(ep_size);
+            cur_opts = Vec::with_capacity(ep_size);
+            for (s, o, _) in step_out {
+                cur_shards.push(s);
+                cur_opts.push(o);
+            }
+        }
+        drop(cur_shards);
+        drop(cur_opts);
+        aw_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let aw_med = aw_times[aw_times.len() / 2];
+        println!(
+            "  full AdamW train median ({} runs): {:.4}s ({:.1} tok/s, loss={:.6})",
+            runs,
+            aw_med,
+            (batch * seq_len) as f64 / aw_med,
             last_loss
         );
     }
