@@ -37,14 +37,16 @@ Gradually testing all optimisation I stacked up over time and merging in, the gi
 | **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
 | **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput | Jacobi BF16 MFU (Causal / PaLM) | Est. Cost / 1T (Jacobi) | Est. Cost / 1T (DeepSpeed) | Est. Cost / 1T (Megatron-Core) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s | N/A | N/A | N/A | N/A |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 174 GB | 36,674 tok/s | 48.5% / 52.0% | $37.9k | $49.2k (~40% MFU) | $39.3k (~50% MFU) |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 319,291 tok/s | N/A | N/A | N/A | N/A |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,004 GB | 100,217 tok/s | 38.4% / 43.0% | $77.6k | $123.6k (~27% MFU) | $83.5k (~40% MFU) |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080 GB | 215,072 tok/s | N/A | N/A | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 96 | 2,241 GB | 54,673 tok/s | 36.0% / 47.9% | $284.5k | $592.9k (~23% MFU) | $378.8k (~36% MFU) |
+| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput | BF16 MFU | Cost / 1T (Jac / Meg / DS) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s | N/A | N/A |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 174 GB | 36,674 tok/s | 48.5% / 52.0% | **$37.9k** / $39.3k / $49.2k |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 319,291 tok/s | N/A | N/A |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,004 GB | 100,217 tok/s | 38.4% / 43.0% | **$77.6k** / $83.5k / $123.6k |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080 GB | 215,072 tok/s | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 96 | 2,241 GB | 54,673 tok/s | 36.0% / 47.9% | **$284.5k** / $378.8k / $592.9k |
+
+*`BF16 MFU` is `Causal / PaLM`. `Cost / 1T` compares Jacobi vs Megatron-Core (`~50% / ~40% / ~36%` MFU) and DeepSpeed (`~40% / ~27% / ~23%` MFU) at `$5.00/GPU-hr` B200 and `$3.50/GPU-hr` H200.*
 
 ## Quick Start
 
