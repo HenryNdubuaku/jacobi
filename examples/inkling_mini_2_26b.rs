@@ -440,6 +440,14 @@ impl InklingShard {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let small = args.iter().any(|a| a == "--small");
+    let do_train = small || args.iter().any(|a| a == "--train");
+    let do_efficient_train = args.iter().any(|a| a == "--efficient-train");
+    let skip_fwd = args.iter().any(|a| a == "--skip-fwd");
+    let eff_rank: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--rank")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(32);
     let seq_len: usize = args
         .windows(2)
         .find(|w| w[0] == "--seq")
@@ -501,27 +509,98 @@ fn main() -> Result<()> {
     let mesh = Mesh::new(&["ep"], &[ep_size])?;
 
     // 1. AOT-compile distributed forward pass before allocating weights (zero HBM autotune overhead)
-    let cfg_fwd = cfg.clone();
-    let fwd_fn = shard_map(
-        mesh.clone(),
-        vec![PartitionSpec::replicated()],
-        vec![PartitionSpec::replicated()],
-        move |(shard, ids): (InklingShard, Tensor)| {
-            let logits = shard.forward(&cfg_fwd, ep_size, &ids);
-            // Return per-token logit checksum scalar (avoids downloading full 201k vocab)
-            logits.to_f32().mean()
-        },
-    );
-    let t_aot = Instant::now();
+    let spec_shard = InklingShard::spec_local(&cfg, ep_size);
     let spec_in = (
-        InklingShard::spec_local(&cfg, ep_size),
+        spec_shard.clone(),
         Tensor::spec(&[batch, seq_len], Dtype::I32),
     );
-    let _mlir = fwd_fn.compile_for(&spec_in)?;
-    println!(
-        "  AOT compiled forward pass in {:.2}s (zero HBM used)",
-        t_aot.elapsed().as_secs_f64()
-    );
+    let fwd_fn = if !skip_fwd {
+        let cfg_fwd = cfg.clone();
+        let f = shard_map(
+            mesh.clone(),
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |(shard, ids): (InklingShard, Tensor)| {
+                let logits = shard.forward(&cfg_fwd, ep_size, &ids);
+                // Return per-token logit checksum scalar (avoids downloading full 201k vocab)
+                logits.to_f32().mean()
+            },
+        );
+        let t_aot = Instant::now();
+        let _mlir = f.compile_for(&spec_in)?;
+        println!(
+            "  AOT compiled forward pass in {:.2}s (zero HBM used)",
+            t_aot.elapsed().as_secs_f64()
+        );
+        Some(f)
+    } else {
+        None
+    };
+
+    // Pre-compile train / efficient-train executables AOT before allocating weights when requested
+    let train_step = if do_train {
+        let cfg_tr = cfg.clone();
+        let f = shard_map(
+            mesh.clone(),
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |(shard, ids): (InklingShard, Tensor)| {
+                let (loss, grads) = value_and_grad(
+                    |p: InklingShard| {
+                        let logits = p.forward(&cfg_tr, ep_size, &ids).to_f32();
+                        (&logits * &logits).mean()
+                    },
+                    &shard,
+                );
+                let next = shard.update(&grads, 1e-4);
+                (next, loss)
+            },
+        );
+        let t_aot = Instant::now();
+        let _ = f.compile_for(&spec_in)?;
+        println!(
+            "  AOT compiled train step in {:.2}s (zero HBM used)",
+            t_aot.elapsed().as_secs_f64()
+        );
+        Some(f)
+    } else {
+        None
+    };
+
+    let eff_train_step = if do_efficient_train {
+        let cfg_tr = cfg.clone();
+        let f = shard_map(
+            mesh.clone(),
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |(mut shard, mut opt, ids): (InklingShard, EfficientAdamW<InklingShard>, Tensor)| {
+                let (loss, grads) = opt.value_and_grad(
+                    |p: InklingShard| {
+                        let logits = p.forward(&cfg_tr, ep_size, &ids).to_f32();
+                        (&logits * &logits).mean()
+                    },
+                    &shard,
+                );
+                opt.step(&mut shard, &grads);
+                (shard, opt, loss)
+            },
+        );
+        let t_aot = Instant::now();
+        let opt_spec = EfficientAdamW::spec_for(&spec_shard, 1e-4, eff_rank);
+        let _ = f.compile_for(&(
+            spec_shard.clone(),
+            opt_spec,
+            Tensor::spec(&[batch, seq_len], Dtype::I32),
+        ))?;
+        println!(
+            "  AOT compiled efficient train step (rank={}) in {:.2}s (zero HBM used)",
+            eff_rank,
+            t_aot.elapsed().as_secs_f64()
+        );
+        Some(f)
+    } else {
+        None
+    };
 
     // 2. Parallel on-device sharded initialization (zero host-RAM staging!)
     let t_init = Instant::now();
@@ -548,69 +627,46 @@ fn main() -> Result<()> {
     let base_ids = Tensor::from_i32(&tokens_host, &[batch, seq_len]);
     let rep_ids = replicate_n(&base_ids, ep_size)?;
 
-    let t_warm = Instant::now();
-    let warm_in: Vec<(InklingShard, Tensor)> =
-        shards.iter().cloned().zip(rep_ids.iter().cloned()).collect();
-    let warm = fwd_fn.call_sharded(warm_in)?;
-    let warm_val = warm[0].item_f32()?;
-    assert!(warm_val.is_finite(), "non-finite output: {warm_val}");
-    println!(
-        "  forward warmup: {:.4}s (checksum={:.6})",
-        t_warm.elapsed().as_secs_f64(),
-        warm_val
-    );
-
-    let mut times = Vec::with_capacity(runs);
-    for _ in 0..runs {
-        let inp: Vec<(InklingShard, Tensor)> =
+    if let Some(ref fwd_fn) = fwd_fn {
+        let t_warm = Instant::now();
+        let warm_in: Vec<(InklingShard, Tensor)> =
             shards.iter().cloned().zip(rep_ids.iter().cloned()).collect();
-        barrier()?;
-        let t0 = Instant::now();
-        let out = fwd_fn.call_sharded(inp)?;
-        let _ = out[0].item_f32()?;
-        times.push(t0.elapsed().as_secs_f64());
-    }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let median_s = times[times.len() / 2];
-    let tok_per_s = (batch * seq_len) as f64 / median_s;
-    println!(
-        "  forward median ({} runs): {:.4}s ({:.1} tok/s across {} GPUs, {} logical layers)",
-        runs,
-        median_s,
-        tok_per_s,
-        ep_size,
-        cfg.logical_layers()
-    );
-
-    if let Ok(st) = memory_stats() {
+        let warm = fwd_fn.call_sharded(warm_in)?;
+        let warm_val = warm[0].item_f32()?;
+        assert!(warm_val.is_finite(), "non-finite output: {warm_val}");
         println!(
-            "  device 0 memory: in_use={:.2} GB, peak={:.2} GB",
-            st.bytes_in_use as f64 / 1e9,
-            st.peak_bytes_in_use.unwrap_or(0) as f64 / 1e9
+            "  forward warmup: {:.4}s (checksum={:.6})",
+            t_warm.elapsed().as_secs_f64(),
+            warm_val
+        );
+
+        let mut times = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let inp: Vec<(InklingShard, Tensor)> =
+                shards.iter().cloned().zip(rep_ids.iter().cloned()).collect();
+            barrier()?;
+            let t0 = Instant::now();
+            let out = fwd_fn.call_sharded(inp)?;
+            let _ = out[0].item_f32()?;
+            times.push(t0.elapsed().as_secs_f64());
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median_s = times[times.len() / 2];
+        let tok_per_s = (batch * seq_len) as f64 / median_s;
+        println!(
+            "  forward median ({} runs): {:.4}s ({:.1} tok/s across {} GPUs, {} logical layers)",
+            runs,
+            median_s,
+            tok_per_s,
+            ep_size,
+            cfg.logical_layers()
         );
     }
 
     // 4. Verify & benchmark distributed training step (forward + backward + SGD)
-    if small || args.iter().any(|a| a == "--train") {
-        let cfg_tr = cfg.clone();
-        let train_step = shard_map(
-            mesh,
-            vec![PartitionSpec::replicated()],
-            vec![PartitionSpec::replicated()],
-            move |(shard, ids): (InklingShard, Tensor)| {
-                let (loss, grads) = value_and_grad(
-                    |p: InklingShard| {
-                        let logits = p.forward(&cfg_tr, ep_size, &ids).to_f32();
-                        (&logits * &logits).mean()
-                    },
-                    &shard,
-                );
-                let next = shard.update(&grads, 1e-4);
-                (next, loss)
-            },
-        );
-        let t_compile = Instant::now();
-        let mut cur_shards = shards;
+    if let Some(train_step) = train_step {
+        let t_warm = Instant::now();
+        let mut cur_shards = shards.clone();
         let out = train_step.call_sharded(
             cur_shards
                 .into_iter()
@@ -621,12 +677,12 @@ fn main() -> Result<()> {
         assert!(loss_val.is_finite(), "non-finite training loss: {loss_val}");
         cur_shards = out.into_iter().map(|(s, _)| s).collect();
         println!(
-            "  distributed BF16 train compile + step 1: {:.2}s, loss={:.6}",
-            t_compile.elapsed().as_secs_f64(),
+            "  distributed BF16 train warmup: {:.4}s, loss={:.6}",
+            t_warm.elapsed().as_secs_f64(),
             loss_val
         );
 
-        let train_runs = runs.min(3);
+        let train_runs = runs.min(5);
         let mut tr_times = Vec::with_capacity(train_runs);
         let mut last_loss = loss_val;
         for _ in 0..train_runs {
@@ -641,7 +697,7 @@ fn main() -> Result<()> {
             tr_times.push(t0.elapsed().as_secs_f64());
             cur_shards = step_out.into_iter().map(|(s, _)| s).collect();
         }
-        let _ = cur_shards;
+        drop(cur_shards);
         tr_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let tr_med = tr_times[tr_times.len() / 2];
         println!(
@@ -650,6 +706,90 @@ fn main() -> Result<()> {
             tr_med,
             (batch * seq_len) as f64 / tr_med,
             last_loss
+        );
+    }
+
+    // 5. Verify & benchmark distributed memory-efficient training (`efficient_grad` + `EfficientAdamW`)
+    if let Some(eff_step) = eff_train_step {
+        let opt_init = shard_map(
+            mesh,
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |shard: InklingShard| EfficientAdamW::new(&shard, 1e-4, eff_rank),
+        );
+        let mut cur_opts = opt_init.call_sharded(shards.clone())?;
+        let eff_gb = cur_opts[0].state_bytes() as f64 / 1e9;
+        let full_gb = EfficientAdamW::dense_adamw_bytes(&shards[0]) as f64 / 1e9;
+        let saved_pct = (1.0 - eff_gb / full_gb.max(1e-9)) * 100.0;
+        println!(
+            "  EfficientAdamW (rank={}) state: {:.2} GB/GPU vs {:.2} GB/GPU full AdamW ({:.1}% saved)",
+            eff_rank, eff_gb, full_gb, saved_pct
+        );
+
+        let mut cur_shards = shards;
+        let t_warm = Instant::now();
+        let warm_inp: Vec<(InklingShard, EfficientAdamW<InklingShard>, Tensor)> = cur_shards
+            .into_iter()
+            .zip(cur_opts)
+            .zip(rep_ids.iter().cloned())
+            .map(|((s, o), ids)| (s, o, ids))
+            .collect();
+        let warm_out = eff_step.call_sharded(warm_inp)?;
+        let loss0 = warm_out[0].2.item_f32()?;
+        assert!(loss0.is_finite(), "non-finite efficient train loss: {loss0}");
+        cur_shards = Vec::with_capacity(ep_size);
+        cur_opts = Vec::with_capacity(ep_size);
+        for (s, o, _) in warm_out {
+            cur_shards.push(s);
+            cur_opts.push(o);
+        }
+        println!(
+            "  efficient train warmup: {:.4}s, loss={:.6}",
+            t_warm.elapsed().as_secs_f64(),
+            loss0
+        );
+
+        let eff_runs = runs.min(5);
+        let mut eff_times = Vec::with_capacity(eff_runs);
+        let mut last_loss = loss0;
+        for _ in 0..eff_runs {
+            let inp: Vec<(InklingShard, EfficientAdamW<InklingShard>, Tensor)> = cur_shards
+                .into_iter()
+                .zip(cur_opts)
+                .zip(rep_ids.iter().cloned())
+                .map(|((s, o), ids)| (s, o, ids))
+                .collect();
+            barrier()?;
+            let t0 = Instant::now();
+            let step_out = eff_step.call_sharded(inp)?;
+            last_loss = step_out[0].2.item_f32()?;
+            eff_times.push(t0.elapsed().as_secs_f64());
+            cur_shards = Vec::with_capacity(ep_size);
+            cur_opts = Vec::with_capacity(ep_size);
+            for (s, o, _) in step_out {
+                cur_shards.push(s);
+                cur_opts.push(o);
+            }
+        }
+        drop(cur_shards);
+        drop(cur_opts);
+        eff_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let eff_med = eff_times[eff_times.len() / 2];
+        println!(
+            "  efficient train (rank={}) median ({} runs): {:.4}s ({:.1} tok/s, loss={:.6})",
+            eff_rank,
+            eff_runs,
+            eff_med,
+            (batch * seq_len) as f64 / eff_med,
+            last_loss
+        );
+    }
+
+    if let Ok(st) = memory_stats() {
+        println!(
+            "  device 0 memory: in_use={:.2} GB, peak={:.2} GB",
+            st.bytes_in_use as f64 / 1e9,
+            st.peak_bytes_in_use.unwrap_or(0) as f64 / 1e9
         );
     }
     Ok(())

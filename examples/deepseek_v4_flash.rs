@@ -507,6 +507,13 @@ fn main() -> Result<()> {
     let small = args.iter().any(|a| a == "--small");
     let use_fp8 = !args.iter().any(|a| a == "--bf16");
     let do_train = args.iter().any(|a| a == "--train");
+    let do_efficient_train = args.iter().any(|a| a == "--efficient-train");
+    let skip_fwd = args.iter().any(|a| a == "--skip-fwd");
+    let eff_rank: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--rank")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(32);
     let seq_len: usize = args
         .windows(2)
         .find(|w| w[0] == "--seq")
@@ -587,31 +594,110 @@ fn main() -> Result<()> {
     manual_seed(42);
     let mesh = Mesh::new(&["ep"], &[ep_size])?;
 
-    // 1. AOT-compile the distributed forward pass BEFORE allocating weights so XLA autotunes on
+    // 1. AOT-compile the distributed passes BEFORE allocating weights so XLA autotunes on
     //    empty GPU HBM with zero peak memory pressure!
-    let cfg_fwd = cfg.clone();
-    let fwd_fn = shard_map(
-        mesh.clone(),
-        vec![PartitionSpec::replicated()],
-        vec![PartitionSpec::replicated()],
-        move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
-            let logits = shard.forward(&cfg_fwd, ep_size, &ids);
-            logits.to_f32().mean()
-        },
-    );
-    let t_aot = Instant::now();
+    let spec_shard = DeepSeekV4Shard::spec_local(&cfg, ep_size);
     let spec_in = (
-        DeepSeekV4Shard::spec_local(&cfg, ep_size),
+        spec_shard.clone(),
         Tensor::spec(&[batch, seq_len], Dtype::I32),
     );
-    let _mlir = fwd_fn.compile_for(&spec_in)?;
-    println!("  AOT compiled forward pass in {:.2}s (zero HBM used)", t_aot.elapsed().as_secs_f64());
+    let fwd_fn = if !skip_fwd {
+        let cfg_fwd = cfg.clone();
+        let f = shard_map(
+            mesh.clone(),
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
+                let logits = shard.forward(&cfg_fwd, ep_size, &ids);
+                logits.to_f32().mean()
+            },
+        );
+        let t_aot = Instant::now();
+        let _mlir = f.compile_for(&spec_in)?;
+        println!(
+            "  AOT compiled forward pass in {:.2}s (zero HBM used)",
+            t_aot.elapsed().as_secs_f64()
+        );
+        Some(f)
+    } else {
+        None
+    };
+
+    let train_fn = if do_train {
+        let cfg_tr = cfg.clone();
+        let f = shard_map(
+            mesh.clone(),
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
+                let (loss, g) = value_and_grad(
+                    |s: DeepSeekV4Shard| {
+                        let logits = s.forward(&cfg_tr, ep_size, &ids).to_f32();
+                        (&logits * &logits).mean()
+                    },
+                    &shard,
+                );
+                let mut next = shard;
+                let mut opt = Sgd::new(&next, 1e-4);
+                opt.step(&mut next, &g);
+                (next, loss)
+            },
+        );
+        let t_tr_aot = Instant::now();
+        let _ = f.compile_for(&spec_in)?;
+        println!(
+            "  AOT compiled train step in {:.2}s (zero HBM used)",
+            t_tr_aot.elapsed().as_secs_f64()
+        );
+        Some(f)
+    } else {
+        None
+    };
+
+    let eff_train_fn = if do_efficient_train {
+        let cfg_tr = cfg.clone();
+        let f = shard_map(
+            mesh.clone(),
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |(mut shard, mut opt, ids): (
+                DeepSeekV4Shard,
+                EfficientAdamW<DeepSeekV4Shard>,
+                Tensor,
+            )| {
+                let (loss, g) = opt.value_and_grad(
+                    |s: DeepSeekV4Shard| {
+                        let logits = s.forward(&cfg_tr, ep_size, &ids).to_f32();
+                        (&logits * &logits).mean()
+                    },
+                    &shard,
+                );
+                opt.step(&mut shard, &g);
+                (shard, opt, loss)
+            },
+        );
+        let t_eff_aot = Instant::now();
+        let opt_spec = EfficientAdamW::spec_for(&spec_shard, 1e-4, eff_rank);
+        let _ = f.compile_for(&(
+            spec_shard.clone(),
+            opt_spec,
+            Tensor::spec(&[batch, seq_len], Dtype::I32),
+        ))?;
+        println!(
+            "  AOT compiled efficient train step (rank={}) in {:.2}s (zero HBM used)",
+            eff_rank,
+            t_eff_aot.elapsed().as_secs_f64()
+        );
+        Some(f)
+    } else {
+        None
+    };
 
     // 2. Parallel on-device sharded initialization
     let t_init = Instant::now();
     let cfg_init = cfg.clone();
     let init_fn = shard_map(
-        mesh,
+        mesh.clone(),
         vec![PartitionSpec::replicated()],
         vec![PartitionSpec::replicated()],
         move |(): ()| DeepSeekV4Shard::init_local(&cfg_init, ep_size),
@@ -632,63 +718,42 @@ fn main() -> Result<()> {
     let base_ids = Tensor::from_i32(&tokens_host, &[batch, seq_len]);
     let rep_ids = replicate_n(&base_ids, ep_size)?;
 
-    let t_warm = Instant::now();
-    let warm_in: Vec<(DeepSeekV4Shard, Tensor)> =
-        shards.iter().cloned().zip(rep_ids.iter().cloned()).collect();
-    let warm = fwd_fn.call_sharded(warm_in)?;
-    let warm_val = warm[0].item_f32()?;
-    assert!(warm_val.is_finite(), "non-finite output: {warm_val}");
-    println!(
-        "  forward warmup: {:.4}s (checksum={:.6})",
-        t_warm.elapsed().as_secs_f64(),
-        warm_val
-    );
-
-    let mut times = Vec::with_capacity(runs);
-    for _ in 0..runs {
-        let inp: Vec<(DeepSeekV4Shard, Tensor)> =
+    if let Some(ref fwd_fn) = fwd_fn {
+        let t_warm = Instant::now();
+        let warm_in: Vec<(DeepSeekV4Shard, Tensor)> =
             shards.iter().cloned().zip(rep_ids.iter().cloned()).collect();
-        barrier()?;
-        let t0 = Instant::now();
-        let out = fwd_fn.call_sharded(inp)?;
-        let _ = out[0].item_f32()?;
-        times.push(t0.elapsed().as_secs_f64());
-    }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let median_s = times[times.len() / 2];
-    let tok_per_s = (batch * seq_len) as f64 / median_s;
-    println!(
-        "  forward median ({} runs): {:.4}s ({:.1} tok/s, {:.2} ms/layer)",
-        runs,
-        median_s,
-        tok_per_s,
-        (median_s * 1000.0) / cfg.num_hidden_layers as f64
-    );
-
-    if do_train {
-        let cfg_tr = cfg.clone();
-        let train_mesh = Mesh::new(&["ep"], &[ep_size])?;
-        let train_fn = shard_map(
-            train_mesh,
-            vec![PartitionSpec::replicated()],
-            vec![PartitionSpec::replicated()],
-            move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
-                let (loss, g) = value_and_grad(
-                    |s: DeepSeekV4Shard| s.forward(&cfg_tr, ep_size, &ids).to_f32().mean(),
-                    &shard,
-                );
-                let mut next = shard;
-                let mut opt = Sgd::new(&next, 1e-4);
-                opt.step(&mut next, &g);
-                (next, loss)
-            },
-        );
-        let t_tr_aot = Instant::now();
-        let _ = train_fn.compile_for(&spec_in)?;
+        let warm = fwd_fn.call_sharded(warm_in)?;
+        let warm_val = warm[0].item_f32()?;
+        assert!(warm_val.is_finite(), "non-finite output: {warm_val}");
         println!(
-            "  AOT compiled train step in {:.2}s",
-            t_tr_aot.elapsed().as_secs_f64()
+            "  forward warmup: {:.4}s (checksum={:.6})",
+            t_warm.elapsed().as_secs_f64(),
+            warm_val
         );
+
+        let mut times = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let inp: Vec<(DeepSeekV4Shard, Tensor)> =
+                shards.iter().cloned().zip(rep_ids.iter().cloned()).collect();
+            barrier()?;
+            let t0 = Instant::now();
+            let out = fwd_fn.call_sharded(inp)?;
+            let _ = out[0].item_f32()?;
+            times.push(t0.elapsed().as_secs_f64());
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median_s = times[times.len() / 2];
+        let tok_per_s = (batch * seq_len) as f64 / median_s;
+        println!(
+            "  forward median ({} runs): {:.4}s ({:.1} tok/s, {:.2} ms/layer)",
+            runs,
+            median_s,
+            tok_per_s,
+            (median_s * 1000.0) / cfg.num_hidden_layers as f64
+        );
+    }
+
+    if let Some(train_fn) = train_fn {
         let mut tr_shards = shards.clone();
         let warm_tr = train_fn.call_sharded(
             tr_shards
@@ -715,6 +780,7 @@ fn main() -> Result<()> {
             tr_times.push(t0.elapsed().as_secs_f64());
             tr_shards = out.into_iter().map(|(s, _)| s).collect();
         }
+        drop(tr_shards);
         tr_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let tr_med = tr_times[tr_times.len() / 2];
         println!(
@@ -724,6 +790,81 @@ fn main() -> Result<()> {
             (batch * seq_len) as f64 / tr_med,
             (tr_med * 1000.0) / cfg.num_hidden_layers as f64,
             loss0
+        );
+    }
+
+    if let Some(eff_fn) = eff_train_fn {
+        let opt_init = shard_map(
+            mesh,
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |shard: DeepSeekV4Shard| EfficientAdamW::new(&shard, 1e-4, eff_rank),
+        );
+        let mut cur_opts = opt_init.call_sharded(shards.clone())?;
+        let eff_gb = cur_opts[0].state_bytes() as f64 / 1e9;
+        let full_gb = EfficientAdamW::dense_adamw_bytes(&shards[0]) as f64 / 1e9;
+        let saved_pct = (1.0 - eff_gb / full_gb.max(1e-9)) * 100.0;
+        println!(
+            "  EfficientAdamW (rank={}) state: {:.2} GB/GPU vs {:.2} GB/GPU full AdamW ({:.1}% saved)",
+            eff_rank, eff_gb, full_gb, saved_pct
+        );
+
+        let mut cur_shards = shards;
+        let t_warm = Instant::now();
+        let warm_inp: Vec<(DeepSeekV4Shard, EfficientAdamW<DeepSeekV4Shard>, Tensor)> = cur_shards
+            .into_iter()
+            .zip(cur_opts)
+            .zip(rep_ids.iter().cloned())
+            .map(|((s, o), ids)| (s, o, ids))
+            .collect();
+        let warm_out = eff_fn.call_sharded(warm_inp)?;
+        let loss0 = warm_out[0].2.item_f32()?;
+        assert!(loss0.is_finite(), "non-finite efficient train loss: {loss0}");
+        cur_shards = Vec::with_capacity(ep_size);
+        cur_opts = Vec::with_capacity(ep_size);
+        for (s, o, _) in warm_out {
+            cur_shards.push(s);
+            cur_opts.push(o);
+        }
+        println!(
+            "  efficient train warmup: {:.4}s, loss={:.6}",
+            t_warm.elapsed().as_secs_f64(),
+            loss0
+        );
+
+        let mut eff_times = Vec::with_capacity(runs);
+        let mut last_loss = loss0;
+        for _ in 0..runs {
+            let inp: Vec<(DeepSeekV4Shard, EfficientAdamW<DeepSeekV4Shard>, Tensor)> = cur_shards
+                .into_iter()
+                .zip(cur_opts)
+                .zip(rep_ids.iter().cloned())
+                .map(|((s, o), ids)| (s, o, ids))
+                .collect();
+            barrier()?;
+            let t0 = Instant::now();
+            let out = eff_fn.call_sharded(inp)?;
+            last_loss = out[0].2.item_f32()?;
+            eff_times.push(t0.elapsed().as_secs_f64());
+            cur_shards = Vec::with_capacity(ep_size);
+            cur_opts = Vec::with_capacity(ep_size);
+            for (s, o, _) in out {
+                cur_shards.push(s);
+                cur_opts.push(o);
+            }
+        }
+        drop(cur_shards);
+        drop(cur_opts);
+        eff_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let eff_med = eff_times[eff_times.len() / 2];
+        println!(
+            "  efficient train (rank={}) median ({} runs): {:.4}s ({:.1} tok/s, {:.2} ms/layer, loss={:.6})",
+            eff_rank,
+            runs,
+            eff_med,
+            (batch * seq_len) as f64 / eff_med,
+            (eff_med * 1000.0) / cfg.num_hidden_layers as f64,
+            last_loss
         );
     }
 

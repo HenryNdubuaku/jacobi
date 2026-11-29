@@ -12,7 +12,10 @@ pub use efficient::{
     EfficientGrad, EfficientGradConfig, FactoredTensor, efficient_grad, efficient_grad_with,
     value_and_efficient_grad, value_and_efficient_grad_warm, value_and_efficient_grad_with,
 };
-pub(crate) use efficient::{efficient_sketch_basis, value_and_efficient_grad_periodic};
+pub(crate) use efficient::{
+    append_dims, efficient_sketch_basis_batched, should_factorize, transpose_last2,
+    value_and_efficient_grad_periodic,
+};
 pub use jit::{JitFn, PendingCall, TensorSpec, eval, eval_shape, jit, jit_autocast, jit_on};
 pub use loops::{cond, for_loop, scan, switch, while_loop};
 pub use parallel::{

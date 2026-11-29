@@ -78,13 +78,18 @@ impl FactoredTensor {
     pub fn shape(&self) -> Vec<usize> {
         match &self.right {
             None => self.left.shape(),
-            Some(r) => vec![self.left.shape()[0], r.shape()[1]],
+            Some(r) => {
+                let mut s = self.left.shape();
+                let nd = s.len();
+                s[nd - 1] = r.shape()[nd - 1];
+                s
+            }
         }
     }
 
     /// Low rank `r` if factored, or `None` if stored densely.
     pub fn rank(&self) -> Option<usize> {
-        self.right.as_ref().map(|r| r.shape()[0])
+        self.right.as_ref().map(|r| r.shape()[r.ndim() - 2])
     }
 
     /// Reconstruct the dense tensor (`left @ right` when factored, or `left` when dense).
@@ -207,7 +212,7 @@ impl<M: Module> EfficientGrad<M> {
                 (Some(ar), Some(br)) if a.basis_on_right == b.basis_on_right => {
                     if !a.basis_on_right {
                         // a ≈ Q_a @ R_a, b ≈ Q_b @ R_b -> Q_a @ (R_a + (Q_a^T @ Q_b) @ R_b)
-                        let c = a.left.transpose().matmul(&b.left);
+                        let c = transpose_last2(&a.left).matmul(&b.left);
                         FactoredTensor {
                             left: a.left.clone(),
                             right: Some(ar + c.matmul(br)),
@@ -215,7 +220,7 @@ impl<M: Module> EfficientGrad<M> {
                         }
                     } else {
                         // a ≈ L_a @ Q_a^T, b ≈ L_b @ Q_b^T -> (L_a + L_b @ (Q_b^T @ Q_a)) @ Q_a^T
-                        let c = br.matmul(&ar.transpose());
+                        let c = br.matmul(&transpose_last2(ar));
                         FactoredTensor {
                             left: &a.left + b.left.matmul(&c),
                             right: Some(ar.clone()),
@@ -234,9 +239,44 @@ impl<M: Module> EfficientGrad<M> {
     }
 }
 
+pub(crate) fn transpose_last2(t: &Tensor) -> Tensor {
+    let nd = t.ndim();
+    if nd <= 2 {
+        t.transpose()
+    } else {
+        let mut perm: Vec<usize> = (0..nd).collect();
+        perm.swap(nd - 2, nd - 1);
+        t.permute(&perm)
+    }
+}
+
+pub(crate) fn append_dims(batch: &[usize], m: usize, n: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(batch.len() + 2);
+    out.extend_from_slice(batch);
+    out.push(m);
+    out.push(n);
+    out
+}
+
 pub(crate) fn efficient_sketch_basis(rows: usize, cols: usize, dtype: Dtype) -> Tensor {
     let raw = deterministic_sketch(rows, cols, dtype);
     orthonormalize_columns(&raw)
+}
+
+pub(crate) fn efficient_sketch_basis_batched(
+    batch: &[usize],
+    rows: usize,
+    cols: usize,
+    dtype: Dtype,
+) -> Tensor {
+    let q = efficient_sketch_basis(rows, cols, dtype);
+    if batch.is_empty() {
+        q
+    } else {
+        let ones = vec![1usize; batch.len()];
+        q.reshape(&append_dims(&ones, rows, cols))
+            .broadcast_to(&append_dims(batch, rows, cols))
+    }
 }
 
 /// Deterministic orthonormal-like DCT-II sketch matrix `[rows, cols]` compiled purely from tensor
@@ -255,9 +295,9 @@ pub(crate) fn deterministic_sketch(rows: usize, cols: usize, dtype: Dtype) -> Te
     }
 }
 
-/// Orthonormalize tall matrix `Y: [m, r]` (`m >= r`) to `Q: [m, r]` (`Q^T Q ≈ I_r`) using pure
-/// matmuls (hybrid quintic + cubic Newton-Schulz). Portable across CPU, CUDA, Metal, ROCm, and
-/// TPU, and NaN-safe even on zero or rank-deficient matrices.
+/// Orthonormalize tall matrix `Y: [...batch, m, r]` (`m >= r`) to `Q: [...batch, m, r]`
+/// (`Q^T Q ≈ I_r`) using pure matmuls (hybrid quintic + cubic Newton-Schulz). Portable across CPU,
+/// CUDA, Metal, ROCm, and TPU, and NaN-safe even on zero or rank-deficient matrices.
 pub(crate) fn orthonormalize_columns(y: &Tensor) -> Tensor {
     let orig_dtype = y.dtype();
     let y32 = if orig_dtype == Dtype::F32 {
@@ -265,20 +305,31 @@ pub(crate) fn orthonormalize_columns(y: &Tensor) -> Tensor {
     } else {
         y.cast(Dtype::F32)
     };
-    let norm = (&y32 * &y32).sum().sqrt() + 1e-7;
+    let shape = y32.shape();
+    let nd = shape.len();
+    let norm = if nd <= 2 {
+        (&y32 * &y32).sum().sqrt() + 1e-7
+    } else {
+        let batch = &shape[..nd - 2];
+        (&y32 * &y32)
+            .sum_axes(&[nd - 2, nd - 1])
+            .reshape(&append_dims(batch, 1, 1))
+            .sqrt()
+            + 1e-7
+    };
     let mut x = &y32 / norm;
     // 3 quintic steps rapidly lift small singular values toward 1.
     const A: f64 = 3.4445;
     const B: f64 = -4.7750;
     const C: f64 = 2.0315;
     for _ in 0..3 {
-        let gram = x.transpose().matmul(&x);
+        let gram = transpose_last2(&x).matmul(&x);
         let gram2 = gram.matmul(&gram);
         x = &x * A + x.matmul(&(&gram * B + &gram2 * C));
     }
     // 3 cubic steps polish singular values to exact 1.0 (||Q^T Q - I|| < 1e-5).
     for _ in 0..3 {
-        let gram = x.transpose().matmul(&x);
+        let gram = transpose_last2(&x).matmul(&x);
         x = &x * 1.5 - x.matmul(&gram) * 0.5;
     }
     if orig_dtype == Dtype::F32 {
@@ -289,17 +340,21 @@ pub(crate) fn orthonormalize_columns(y: &Tensor) -> Tensor {
 }
 
 pub(crate) fn should_factorize(shape: &[usize], dtype: Dtype, cfg: EfficientGradConfig) -> bool {
-    if shape.len() != 2 || !dtype.is_float() || cfg.rank == 0 {
+    if shape.len() < 2
+        || !matches!(dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16 | Dtype::F64)
+        || cfg.rank == 0
+    {
         return false;
     }
-    let (m, n) = (shape[0], shape[1]);
+    let nd = shape.len();
+    let (m, n) = (shape[nd - 2], shape[nd - 1]);
     let min_side = m.min(n);
     min_side >= cfg.min_dim.max(cfg.rank + 1) && (m + n) * cfg.rank < m * n
 }
 
-/// Factorize a single gradient tensor `g` into a [`FactoredTensor`] using randomized subspace
-/// power iteration (or optional warm-started basis `warm_basis`) and Newton-Schulz
-/// orthonormalization.
+/// Factorize a single gradient tensor `g` (`[...batch, m, n]`) into a [`FactoredTensor`] using
+/// randomized subspace power iteration (or optional warm-started basis `warm_basis`) and
+/// Newton-Schulz orthonormalization.
 pub(crate) fn factorize_grad_tensor(
     g: &Tensor,
     cfg: EfficientGradConfig,
@@ -309,33 +364,43 @@ pub(crate) fn factorize_grad_tensor(
     if !should_factorize(&shape, g.dtype(), cfg) {
         return FactoredTensor::dense(g.clone());
     }
-    let (m, n) = (shape[0], shape[1]);
+    let nd = shape.len();
+    let batch = &shape[..nd - 2];
+    let (m, n) = (shape[nd - 2], shape[nd - 1]);
     let r = cfg.rank;
     let basis_on_right = m > n;
 
-    // Work on `mat` of shape `[small, large]` where `small <= large`.
+    // Work on `mat` of shape `[...batch, small, large]` where `small <= large`.
     let mat = if basis_on_right {
-        g.transpose()
+        transpose_last2(g)
     } else {
         g.clone()
     };
     let large = m.max(n);
 
-    // Step 1: form range estimate Y: [small, r].
+    // Step 1: form range estimate Y: [...batch, small, r].
     let mut y = if let Some(q_prev) = warm_basis {
-        // Warm-started subspace iteration from previous orthonormal basis Q_prev: [small, r].
+        // Warm-started subspace iteration from previous orthonormal basis Q_prev: [...batch, small, r].
         let q_small = if basis_on_right {
-            q_prev.transpose()
+            transpose_last2(q_prev)
         } else {
             q_prev.clone()
         };
-        let z = mat.transpose().matmul(&q_small);
+        let z = transpose_last2(&mat).matmul(&q_small);
         mat.matmul(&z)
     } else {
-        let omega = deterministic_sketch(large, r, g.dtype());
+        let omega2d = deterministic_sketch(large, r, g.dtype());
+        let omega = if batch.is_empty() {
+            omega2d
+        } else {
+            let ones = vec![1usize; batch.len()];
+            omega2d
+                .reshape(&append_dims(&ones, large, r))
+                .broadcast_to(&append_dims(batch, large, r))
+        };
         let mut y0 = mat.matmul(&omega);
         for _ in 0..cfg.power_iters {
-            let z = mat.transpose().matmul(&y0);
+            let z = transpose_last2(&mat).matmul(&y0);
             y0 = mat.matmul(&z);
         }
         y0
@@ -344,25 +409,25 @@ pub(crate) fn factorize_grad_tensor(
     // Extra power iteration when warm-started and power_iters > 1.
     if warm_basis.is_some() && cfg.power_iters > 1 {
         for _ in 1..cfg.power_iters {
-            let z = mat.transpose().matmul(&y);
+            let z = transpose_last2(&mat).matmul(&y);
             y = mat.matmul(&z);
         }
     }
 
-    // Step 2: orthonormalize columns of Y -> Q: [small, r].
+    // Step 2: orthonormalize columns of Y -> Q: [...batch, small, r].
     let q = orthonormalize_columns(&y);
-    // Step 3: project mat onto Q -> proj = Q^T @ mat: [r, large].
-    let proj = q.transpose().matmul(&mat);
+    // Step 3: project mat onto Q -> proj = Q^T @ mat: [...batch, r, large].
+    let proj = transpose_last2(&q).matmul(&mat);
 
     if basis_on_right {
-        // g = mat^T ≈ (Q @ proj)^T = proj^T @ Q^T -> left: [m, r], right: [r, n] (orthonormal rows).
+        // g = mat^T ≈ (Q @ proj)^T = proj^T @ Q^T -> left: [...batch, m, r], right: [...batch, r, n].
         FactoredTensor {
-            left: proj.transpose(),
-            right: Some(q.transpose()),
+            left: transpose_last2(&proj),
+            right: Some(transpose_last2(&q)),
             basis_on_right: true,
         }
     } else {
-        // g ≈ Q @ proj -> left: [m, r] (orthonormal cols), right: [r, n].
+        // g ≈ Q @ proj -> left: [...batch, m, r], right: [...batch, r, n].
         FactoredTensor {
             left: q,
             right: Some(proj),
@@ -493,20 +558,21 @@ pub(crate) fn project_grad_tensor(
     let Some(basis) = q_prev else {
         return factorize_grad_tensor(g, cfg, None);
     };
-    let (m, n) = (shape[0], shape[1]);
+    let nd = shape.len();
+    let (m, n) = (shape[nd - 2], shape[nd - 1]);
     let basis_on_right = m > n;
     if basis_on_right {
-        // basis is Q^T: [r, n], left = G @ Q: [m, r]
+        // basis is Q^T: [...batch, r, n], left = G @ Q: [...batch, m, r]
         FactoredTensor {
-            left: g.matmul(&basis.transpose()),
+            left: g.matmul(&transpose_last2(basis)),
             right: Some(basis.clone()),
             basis_on_right: true,
         }
     } else {
-        // basis is Q: [m, r], right = Q^T @ G: [r, n]
+        // basis is Q: [...batch, m, r], right = Q^T @ G: [...batch, r, n]
         FactoredTensor {
             left: basis.clone(),
-            right: Some(basis.transpose().matmul(g)),
+            right: Some(transpose_last2(basis).matmul(g)),
             basis_on_right: false,
         }
     }

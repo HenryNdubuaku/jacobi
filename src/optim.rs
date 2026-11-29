@@ -266,6 +266,86 @@ impl<M: Module> EfficientAdamW<M> {
         Self::with_options(model, lr, rank, rank.saturating_mul(2), false)
     }
 
+    /// Zero-allocation shape/dtype specification matching [`EfficientAdamW::new`] for AOT
+    /// `compile_for` before allocating weights or optimizer state on device.
+    pub fn spec_for(model_spec: &M, lr: f64, rank: usize) -> Self {
+        Self::spec_with_options(model_spec, lr, rank, rank.saturating_mul(2), true)
+    }
+
+    /// Zero-allocation shape/dtype specification matching [`EfficientAdamW::with_options`].
+    pub fn spec_with_options(
+        model_spec: &M,
+        _lr: f64,
+        rank: usize,
+        min_dim: usize,
+        factorized_var: bool,
+    ) -> Self {
+        let cfg = EfficientGradConfig::new(rank).min_dim(min_dim);
+        let states = leaves(model_spec)
+            .into_iter()
+            .map(|p| {
+                let shape = p.shape();
+                let dt = p.dtype();
+                if crate::transform::should_factorize(&shape, dt, cfg) {
+                    let nd = shape.len();
+                    let batch = &shape[..nd - 2];
+                    let (m, n) = (shape[nd - 2], shape[nd - 1]);
+                    let basis_on_right = m > n;
+                    let (small, large) = (m.min(n), m.max(n));
+                    let basis_shape = if basis_on_right {
+                        crate::transform::append_dims(batch, rank, small)
+                    } else {
+                        crate::transform::append_dims(batch, small, rank)
+                    };
+                    let m_buf = Tensor::spec(&crate::transform::append_dims(batch, rank, large), dt);
+                    if factorized_var {
+                        EfficientAdamLeaf {
+                            basis: Some(Tensor::spec(&basis_shape, dt)),
+                            m: m_buf,
+                            v: Tensor::spec(&crate::transform::append_dims(batch, rank, 1), dt),
+                            v_col: Some(Tensor::spec(
+                                &crate::transform::append_dims(batch, 1, large),
+                                dt,
+                            )),
+                            basis_on_right,
+                        }
+                    } else {
+                        EfficientAdamLeaf {
+                            basis: Some(Tensor::spec(&basis_shape, dt)),
+                            m: m_buf,
+                            v: Tensor::spec(&crate::transform::append_dims(batch, rank, large), dt),
+                            v_col: None,
+                            basis_on_right,
+                        }
+                    }
+                } else {
+                    EfficientAdamLeaf {
+                        basis: None,
+                        m: Tensor::spec(&shape, dt),
+                        v: Tensor::spec(&shape, dt),
+                        v_col: None,
+                        basis_on_right: false,
+                    }
+                }
+            })
+            .collect();
+        Self {
+            states,
+            step: Tensor::spec(&[], crate::ir::graph::Dtype::F32),
+            lr: Tensor::spec(&[], crate::ir::graph::Dtype::F32),
+            rank,
+            min_dim,
+            update_proj_gap: 10,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+            scale: 1.0,
+            factorized_var,
+            _marker: PhantomData,
+        }
+    }
+
     pub fn with_options(
         model: &M,
         lr: f64,
@@ -279,31 +359,40 @@ impl<M: Module> EfficientAdamW<M> {
             .map(|p| {
                 let shape = p.shape();
                 let dt = p.dtype();
-                if shape.len() == 2
-                    && dt.is_float()
-                    && rank > 0
-                    && shape[0].min(shape[1]) >= cfg.min_dim.max(rank + 1)
-                    && (shape[0] + shape[1]) * rank < shape[0] * shape[1]
-                {
-                    let (m, n) = (shape[0], shape[1]);
+                if crate::transform::should_factorize(&shape, dt, cfg) {
+                    let nd = shape.len();
+                    let batch = &shape[..nd - 2];
+                    let (m, n) = (shape[nd - 2], shape[nd - 1]);
                     let basis_on_right = m > n;
                     let (small, large) = (m.min(n), m.max(n));
-                    let q0 = crate::transform::efficient_sketch_basis(small, rank, dt);
-                    let basis = if basis_on_right { q0.transpose() } else { q0 };
-                    let m_buf = Tensor::zeros(&[rank, large]).to_dtype(dt);
+                    let q0 =
+                        crate::transform::efficient_sketch_basis_batched(batch, small, rank, dt);
+                    let basis = if basis_on_right {
+                        crate::transform::transpose_last2(&q0)
+                    } else {
+                        q0
+                    };
+                    let m_buf =
+                        Tensor::zeros(&crate::transform::append_dims(batch, rank, large))
+                            .to_dtype(dt);
                     if factorized_var {
                         EfficientAdamLeaf {
                             basis: Some(basis),
                             m: m_buf,
-                            v: Tensor::zeros(&[rank, 1]).to_dtype(dt),
-                            v_col: Some(Tensor::zeros(&[1, large]).to_dtype(dt)),
+                            v: Tensor::zeros(&crate::transform::append_dims(batch, rank, 1))
+                                .to_dtype(dt),
+                            v_col: Some(
+                                Tensor::zeros(&crate::transform::append_dims(batch, 1, large))
+                                    .to_dtype(dt),
+                            ),
                             basis_on_right,
                         }
                     } else {
                         EfficientAdamLeaf {
                             basis: Some(basis),
                             m: m_buf,
-                            v: Tensor::zeros(&[rank, large]).to_dtype(dt),
+                            v: Tensor::zeros(&crate::transform::append_dims(batch, rank, large))
+                                .to_dtype(dt),
                             v_col: None,
                             basis_on_right,
                         }
@@ -429,108 +518,137 @@ impl<M: Module> EfficientAdamW<M> {
         let mut new_states = Vec::with_capacity(self.states.len());
 
         for ((p, st), g) in p_leaves.iter().zip(&self.states).zip(&grads.leaves) {
+            let p_dt = p.dtype();
+            let st_dt = st.m.dtype();
             match (&st.basis, &g.right) {
                 (Some(q_old), Some(g_right)) => {
-                    // Canonicalize to `q: [small, r]` and `r_grad: [r, large]`.
+                    // Canonicalize to `q: [...batch, small, r]` and `r_grad: [...batch, r, large]`.
                     let (q_new, r_grad, q_old_canon) = if g.basis_on_right {
                         (
-                            g_right.transpose(),
-                            g.left.transpose(),
-                            q_old.transpose(),
+                            crate::transform::transpose_last2(g_right),
+                            crate::transform::transpose_last2(&g.left),
+                            crate::transform::transpose_last2(q_old),
                         )
                     } else {
                         (g.left.clone(), g_right.clone(), q_old.clone())
                     };
+                    let r_shape = r_grad.shape();
+                    let nd = r_shape.len();
+                    let batch = &r_shape[..nd - 2];
+                    let r_dim = r_shape[nd - 2];
+                    let l_dim = r_shape[nd - 1];
+                    let r_axis = nd - 2;
+                    let l_axis = nd - 1;
 
-                    // Orthogonal subspace rotation C = Q_new^T @ Q_old: [r, r].
-                    let rot = q_new.transpose().matmul(&q_old_canon);
+                    // Orthogonal subspace rotation C = Q_new^T @ Q_old: [...batch, r, r].
+                    let rot = crate::transform::transpose_last2(&q_new).matmul(&q_old_canon);
                     let m_rot = rot.matmul(&st.m);
-                    let next_m = &m_rot * b1 + &r_grad * (1.0 - b1);
+                    let next_m_f = &m_rot.to_f32() * b1 + &r_grad.to_f32() * (1.0 - b1);
 
-                    let (next_v, next_v_col, upd_sub) = if let Some(ref v_col_old) = st.v_col {
-                        // Ultra-low-RAM rank-1 factorized variance in subspace: v [r, 1], v_col [1, large].
-                        let r_dim = r_grad.shape()[0];
-                        let l_dim = r_grad.shape()[1];
-                        let g2 = &r_grad * &r_grad;
-                        let r_mean = g2.mean_axes(&[1]).reshape(&[r_dim, 1]);
-                        let c_mean = g2.mean_axes(&[0]).reshape(&[1, l_dim]);
-                        let rot2 = &rot * &rot;
-                        let row_norm = rot2.sum_axes(&[1]).reshape(&[r_dim, 1]) + 1e-6;
+                    let (next_v_f, next_v_col_f, upd_sub_f) = if let Some(ref v_col_old) = st.v_col {
+                        // Ultra-low-RAM rank-1 factorized variance: v [...batch, r, 1], v_col [...batch, 1, large].
+                        let rg32 = r_grad.to_f32();
+                        let g2 = &rg32 * &rg32;
+                        let r_mean = g2
+                            .mean_axes(&[l_axis])
+                            .reshape(&crate::transform::append_dims(batch, r_dim, 1));
+                        let c_mean = g2
+                            .mean_axes(&[r_axis])
+                            .reshape(&crate::transform::append_dims(batch, 1, l_dim));
+                        let rot32 = rot.to_f32();
+                        let rot2 = &rot32 * &rot32;
+                        let row_norm = rot2
+                            .sum_axes(&[l_axis])
+                            .reshape(&crate::transform::append_dims(batch, r_dim, 1))
+                            + 1e-6;
                         let w_rot = &rot2 / &row_norm;
-                        let v_row_rot = w_rot.matmul(&st.v);
+                        let v_row_rot = w_rot.matmul(&st.v.to_f32());
                         let next_vr = &v_row_rot * b2 + &r_mean * (1.0 - b2);
-                        let next_vc = v_col_old * b2 + &c_mean * (1.0 - b2);
+                        let next_vc = v_col_old.to_f32() * b2 + &c_mean * (1.0 - b2);
                         let vr_hat = &next_vr / &bc2;
                         let vc_hat = &next_vc / &bc2;
-                        let denom = vr_hat.mean() + self.eps;
+                        let denom = if batch.is_empty() {
+                            vr_hat.mean() + self.eps
+                        } else {
+                            vr_hat
+                                .mean_axes(&[r_axis, l_axis])
+                                .reshape(&crate::transform::append_dims(batch, 1, 1))
+                                + self.eps
+                        };
                         let v_est = vr_hat.matmul(&vc_hat) / denom;
-                        let mh = &next_m / &bc1;
+                        let mh = &next_m_f / &bc1;
                         let upd = mh / (v_est.sqrt() + self.eps);
                         (next_vr, Some(next_vc), upd)
                     } else {
-                        // Subspace variance V_r: [r, large] with row-normalized non-negative rotation
-                        // W_rot = (C ⊙ C) / row_sum(C ⊙ C) so variance never collapses on basis shifts.
-                        let r_dim = r_grad.shape()[0];
-                        let rot2 = &rot * &rot;
-                        let row_norm = rot2.sum_axes(&[1]).reshape(&[r_dim, 1]) + 1e-6;
+                        // Subspace variance V_r: [...batch, r, large] with row-normalized rotation.
+                        let rot32 = rot.to_f32();
+                        let rot2 = &rot32 * &rot32;
+                        let row_norm = rot2
+                            .sum_axes(&[l_axis])
+                            .reshape(&crate::transform::append_dims(batch, r_dim, 1))
+                            + 1e-6;
                         let w_rot = &rot2 / &row_norm;
-                        let v_rot = w_rot.matmul(&st.v);
-                        let next_v = &v_rot * b2 + (&r_grad * &r_grad) * (1.0 - b2);
-                        let mh = &next_m / &bc1;
+                        let v_rot = w_rot.matmul(&st.v.to_f32());
+                        let rg32 = r_grad.to_f32();
+                        let next_v = &v_rot * b2 + (&rg32 * &rg32) * (1.0 - b2);
+                        let mh = &next_m_f / &bc1;
                         let vh = &next_v / &bc2;
                         let upd = mh / (vh.sqrt() + self.eps);
                         (next_v, None, upd)
                     };
 
                     // Project adaptive update back to weight space: Q_new @ upd_sub (or transposed).
+                    let upd_sub = upd_sub_f.cast(p_dt);
                     let full_upd = if g.basis_on_right {
-                        upd_sub.transpose().matmul(g_right)
+                        crate::transform::transpose_last2(&upd_sub).matmul(g_right)
                     } else {
                         q_new.matmul(&upd_sub)
                     };
                     let scaled_upd = if (self.scale - 1.0).abs() > 1e-12 {
-                        full_upd * self.scale
+                        full_upd.to_f32() * self.scale
                     } else {
-                        full_upd
+                        full_upd.to_f32()
                     };
+                    let p32 = p.to_f32();
                     let next_p = if self.weight_decay != 0.0 {
-                        p - (&scaled_upd + p * self.weight_decay) * &self.lr
+                        (&p32 - (&scaled_upd + &p32 * self.weight_decay) * &self.lr).cast(p_dt)
                     } else {
-                        p - &scaled_upd * &self.lr
+                        (&p32 - &scaled_upd * &self.lr).cast(p_dt)
                     };
                     let stored_basis = if g.basis_on_right {
-                        g_right.clone()
+                        g_right.cast(st_dt)
                     } else {
-                        q_new
+                        q_new.cast(st_dt)
                     };
                     new_params.push(next_p);
                     new_states.push(EfficientAdamLeaf {
                         basis: Some(stored_basis),
-                        m: next_m,
-                        v: next_v,
-                        v_col: next_v_col,
+                        m: next_m_f.cast(st_dt),
+                        v: next_v_f.cast(st_dt),
+                        v_col: next_v_col_f.map(|t| t.cast(st_dt)),
                         basis_on_right: g.basis_on_right,
                     });
                 }
                 _ => {
                     // Exact full-rank AdamW for 1D biases, norm scales, or unfactored leaves.
-                    let gd = g.to_dense();
-                    let next_m = &st.m * b1 + &gd * (1.0 - b1);
-                    let next_v = &st.v * b2 + (&gd * &gd) * (1.0 - b2);
+                    let gd = g.to_dense().to_f32();
+                    let next_m = st.m.to_f32() * b1 + &gd * (1.0 - b1);
+                    let next_v = st.v.to_f32() * b2 + (&gd * &gd) * (1.0 - b2);
                     let mh = &next_m / &bc1;
                     let vh = &next_v / &bc2;
                     let upd = mh / (vh.sqrt() + self.eps);
                     let apply_wd = self.weight_decay != 0.0 && p.ndim() >= 2;
+                    let p32 = p.to_f32();
                     let next_p = if apply_wd {
-                        p - (upd + p * self.weight_decay) * &self.lr
+                        (&p32 - (upd + &p32 * self.weight_decay) * &self.lr).cast(p_dt)
                     } else {
-                        p - upd * &self.lr
+                        (&p32 - upd * &self.lr).cast(p_dt)
                     };
                     new_params.push(next_p);
                     new_states.push(EfficientAdamLeaf {
                         basis: None,
-                        m: next_m,
-                        v: next_v,
+                        m: next_m.cast(st_dt),
+                        v: next_v.cast(st_dt),
                         v_col: None,
                         basis_on_right: false,
                     });
