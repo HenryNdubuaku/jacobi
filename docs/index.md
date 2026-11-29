@@ -68,6 +68,32 @@ let step = jit(move |(mut m, mut o): (Mlp, AdamW<Mlp>)| {
 
 </div>
 
+## Benchmarks
+
+`1-1024-1024-1` tanh network for 200 full-batch steps on 2,048 points of `sin(x)` in `f32` (median of 5 runs after 1 warm-up with identical initial weights and matching convergence `0.3586 -> 0.0133`).
+
+| Framework | Nvidia B300 | Nvidia B300 CPU | Nvidia B200 | Nvidia B200 CPU | Apple M5 Max GPU | Apple M5 Max CPU |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Jacobi 0.1.0 (jit + for_loop)** | **0.0139s** | **2.98s** | **0.0171s** | **2.66s** | **0.14s** | **1.13s** |
+| **JAX 0.12.1 (jax.jit + fori_loop)** | 0.0147s | 3.31s | 0.0175s | 2.67s | N/A | 1.22s |
+| **PyTorch 2.15.0 (eager)** | 0.0856s | 24.29s | 0.1042s | 2.73s | 0.31s | 2.23s |
+| **Burn 0.22.1** | 0.3168s | 46.68s | 0.3480s | 51.34s | 0.63s | 26.63s |
+| **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
+| **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
+
+Large-scale 4K-context FP8 LLM forward and training throughput across single-GPU, 8x H200 Expert Parallel, and 16x H200 Data + Expert Parallel clusters.
+
+| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 400 | 135 GB | 157,371 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 64 | 142 GB | 30,847 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 256 | 178 GB | 175,064 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 775 GB | 53,765 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 256 | 1,520 GB | 146,888 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 16 | 2,219 GB | 22,023 tok/s |
+
+[Full hardware benchmarks and MFU analysis &rarr;](examples/benchmark.md)
+
 <div class="jacobi-features" markdown>
 
 <div class="jacobi-feature-row" markdown>
@@ -233,6 +259,7 @@ Figure::new().title("Loss").plot(&steps, &losses, None)?
 - [Transforms](guide/transforms.md)<span>`jit`, `grad`, `jvp`, `hvp`, `checkpoint`, `custom_vjp`, `vmap`, loops, and `cond`.</span>
 - [Models and Optimizers](guide/models.md)<span>`#[module]`, attention, `RoPE`, `KvCache`, optimizers, and `DataLoader`.</span>
 - [Mixed Precision](guide/precision.md)<span>`jit_autocast`, `BF16`, `FP16`, `FP8`, `FP4`, and `INT8` quantization.</span>
+- [Distributed Training](guide/distributed.md)<span>Multi-GPU `pmap`, SPMD `shard_map`, and multi-node hybrid DP x EP.</span>
 </div>
 
 <div class="jacobi-index-group" markdown>
