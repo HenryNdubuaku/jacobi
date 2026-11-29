@@ -1,6 +1,7 @@
 mod attention;
 mod conv;
 mod layers;
+mod moe;
 mod sequential;
 
 pub use attention::{KvCache, MultiheadAttention, RoPE};
@@ -9,6 +10,7 @@ pub use layers::{
     BatchNorm2d, BatchNormStats, Dropout, Embedding, GroupNorm, LayerNorm, Linear, LoraLinear,
     RmsNorm,
 };
+pub use moe::{MoeDispatchConfig, moe_swiglu_dispatch, moe_swiglu_dispatch_local};
 pub use sequential::{Layer, Sequential};
 
 use crate::tensor::Tensor;
@@ -436,8 +438,7 @@ pub fn flash_attention(
 
     let use_cudnn = std::env::var("JACOBI_CUDNN_FMHA").ok().as_deref() == Some("1")
         && q.dtype().is_low_precision()
-        && crate::runtime::backend_name().ok().as_deref() == Some("cuda")
-        && h_q == h_kv;
+        && crate::runtime::backend_name().ok().as_deref() == Some("cuda");
     if use_cudnn {
         return cudnn_fmha_custom_call(q, k, v, causal, scale_val);
     }
@@ -451,43 +452,37 @@ pub fn flash_attention(
         None
     };
 
-    if h_q == h_kv {
-        let kt = k.permute(&[0, 1, 3, 2]);
-        let mut scores = if orig_dtype.is_low_precision() {
-            q.matmul_in(&kt, orig_dtype).to_f32() * scale_val
-        } else {
-            q.matmul(&kt) * scale_val
-        };
-        if let Some(m) = mask {
-            scores = scores + m;
-        }
-        let probs = scores.softmax();
-        if orig_dtype.is_low_precision() {
-            probs.to_dtype(orig_dtype).matmul_in(v, orig_dtype)
-        } else {
-            probs.matmul(v)
-        }
+    // Emit canonical 4D `[B, H_q, S, D]` SDPA (using zero-copy broadcast for GQA/MQA) so XLA:GPU's
+    // cuDNN FlashAttention rewriter matches both MHA and GQA/MQA automatically with O(N) HBM.
+    let (k4, v4) = if h_q == h_kv {
+        (k.clone(), v.clone())
     } else {
-        // Zero-copy GQA / MQA einsum without duplicating K/V memory.
         let group = h_q / h_kv;
-        let q5 = q.reshape(&[b, h_kv, group, s_q, d]);
-        let mut scores = if orig_dtype.is_low_precision() {
-            Tensor::einsum_in("bhgqd,bhkd->bhgqk", &[&q5, k], orig_dtype).to_f32() * scale_val
-        } else {
-            Tensor::einsum("bhgqd,bhkd->bhgqk", &[&q5, k]) * scale_val
-        };
-        if let Some(m) = mask {
-            let m5 = m.reshape(&[1, 1, 1, s_q, s_kv]);
-            scores = scores + m5;
-        }
-        let probs = scores.softmax();
-        let out5 = if orig_dtype.is_low_precision() {
-            let p_lo = probs.to_dtype(orig_dtype);
-            Tensor::einsum_in("bhgqk,bhkd->bhgqd", &[&p_lo, v], orig_dtype)
-        } else {
-            Tensor::einsum("bhgqk,bhkd->bhgqd", &[&probs, v])
-        };
-        out5.reshape(&[b, h_q, s_q, d_v])
+        let k_exp = k
+            .unsqueeze(2)
+            .broadcast_to(&[b, h_kv, group, s_kv, d])
+            .reshape(&[b, h_q, s_kv, d]);
+        let v_exp = v
+            .unsqueeze(2)
+            .broadcast_to(&[b, h_kv, group, s_kv, d_v])
+            .reshape(&[b, h_q, s_kv, d_v]);
+        (k_exp, v_exp)
+    };
+
+    let kt = k4.permute(&[0, 1, 3, 2]);
+    let mut scores = if orig_dtype.is_low_precision() {
+        q.matmul_in(&kt, orig_dtype).to_f32() * scale_val
+    } else {
+        q.matmul(&kt) * scale_val
+    };
+    if let Some(m) = mask {
+        scores = scores + m;
+    }
+    let probs = scores.softmax();
+    if orig_dtype.is_low_precision() {
+        probs.to_dtype(orig_dtype).matmul_in(&v4, orig_dtype)
+    } else {
+        probs.matmul(&v4)
     }
 }
 

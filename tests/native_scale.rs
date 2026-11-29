@@ -1,0 +1,224 @@
+use jacobi::prelude::*;
+
+fn cpu_engine() -> jacobi::Engine {
+    jacobi::use_backend(Backend::Cpu).expect("cpu backend")
+}
+
+#[test]
+fn test_moe_swiglu_dispatch_matches_dense_forward_and_grad() {
+    let _eng = cpu_engine();
+    manual_seed(42);
+
+    let s_tok = 32;
+    let h = 16;
+    let inter = 24;
+    let n_experts = 8;
+    let k = 2;
+
+    let x = randn(&[s_tok, h]) * 0.25;
+    let router_w = randn(&[h, n_experts]) * 0.25;
+    let w_gate = randn(&[n_experts, h, inter]) * 0.2;
+    let w_up = randn(&[n_experts, h, inter]) * 0.2;
+    let w_down = randn(&[n_experts, inter, h]) * 0.2;
+
+    // Sparse capacity-bounded path (cap = ceil(2.5 * 32 * 2 / 8) = 24 < 32, so sparse path runs
+    // with generous headroom so no token is dropped -> exact match with dense MoE!).
+    let cfg = MoeDispatchConfig::default().capacity_factor(2.5);
+
+    let sparse_loss_fn = |(x, rw, wg, wu, wd): (Tensor, Tensor, Tensor, Tensor, Tensor)| {
+        let logits = x.matmul(&rw);
+        let (vals, idx) = logits.top_k(k);
+        let weights = vals.softmax();
+        let y = moe_swiglu_dispatch(&x, &idx, &weights, &wg, &wu, &wd, n_experts, 1, None, cfg);
+        (&y * &y).mean()
+    };
+
+    let dense_loss_fn = |(x, rw, wg, wu, wd): (Tensor, Tensor, Tensor, Tensor, Tensor)| {
+        let logits = x.matmul(&rw);
+        let (vals, idx) = logits.top_k(k);
+        let weights = vals.softmax();
+        let oh = idx.one_hot(n_experts);
+        let routing = (&oh * &weights.unsqueeze(2)).sum_axis(1);
+        let gate = einsum("sh,ehi->sei", &[&x, &wg]);
+        let up = einsum("sh,ehi->sei", &[&x, &wu]);
+        let act = &(gate.silu() * up) * &routing.unsqueeze(2);
+        let y = einsum("sei,eih->sh", &[&act, &wd]);
+        (&y * &y).mean()
+    };
+
+    let params = (
+        x.clone(),
+        router_w.clone(),
+        w_gate.clone(),
+        w_up.clone(),
+        w_down.clone(),
+    );
+    let (ls, (gx_s, gr_s, gwg_s, gwu_s, gwd_s)) = value_and_grad(sparse_loss_fn, &params);
+    let (ld, (gx_d, gr_d, gwg_d, gwu_d, gwd_d)) = value_and_grad(dense_loss_fn, &params);
+
+    let ls_v = ls.to_vec_f32().unwrap()[0];
+    let ld_v = ld.to_vec_f32().unwrap()[0];
+    assert!(
+        (ls_v - ld_v).abs() < 1e-5,
+        "loss mismatch: sparse={ls_v} dense={ld_v}"
+    );
+
+    for (name, a, b) in [
+        ("dx", gx_s, gx_d),
+        ("drouter", gr_s, gr_d),
+        ("dw_gate", gwg_s, gwg_d),
+        ("dw_up", gwu_s, gwu_d),
+        ("dw_down", gwd_s, gwd_d),
+    ] {
+        let va = a.to_vec_f32().unwrap();
+        let vb = b.to_vec_f32().unwrap();
+        let max_err = va
+            .iter()
+            .zip(&vb)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "{name} grad mismatch: max_err={max_err}");
+    }
+}
+
+#[test]
+fn test_gqa_4d_flash_attention_matches_reference() {
+    let _eng = cpu_engine();
+    manual_seed(7);
+
+    let (b, h_q, h_kv, s, d) = (2, 8, 2, 16, 16);
+    let q = randn(&[b, h_q, s, d]) * 0.25;
+    let k = randn(&[b, h_kv, s, d]) * 0.25;
+    let v = randn(&[b, h_kv, s, d]) * 0.25;
+
+    let flash_fn = |(q, k, v): (Tensor, Tensor, Tensor)| {
+        let y = nn::flash_attention(&q, &k, &v, true, None);
+        (&y * &y).mean()
+    };
+
+    let ref_fn = |(q, k, v): (Tensor, Tensor, Tensor)| {
+        let g = h_q / h_kv;
+        let k_exp = k
+            .unsqueeze(2)
+            .broadcast_to(&[b, h_kv, g, s, d])
+            .reshape(&[b, h_q, s, d]);
+        let v_exp = v
+            .unsqueeze(2)
+            .broadcast_to(&[b, h_kv, g, s, d])
+            .reshape(&[b, h_q, s, d]);
+        let scores = q.matmul(&k_exp.permute(&[0, 1, 3, 2])) * (1.0 / (d as f64).sqrt());
+        let mask = Tensor::ones(&[s, s]).tril(0).reshape(&[1, 1, s, s]);
+        let scores = scores + (&mask - 1.0) * 1e9;
+        let probs = scores.softmax();
+        let y = probs.matmul(&v_exp);
+        (&y * &y).mean()
+    };
+
+    let params = (q, k, v);
+    let (lf, (gqf, gkf, gvf)) = value_and_grad(flash_fn, &params);
+    let (lr, (gqr, gkr, gvr)) = value_and_grad(ref_fn, &params);
+
+    let lf_v = lf.to_vec_f32().unwrap()[0];
+    let lr_v = lr.to_vec_f32().unwrap()[0];
+    assert!((lf_v - lr_v).abs() < 1e-5, "loss mismatch: {lf_v} vs {lr_v}");
+    for (name, a, b) in [("dq", gqf, gqr), ("dk", gkf, gkr), ("dv", gvf, gvr)] {
+        let max_err = a
+            .to_vec_f32()
+            .unwrap()
+            .iter()
+            .zip(b.to_vec_f32().unwrap())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "{name} mismatch: max_err={max_err}");
+    }
+}
+
+#[test]
+fn test_symbolic_rope_exact_values() {
+    let _eng = cpu_engine();
+    let rope = RoPE::with_base(8, 16, 10_000.0);
+    let cos_v = rope.cos.to_vec_f32().unwrap();
+    let sin_v = rope.sin.to_vec_f32().unwrap();
+    assert_eq!(cos_v.len(), 16 * 4);
+    for pos in 0..16 {
+        for i in 0..4 {
+            let freq = 1.0f64 / 10_000.0f64.powf((2 * i) as f64 / 8.0);
+            let angle = pos as f64 * freq;
+            let idx = pos * 4 + i;
+            assert!(
+                (cos_v[idx] - angle.cos() as f32).abs() < 1e-5,
+                "cos mismatch at ({pos}, {i})"
+            );
+            assert!(
+                (sin_v[idx] - angle.sin() as f32).abs() < 1e-5,
+                "sin mismatch at ({pos}, {i})"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_efficient_adamw_dp_sync_and_hybrid_mesh() {
+    let _eng = cpu_engine();
+    let n = num_devices().expect("num_devices");
+
+    // Verify Mesh::hybrid_dp_ep builds a valid 2D mesh with axes ["dp", "ep"].
+    let hybrid = Mesh::hybrid_dp_ep().expect("hybrid_dp_ep");
+    assert_eq!(hybrid.axis_names(), &["dp", "ep"]);
+    assert_eq!(hybrid.axis_size("dp").unwrap() * hybrid.axis_size("ep").unwrap(), n);
+
+    // Build a 2D mesh where dp=n, ep=1 so every CPU device is a DP replica with distinct input.
+    let mesh = Mesh::new(&["dp", "ep"], &[n, 1]).unwrap();
+    manual_seed(123);
+    let layer = Linear::new(16, 16);
+    let mut opt = EfficientAdamW::new(&layer, 1e-2, 4);
+    opt.min_dim = 8;
+
+    let step = shard_map(
+        mesh,
+        vec![],
+        vec![],
+        |(mut m, mut o, x): (Linear, EfficientAdamW<Linear>, Tensor)| {
+            let (loss, eg) = o.value_and_grad_dp(
+                |mdl| {
+                    let y = mdl.forward(&x);
+                    (&y * &y).mean()
+                },
+                &m,
+                "dp",
+            );
+            o.step(&mut m, &eg);
+            (loss, m, o)
+        },
+    );
+
+    let m_reps = replicate_n(&layer, n).unwrap();
+    let o_reps = replicate_n(&opt, n).unwrap();
+    let inputs: Vec<_> = m_reps
+        .into_iter()
+        .zip(o_reps)
+        .enumerate()
+        .map(|(d, (m_d, o_d))| {
+            let x = Tensor::full(&[4, 16], (d + 1) as f64 * 0.1, Dtype::F32)
+                .to_device(d)
+                .unwrap();
+            (m_d, o_d, x)
+        })
+        .collect();
+
+    let outs = step.call_sharded(inputs).expect("dp efficient step");
+    let ref_loss = outs[0].0.to_vec_f32().unwrap()[0];
+    let ref_w = outs[0].1.w.to_vec_f32().unwrap();
+    assert!(ref_loss.is_finite());
+    for (d, (loss, m2, _)) in outs.iter().enumerate() {
+        let l = loss.to_vec_f32().unwrap()[0];
+        assert!((l - ref_loss).abs() < 1e-5, "replica {d} loss diverged");
+        let w = m2.w.to_vec_f32().unwrap();
+        let diff = w
+            .iter()
+            .zip(&ref_w)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-5, "replica {d} weights diverged: max_diff={diff}");
+    }
+}

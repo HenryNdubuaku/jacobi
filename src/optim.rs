@@ -4,9 +4,7 @@ use jacobi_macros::module;
 
 use crate::module::{Module, leaves, module_map, module_zip_map, named_leaves, unflatten};
 use crate::tensor::Tensor;
-use crate::transform::{
-    CloneViaLeaves, EfficientGrad, EfficientGradConfig, value_and_efficient_grad_warm,
-};
+use crate::transform::{CloneViaLeaves, EfficientGrad, EfficientGradConfig};
 
 /// PyTorch-style SGD optimizer with optional momentum and weight decay.
 ///
@@ -505,21 +503,45 @@ impl<M: Module> EfficientAdamW<M> {
     /// subspace power iteration and Newton-Schulz orthogonalization; on intermediate steps,
     /// projects directly onto the current basis in a single low-rank matmul (`Q^T @ G`).
     pub fn value_and_grad(&self, f: impl Fn(M) -> Tensor, model: &M) -> (Tensor, EfficientGrad<M>) {
+        self.value_and_grad_inner(f, model, None)
+    }
+
+    /// Data-parallel counterpart to [`Self::value_and_grad`] that averages the loss and
+    /// synchronizes gradients across mesh axis `dp_axis` directly in compressed low-rank space
+    /// (>95% less inter-node communication volume than dense BF16 gradient all-reduce).
+    pub fn value_and_grad_dp(
+        &self,
+        f: impl Fn(M) -> Tensor,
+        model: &M,
+        dp_axis: &str,
+    ) -> (Tensor, EfficientGrad<M>) {
+        self.value_and_grad_inner(f, model, Some(dp_axis))
+    }
+
+    fn value_and_grad_inner(
+        &self,
+        f: impl Fn(M) -> Tensor,
+        model: &M,
+        dp_axis: Option<&str>,
+    ) -> (Tensor, EfficientGrad<M>) {
         let bases = self.bases();
         let cfg = EfficientGradConfig::new(self.rank).min_dim(self.min_dim);
         if self.update_proj_gap <= 1 {
-            return value_and_efficient_grad_warm(f, model, &bases, cfg);
+            return crate::transform::value_and_efficient_grad_warm_dp(
+                f, model, &bases, cfg, dp_axis,
+            );
         }
         let gap = self.update_proj_gap as f64;
         let q_step = (&self.step / gap).floor();
         let rem = &self.step - q_step * gap;
         let should_refresh = rem.lt(&Tensor::scalar(0.5));
-        crate::transform::value_and_efficient_grad_periodic(
+        crate::transform::value_and_efficient_grad_periodic_dp(
             f,
             model,
             &bases,
             &should_refresh,
             cfg,
+            dp_axis,
         )
     }
 

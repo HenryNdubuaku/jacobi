@@ -26,6 +26,9 @@ impl RoPE {
     }
 
     /// Create a RoPE cache with an explicit rotary base (e.g. `500_000.0` for Llama 3).
+    ///
+    /// Computes `cos` and `sin` symbolically from `arange` + `exp`/`cos`/`sin` so tracing at
+    /// 4K–128K context emits O(1) MLIR instead of megabytes of dense table literals.
     pub fn with_base(head_dim: usize, max_seq_len: usize, base: f64) -> Self {
         assert!(
             head_dim > 0 && head_dim % 2 == 0,
@@ -33,22 +36,13 @@ impl RoPE {
             head_dim
         );
         let half = head_dim / 2;
-        let inv_freq: Vec<f64> = (0..half)
-            .map(|i| 1.0 / base.powf((2 * i) as f64 / head_dim as f64))
-            .collect();
-        let mut cos_vals = Vec::with_capacity(max_seq_len * half);
-        let mut sin_vals = Vec::with_capacity(max_seq_len * half);
-        for pos in 0..max_seq_len {
-            let p = pos as f64;
-            for &freq in &inv_freq {
-                let angle = p * freq;
-                cos_vals.push(angle.cos() as f32);
-                sin_vals.push(angle.sin() as f32);
-            }
-        }
+        let pos = Tensor::arange(0.0, max_seq_len as f64, 1.0).reshape(&[max_seq_len, 1]);
+        let idx = Tensor::arange(0.0, half as f64, 1.0).reshape(&[1, half]);
+        let inv_freq = (&idx * (-2.0 * base.ln() / head_dim as f64)).exp();
+        let angles = pos.matmul(&inv_freq);
         Self {
-            cos: Tensor::from_f32(&cos_vals, &[max_seq_len, half]),
-            sin: Tensor::from_f32(&sin_vals, &[max_seq_len, half]),
+            cos: angles.cos(),
+            sin: angles.sin(),
             head_dim,
             max_seq_len,
         }

@@ -91,6 +91,16 @@ impl Mesh {
         Self::new(&[axis_name], &[n])
     }
 
+    /// Create a topology-aware 2D `["dp", "ep"]` mesh spanning all global devices, keeping
+    /// Expert Parallelism (`"ep"`) intra-node (over NVLink/NVSwitch) and Data Parallelism (`"dp"`)
+    /// inter-node (over Ethernet/RoCEv2/InfiniBand).
+    pub fn hybrid_dp_ep() -> Result<Self> {
+        let eng = default_engine()?;
+        let dp = eng.num_processes().max(1);
+        let ep = eng.num_devices()?;
+        Self::new(&["dp", "ep"], &[dp, ep])
+    }
+
     pub fn axis_names(&self) -> &[String] {
         &self.axis_names
     }

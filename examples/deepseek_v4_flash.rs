@@ -307,7 +307,6 @@ impl DeepSeekV4Shard {
     ) -> Tensor {
         let shape = streams.shape();
         let (b, t, h) = (shape[0], shape[1], shape[3]);
-        let e_local = cfg.n_routed_experts / ep_size;
 
         // 1. mHC doubly-stochastic mixing matrix via 20-step Sinkhorn-Knopp
         let hc_logits = self.hc_res_logits.dynamic_slice(layer_idx, 1).squeeze(0);
@@ -387,85 +386,28 @@ impl DeepSeekV4Shard {
         let (top_vals, top_idx) = r_scores.top_k(cfg.num_experts_per_tok);
         let top_sum = top_vals.sum_axis(1).unsqueeze(1) + 1e-12;
         let r_weights = (&top_vals / &top_sum) * cfg.routed_scaling_factor; // [S, 6]
-        let oh = top_idx.one_hot(cfg.n_routed_experts);
-        let routing_all = (&oh * &r_weights.unsqueeze(2)).sum_axis(1); // [S, 256]
 
-        let local_routing = if ep_size == 1 {
-            routing_all
-        } else {
-            let start_e = axis_index("ep").to_f32() * (e_local as f64);
-            routing_all
-                .transpose()
-                .dynamic_slice(&start_e, e_local)
-                .transpose()
-        }; // [S, E_local]
-
-        // Sparse top-k dispatch for decode (S <= 4, EP=1), tiled chunking for large local expert
-        // counts (E_local > 16), or single fused Tensor Core einsum when E_local <= 16 (EP=16).
-        let s_tok = b * t;
         let wg_l = self.w_gate.dynamic_slice(layer_idx, 1).squeeze(0); // [E_local, H, I]
         let wu_l = self.w_up.dynamic_slice(layer_idx, 1).squeeze(0);
         let wd_l = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0);
 
-        let moe_dot = |spec: &str, a: &Tensor, w: &Tensor| -> Tensor {
-            if cfg.use_fp8_experts && cfg.native_fp8_dot {
-                let lim = Dtype::F8E4M3FN.max_finite();
-                let aq = a.to_f32().clamp(-lim, lim).cast(Dtype::F8E4M3FN);
-                einsum_in(spec, &[&aq, w], Dtype::BF16)
-            } else if cfg.use_fp8_experts {
-                einsum(spec, &[a, &w.to_bf16()])
-            } else {
-                einsum(spec, &[a, w])
-            }
-        };
-        let local_out = if ep_size == 1 && s_tok <= 4 {
-            // True sparse decode: gather ONLY the `K = 6` active experts out of 256 (42.7x less HBM!)
-            let flat_idx = top_idx.reshape(&[s_tok * cfg.num_experts_per_tok]);
-            let wg_sel = wg_l
-                .take(&flat_idx)
-                .reshape(&[s_tok, cfg.num_experts_per_tok, h, cfg.moe_intermediate_size]);
-            let wu_sel = wu_l
-                .take(&flat_idx)
-                .reshape(&[s_tok, cfg.num_experts_per_tok, h, cfg.moe_intermediate_size]);
-            let wd_sel = wd_l
-                .take(&flat_idx)
-                .reshape(&[s_tok, cfg.num_experts_per_tok, cfg.moe_intermediate_size, h]);
-            let gate = moe_dot("sh,skhi->ski", &m_in, &wg_sel)
-                .clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
-            let up = moe_dot("sh,skhi->ski", &m_in, &wu_sel)
-                .clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
-            let act = &(gate.silu() * up) * &r_weights.to_bf16().unsqueeze(2);
-            moe_dot("ski,skih->sh", &act, &wd_sel).reshape(&[b, t, h])
-        } else if e_local > 16 && e_local % 16 == 0 {
-            // Tiled expert loop (16 experts/tile), unrolled in Rust so the outer layer
-            // `for_loop` stays single-level and triggers `vjp_checkpointed_while`.
-            let tiles = e_local / 16;
-            let lr_t = local_routing.to_bf16().transpose(); // [E_local, S]
-            let mut acc = Tensor::zeros(&[s_tok, h]).to_bf16();
-            for tile in 0..tiles {
-                let start = tile * 16;
-                let end = start + 16;
-                let wg = wg_l.slice_axis(0, start, end);
-                let wu = wu_l.slice_axis(0, start, end);
-                let wd = wd_l.slice_axis(0, start, end);
-                let rt = lr_t.slice_axis(0, start, end).transpose(); // [S, 16]
-                let gate = moe_dot("sh,ehi->sei", &m_in, &wg)
-                    .clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
-                let up = moe_dot("sh,ehi->sei", &m_in, &wu)
-                    .clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
-                let act = &(gate.silu() * up) * &rt.unsqueeze(2);
-                let delta = moe_dot("sei,eih->sh", &act, &wd);
-                acc = &acc + &delta;
-            }
-            acc.reshape(&[b, t, h])
-        } else {
-            let gate =
-                moe_dot("sh,ehi->sei", &m_in, &wg_l).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
-            let up =
-                moe_dot("sh,ehi->sei", &m_in, &wu_l).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
-            let act = &(gate.silu() * up) * &local_routing.to_bf16().unsqueeze(2);
-            moe_dot("sei,eih->sh", &act, &wd_l).reshape(&[b, t, h])
-        };
+        // Native capacity-bounded sparse SwiGLU MoE dispatch (34.1x fewer FLOPs & HBM than dense einsum).
+        let moe_cfg = MoeDispatchConfig::default()
+            .swiglu_clamp(cfg.swiglu_limit)
+            .native_fp8_dot(cfg.use_fp8_experts && cfg.native_fp8_dot);
+        let local_out = moe_swiglu_dispatch_local(
+            &m_in,
+            &top_idx,
+            &r_weights,
+            &wg_l,
+            &wu_l,
+            &wd_l,
+            cfg.n_routed_experts,
+            ep_size,
+            (ep_size > 1).then_some("ep"),
+            moe_cfg,
+        )
+        .reshape(&[b, t, h]);
         // Combine TP-sharded shared expert + EP-sharded routed experts in ONE fused AllReduce!
         let local_total = &shared_out + &local_out;
         let moe_total = if ep_size == 1 {
@@ -523,6 +465,7 @@ fn main() -> Result<()> {
     let do_adamw = args.iter().any(|a| a == "--adamw");
     let do_efficient_train = args.iter().any(|a| a == "--efficient-train");
     let skip_fwd = args.iter().any(|a| a == "--skip-fwd");
+    let ep_only = args.iter().any(|a| a == "--ep-only");
     let eff_rank: usize = args
         .windows(2)
         .find(|w| w[0] == "--rank")
@@ -572,34 +515,53 @@ fn main() -> Result<()> {
         .windows(2)
         .find(|w| w[0] == "--devices")
         .and_then(|w| w[1].parse().ok());
-    let mut ep_size = requested.unwrap_or(global_avail).min(global_avail);
-    while ep_size > 1
-        && (cfg.n_routed_experts % ep_size != 0
-            || cfg.vocab_size % ep_size != 0
-            || cfg.num_attention_heads % ep_size != 0
-            || cfg.moe_intermediate_size % ep_size != 0)
-    {
-        ep_size /= 2;
-    }
-    let local_shards = if n_procs > 1 && ep_size > local_avail {
-        local_avail
+
+    // Multi-node default: topology-aware 2D `DP x EP` (`Mesh::hybrid_dp_ep()`), keeping all
+    // per-layer EP/TP collectives inside intra-node NVSwitch and syncing compressed low-rank
+    // gradients once per step across nodes over RoCEv2 / InfiniBand. Pass `--ep-only` for flat EP.
+    let use_hybrid = n_procs > 1 && !ep_only && requested.is_none();
+    let (mesh, dp_size, ep_size, local_shards) = if use_hybrid {
+        let m = Mesh::hybrid_dp_ep()?;
+        let dp = m.axis_size("dp")?;
+        let ep = m.axis_size("ep")?;
+        (m, dp, ep, local_avail)
     } else {
-        ep_size
+        let mut ep = requested.unwrap_or(global_avail).min(global_avail);
+        while ep > 1
+            && (cfg.n_routed_experts % ep != 0
+                || cfg.vocab_size % ep != 0
+                || cfg.num_attention_heads % ep != 0
+                || cfg.moe_intermediate_size % ep != 0)
+        {
+            ep /= 2;
+        }
+        let local_s = if n_procs > 1 && ep > local_avail {
+            local_avail
+        } else {
+            ep
+        };
+        (Mesh::new(&["ep"], &[ep])?, 1usize, ep, local_s)
     };
+    let global_batch = dp_size * batch;
+    let total_devs = dp_size * ep_size;
 
     let total_params = cfg.total_params();
     let bytes_per_exp = if cfg.use_fp8_experts { 1.0 } else { 2.0 };
     let est_gb_per_gpu = (total_params as f64 * bytes_per_exp) / (ep_size as f64 * 1e9);
     if proc_id == 0 {
+        let topo = if dp_size > 1 {
+            format!("DP={dp_size} x EP={ep_size}, nodes={n_procs}")
+        } else {
+            format!("EP={ep_size}, nodes={n_procs}")
+        };
         println!(
-            "DeepSeek-V4-Flash ({}, {} layers, {}) on {} x {} (EP={}, nodes={})",
+            "DeepSeek-V4-Flash ({}, {} layers, {}) on {} x {} ({})",
             if small { "small" } else { "284B-spec" },
             cfg.num_hidden_layers,
             if cfg.use_fp8_experts { "FP8 experts + BF16 dense" } else { "BF16" },
-            ep_size,
+            total_devs,
             backend_name()?,
-            ep_size,
-            n_procs
+            topo
         );
         println!(
             "  hidden={}, heads={}/{} (dim={}, rope={}), mHC={}x{} Sinkhorn, experts={} ({}/GPU, top-{})",
@@ -615,16 +577,16 @@ fn main() -> Result<()> {
             cfg.num_experts_per_tok
         );
         println!(
-            "  params: {:.2}B (~{:.2} GB/GPU), batch={}, seq_len={}",
+            "  params: {:.2}B (~{:.2} GB/GPU), batch={} (global={}), seq_len={}",
             total_params as f64 / 1e9,
             est_gb_per_gpu,
             batch,
+            global_batch,
             seq_len
         );
     }
 
     manual_seed(42);
-    let mesh = Mesh::new(&["ep"], &[ep_size])?;
 
     // 1. AOT-compile the distributed passes BEFORE allocating weights so XLA autotunes on
     //    empty GPU HBM with zero peak memory pressure!
@@ -662,15 +624,19 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
             move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
-                let (loss, g) = value_and_grad(
+                let (mut loss, mut g) = value_and_grad(
                     |s: DeepSeekV4Shard| {
                         let logits = s.forward(&cfg_tr, ep_size, &ids).to_f32();
                         (&logits * &logits).mean()
                     },
                     &shard,
                 );
+                if dp_size > 1 {
+                    loss = pmean_axis(&loss, "dp");
+                    g = jacobi::module_map(&g, |gv| pmean_axis(gv, "dp"));
+                }
                 let next = jacobi::module_zip_map(&shard, &g, |p, gv| {
-                    (p.to_f32() - gv.to_f32() * 1e-4).cast(p.dtype())
+                    (p.to_f32() - gv.to_f32() * lr).cast(p.dtype())
                 })
                 .expect("deepseek train update match");
                 (next, loss)
@@ -698,13 +664,17 @@ fn main() -> Result<()> {
                 AdamW<DeepSeekV4Shard>,
                 Tensor,
             )| {
-                let (loss, g) = value_and_grad(
+                let (mut loss, mut g) = value_and_grad(
                     |s: DeepSeekV4Shard| {
                         let logits = s.forward(&cfg_tr, ep_size, &ids).to_f32();
                         (&logits * &logits).mean()
                     },
                     &shard,
                 );
+                if dp_size > 1 {
+                    loss = pmean_axis(&loss, "dp");
+                    g = jacobi::module_map(&g, |gv| pmean_axis(gv, "dp"));
+                }
                 opt.step(&mut shard, &g);
                 (shard, opt, loss)
             },
@@ -736,13 +706,15 @@ fn main() -> Result<()> {
                 EfficientAdamW<DeepSeekV4Shard>,
                 Tensor,
             )| {
-                let (loss, g) = opt.value_and_grad(
-                    |s: DeepSeekV4Shard| {
-                        let logits = s.forward(&cfg_tr, ep_size, &ids).to_f32();
-                        (&logits * &logits).mean()
-                    },
-                    &shard,
-                );
+                let loss_fn = |s: DeepSeekV4Shard| {
+                    let logits = s.forward(&cfg_tr, ep_size, &ids).to_f32();
+                    (&logits * &logits).mean()
+                };
+                let (loss, g) = if dp_size > 1 {
+                    opt.value_and_grad_dp(loss_fn, &shard, "dp")
+                } else {
+                    opt.value_and_grad(loss_fn, &shard)
+                };
                 opt.step(&mut shard, &g);
                 (shard, opt, loss)
             },
@@ -779,14 +751,15 @@ fn main() -> Result<()> {
         println!(
             "  initialized {:.2}B weights on {} devices in {:.2}s",
             total_params as f64 / 1e9,
-            ep_size,
+            total_devs,
             t_init.elapsed().as_secs_f64()
         );
     }
 
     // 3. Benchmark distributed forward pass (hits AOT-compiled executable immediately)
+    let seed_offset = if dp_size > 1 { proc_id * 1009 } else { 0 };
     let tokens_host: Vec<i32> = (0..(batch * seq_len))
-        .map(|i| ((i * 97 + 13) % cfg.vocab_size) as i32)
+        .map(|i| (((i + seed_offset) * 97 + 13) % cfg.vocab_size) as i32)
         .collect();
     let base_ids = Tensor::from_i32(&tokens_host, &[batch, seq_len]);
     let rep_ids = replicate_n(&base_ids, local_shards)?;
@@ -817,7 +790,7 @@ fn main() -> Result<()> {
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let median_s = times[times.len() / 2];
-        let tok_per_s = (batch * seq_len) as f64 / median_s;
+        let tok_per_s = (global_batch * seq_len) as f64 / median_s;
         println!(
             "  forward median ({} runs): {:.4}s ({:.1} tok/s, {:.2} ms/layer)",
             runs,
@@ -844,6 +817,7 @@ fn main() -> Result<()> {
         tr_shards = warm_tr.into_iter().map(|(s, _)| s).collect();
 
         let mut tr_times = Vec::with_capacity(runs);
+        let mut last_loss = loss0;
         for _ in 0..runs {
             let inp: Vec<(DeepSeekV4Shard, Tensor)> = tr_shards
                 .into_iter()
@@ -852,7 +826,7 @@ fn main() -> Result<()> {
             barrier()?;
             let t0 = Instant::now();
             let out = train_fn.call_sharded(inp)?;
-            let _ = out[0].1.item_f32()?;
+            last_loss = out[0].1.item_f32()?;
             tr_times.push(t0.elapsed().as_secs_f64());
             tr_shards = out.into_iter().map(|(s, _)| s).collect();
         }
@@ -863,9 +837,9 @@ fn main() -> Result<()> {
             "  train step (fwd+bwd+SGD) median ({} runs): {:.4}s ({:.1} tok/s, {:.2} ms/layer, loss={:.6})",
             runs,
             tr_med,
-            (batch * seq_len) as f64 / tr_med,
+            (global_batch * seq_len) as f64 / tr_med,
             (tr_med * 1000.0) / cfg.num_hidden_layers as f64,
-            loss0
+            last_loss
         );
     }
 
@@ -892,8 +866,8 @@ fn main() -> Result<()> {
         let warm_out = adamw_fn.call_sharded(warm_inp)?;
         let loss0 = warm_out[0].2.item_f32()?;
         assert!(loss0.is_finite(), "non-finite adamw loss: {loss0}");
-        cur_shards = Vec::with_capacity(ep_size);
-        cur_opts = Vec::with_capacity(ep_size);
+        cur_shards = Vec::with_capacity(local_shards);
+        cur_opts = Vec::with_capacity(local_shards);
         for (s, o, _) in warm_out {
             cur_shards.push(s);
             cur_opts.push(o);
@@ -918,8 +892,8 @@ fn main() -> Result<()> {
             let out = adamw_fn.call_sharded(inp)?;
             last_loss = out[0].2.item_f32()?;
             aw_times.push(t0.elapsed().as_secs_f64());
-            cur_shards = Vec::with_capacity(ep_size);
-            cur_opts = Vec::with_capacity(ep_size);
+            cur_shards = Vec::with_capacity(local_shards);
+            cur_opts = Vec::with_capacity(local_shards);
             for (s, o, _) in out {
                 cur_shards.push(s);
                 cur_opts.push(o);
@@ -933,7 +907,7 @@ fn main() -> Result<()> {
             "  full AdamW train median ({} runs): {:.4}s ({:.1} tok/s, {:.2} ms/layer, loss={:.6})",
             runs,
             aw_med,
-            (batch * seq_len) as f64 / aw_med,
+            (global_batch * seq_len) as f64 / aw_med,
             (aw_med * 1000.0) / cfg.num_hidden_layers as f64,
             last_loss
         );
@@ -966,8 +940,8 @@ fn main() -> Result<()> {
         let warm_out = eff_fn.call_sharded(warm_inp)?;
         let loss0 = warm_out[0].2.item_f32()?;
         assert!(loss0.is_finite(), "non-finite efficient train loss: {loss0}");
-        cur_shards = Vec::with_capacity(ep_size);
-        cur_opts = Vec::with_capacity(ep_size);
+        cur_shards = Vec::with_capacity(local_shards);
+        cur_opts = Vec::with_capacity(local_shards);
         for (s, o, _) in warm_out {
             cur_shards.push(s);
             cur_opts.push(o);
@@ -992,8 +966,8 @@ fn main() -> Result<()> {
             let out = eff_fn.call_sharded(inp)?;
             last_loss = out[0].2.item_f32()?;
             eff_times.push(t0.elapsed().as_secs_f64());
-            cur_shards = Vec::with_capacity(ep_size);
-            cur_opts = Vec::with_capacity(ep_size);
+            cur_shards = Vec::with_capacity(local_shards);
+            cur_opts = Vec::with_capacity(local_shards);
             for (s, o, _) in out {
                 cur_shards.push(s);
                 cur_opts.push(o);
@@ -1008,7 +982,7 @@ fn main() -> Result<()> {
             eff_rank,
             runs,
             eff_med,
-            (batch * seq_len) as f64 / eff_med,
+            (global_batch * seq_len) as f64 / eff_med,
             (eff_med * 1000.0) / cfg.num_hidden_layers as f64,
             last_loss
         );

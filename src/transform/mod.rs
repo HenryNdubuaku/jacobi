@@ -14,7 +14,7 @@ pub use efficient::{
 };
 pub(crate) use efficient::{
     append_dims, efficient_sketch_basis_batched, should_factorize, state_dtype, transpose_last2,
-    value_and_efficient_grad_periodic,
+    value_and_efficient_grad_periodic_dp, value_and_efficient_grad_warm_dp,
 };
 pub use jit::{JitFn, PendingCall, TensorSpec, eval, eval_shape, jit, jit_autocast, jit_on};
 pub use loops::{cond, for_loop, scan, switch, while_loop};
