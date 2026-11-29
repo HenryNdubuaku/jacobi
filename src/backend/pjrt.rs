@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::slice;
 use std::sync::{Mutex, OnceLock};
 
+use crate::backend::distributed::{DistributedConfig, KvError, KvStoreClient};
 use crate::error::{Error, Result};
 
 // ---------------------------------------------------------------------------
@@ -286,6 +287,70 @@ struct PJRT_Event_Await_Args {
     struct_size: usize,
     extension_start: *mut PJRT_Extension_Base,
     event: *mut PJRT_Event,
+}
+
+const PJRT_ERROR_CODE_DEADLINE_EXCEEDED: c_uint = 4;
+const PJRT_ERROR_CODE_NOT_FOUND: c_uint = 5;
+const PJRT_ERROR_CODE_INTERNAL: c_uint = 13;
+
+type PJRT_CallbackError =
+    unsafe extern "C" fn(c_uint, *const c_char, usize) -> *mut PJRT_Error;
+type PJRT_KeyValueValueDeleter = unsafe extern "C" fn(*mut c_char);
+
+#[repr(C)]
+struct PJRT_KeyValueGetCallback_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    key: *const c_char,
+    key_size: usize,
+    timeout_in_ms: c_int,
+    callback_error: *const PJRT_CallbackError,
+    user_arg: *mut c_void,
+    value: *mut c_char,
+    value_size: usize,
+    value_deleter_callback: Option<PJRT_KeyValueValueDeleter>,
+}
+
+#[repr(C)]
+struct PJRT_KeyValueTryGetCallback_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    key: *const c_char,
+    key_size: usize,
+    callback_error: *const PJRT_CallbackError,
+    user_arg: *mut c_void,
+    value: *mut c_char,
+    value_size: usize,
+    value_deleter_callback: Option<PJRT_KeyValueValueDeleter>,
+}
+
+#[repr(C)]
+struct PJRT_KeyValuePutCallback_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    key: *const c_char,
+    key_size: usize,
+    value: *const c_char,
+    value_size: usize,
+    callback_error: *const PJRT_CallbackError,
+    user_arg: *mut c_void,
+}
+
+#[repr(C)]
+struct PJRT_Client_ProcessIndex_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    client: *mut PJRT_Client,
+    process_index: c_int,
+}
+
+#[repr(C)]
+struct PJRT_Client_Devices_Args {
+    struct_size: usize,
+    extension_start: *mut PJRT_Extension_Base,
+    client: *mut PJRT_Client,
+    devices: *const *mut PJRT_Device,
+    num_devices: usize,
 }
 
 #[repr(C)]
@@ -636,9 +701,11 @@ struct PJRT_Api {
     PJRT_Client_Destroy:
         Option<unsafe extern "C" fn(*mut PJRT_Client_Destroy_Args) -> *mut PJRT_Error>,
     _client_platform_name: *const c_void,
-    _client_process_index: *const c_void,
+    PJRT_Client_ProcessIndex:
+        Option<unsafe extern "C" fn(*mut PJRT_Client_ProcessIndex_Args) -> *mut PJRT_Error>,
     _client_platform_version: *const c_void,
-    _client_devices: *const c_void,
+    PJRT_Client_Devices:
+        Option<unsafe extern "C" fn(*mut PJRT_Client_Devices_Args) -> *mut PJRT_Error>,
     PJRT_Client_AddressableDevices:
         Option<unsafe extern "C" fn(*mut PJRT_Client_AddressableDevices_Args) -> *mut PJRT_Error>,
     _client_lookup_device: *const c_void,
@@ -760,6 +827,167 @@ const PJRT_FFI_REGISTER_HANDLER_ARGS_STRUCT_SIZE: usize =
 const PJRT_DEVICE_MEMORY_STATS_ARGS_STRUCT_SIZE: usize =
     std::mem::offset_of!(PJRT_Device_MemoryStats_Args, peak_allocated_bytes_is_set)
         + std::mem::size_of::<bool>();
+const PJRT_CLIENT_PROCESS_INDEX_ARGS_STRUCT_SIZE: usize =
+    std::mem::offset_of!(PJRT_Client_ProcessIndex_Args, process_index)
+        + std::mem::size_of::<c_int>();
+
+static KV_ALLOCS: OnceLock<Mutex<HashMap<usize, Vec<u8>>>> = OnceLock::new();
+
+unsafe extern "C" fn kv_value_deleter(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        if let Some(map) = KV_ALLOCS.get() {
+            if let Ok(mut g) = map.lock() {
+                g.remove(&(ptr as usize));
+            }
+        }
+    }
+}
+
+fn alloc_kv_output(mut val: Vec<u8>) -> (*mut c_char, usize) {
+    let real_len = val.len();
+    if val.is_empty() {
+        val.push(0);
+    }
+    let ptr = val.as_mut_ptr() as *mut c_char;
+    let map = KV_ALLOCS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = map.lock() {
+        g.insert(ptr as usize, val);
+    }
+    (ptr, real_len)
+}
+
+unsafe fn make_cb_error(
+    cb_err: *const PJRT_CallbackError,
+    code: c_uint,
+    msg: &str,
+) -> *mut PJRT_Error {
+    if cb_err.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe { (*cb_err)(code, msg.as_ptr() as *const c_char, msg.len()) }
+}
+
+unsafe extern "C" fn pjrt_kv_get_cb(args: *mut PJRT_KeyValueGetCallback_Args) -> *mut PJRT_Error {
+    if args.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let a = &mut *args;
+        if a.user_arg.is_null() {
+            return make_cb_error(
+                a.callback_error,
+                PJRT_ERROR_CODE_INTERNAL,
+                "null kv_get user_arg",
+            );
+        }
+        let client = &*(a.user_arg as *const KvStoreClient);
+        let key = if a.key.is_null() || a.key_size == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(a.key as *const u8, a.key_size)
+        };
+        match client.get(key, a.timeout_in_ms) {
+            Ok(val) => {
+                let (ptr, len) = alloc_kv_output(val);
+                a.value = ptr;
+                a.value_size = len;
+                a.value_deleter_callback = Some(kv_value_deleter);
+                ptr::null_mut()
+            }
+            Err(KvError::DeadlineExceeded(m)) => {
+                make_cb_error(a.callback_error, PJRT_ERROR_CODE_DEADLINE_EXCEEDED, &m)
+            }
+            Err(KvError::NotFound) => {
+                make_cb_error(a.callback_error, PJRT_ERROR_CODE_NOT_FOUND, "key not found")
+            }
+            Err(KvError::Internal(m)) => {
+                make_cb_error(a.callback_error, PJRT_ERROR_CODE_INTERNAL, &m)
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn pjrt_kv_try_get_cb(
+    args: *mut PJRT_KeyValueTryGetCallback_Args,
+) -> *mut PJRT_Error {
+    if args.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let a = &mut *args;
+        if a.user_arg.is_null() {
+            return make_cb_error(
+                a.callback_error,
+                PJRT_ERROR_CODE_INTERNAL,
+                "null kv_try_get user_arg",
+            );
+        }
+        let client = &*(a.user_arg as *const KvStoreClient);
+        let key = if a.key.is_null() || a.key_size == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(a.key as *const u8, a.key_size)
+        };
+        match client.try_get(key) {
+            Ok(Some(val)) => {
+                let (ptr, len) = alloc_kv_output(val);
+                a.value = ptr;
+                a.value_size = len;
+                a.value_deleter_callback = Some(kv_value_deleter);
+                ptr::null_mut()
+            }
+            Ok(None) => make_cb_error(a.callback_error, PJRT_ERROR_CODE_NOT_FOUND, "key not found"),
+            Err(KvError::DeadlineExceeded(m)) => {
+                make_cb_error(a.callback_error, PJRT_ERROR_CODE_DEADLINE_EXCEEDED, &m)
+            }
+            Err(KvError::NotFound) => {
+                make_cb_error(a.callback_error, PJRT_ERROR_CODE_NOT_FOUND, "key not found")
+            }
+            Err(KvError::Internal(m)) => {
+                make_cb_error(a.callback_error, PJRT_ERROR_CODE_INTERNAL, &m)
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn pjrt_kv_put_cb(args: *mut PJRT_KeyValuePutCallback_Args) -> *mut PJRT_Error {
+    if args.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let a = &*args;
+        if a.user_arg.is_null() {
+            return make_cb_error(
+                a.callback_error,
+                PJRT_ERROR_CODE_INTERNAL,
+                "null kv_put user_arg",
+            );
+        }
+        let client = &*(a.user_arg as *const KvStoreClient);
+        let key = if a.key.is_null() || a.key_size == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(a.key as *const u8, a.key_size)
+        };
+        let val = if a.value.is_null() || a.value_size == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(a.value as *const u8, a.value_size)
+        };
+        match client.put(key, val) {
+            Ok(()) => ptr::null_mut(),
+            Err(KvError::DeadlineExceeded(m)) => {
+                make_cb_error(a.callback_error, PJRT_ERROR_CODE_DEADLINE_EXCEEDED, &m)
+            }
+            Err(KvError::NotFound) => {
+                make_cb_error(a.callback_error, PJRT_ERROR_CODE_NOT_FOUND, "key not found")
+            }
+            Err(KvError::Internal(m)) => {
+                make_cb_error(a.callback_error, PJRT_ERROR_CODE_INTERNAL, &m)
+            }
+        }
+    }
+}
 
 /// `PJRT_HostBufferSemantics::kImmutableUntilTransferCompletes`
 const HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES: c_uint = 1;
@@ -1081,6 +1309,18 @@ impl Api {
     }
 
     pub fn create_client(&self) -> Result<Client> {
+        let dist_cfg = DistributedConfig::from_env_or_config()?;
+        let (kv_ptr, num_processes, process_id) = if let Some(ref dcfg) = dist_cfg {
+            let kv = KvStoreClient::start(dcfg)?;
+            (
+                Some(Box::into_raw(Box::new(kv))),
+                dcfg.num_processes,
+                dcfg.process_id,
+            )
+        } else {
+            (None, 1, 0)
+        };
+
         unsafe {
             let create_fn = self
                 .raw()
@@ -1105,7 +1345,7 @@ impl Api {
                 .filter(|s| !s.is_empty());
 
             // Pre-reserve so Vec reallocations never invalidate raw pointers in PJRT_NamedValue.
-            opt_names.reserve(3);
+            opt_names.reserve(5);
             opt_str_vals.reserve(1);
             if let Some(frac) = mem_frac {
                 opt_names.push(b"memory_fraction".to_vec());
@@ -1150,6 +1390,34 @@ impl Api {
                     value_size: val.len(),
                 });
             }
+            if dist_cfg.is_some() {
+                opt_names.push(b"node_id".to_vec());
+                let name = opt_names.last().unwrap();
+                options.push(PJRT_NamedValue {
+                    struct_size: std::mem::size_of::<PJRT_NamedValue>(),
+                    extension_start: ptr::null_mut(),
+                    name: name.as_ptr() as *const c_char,
+                    name_size: name.len(),
+                    ty: PJRT_NamedValue_Type::Int64,
+                    val: PJRT_NamedValue_Union {
+                        int64_value: process_id as i64,
+                    },
+                    value_size: 1,
+                });
+                opt_names.push(b"num_nodes".to_vec());
+                let name = opt_names.last().unwrap();
+                options.push(PJRT_NamedValue {
+                    struct_size: std::mem::size_of::<PJRT_NamedValue>(),
+                    extension_start: ptr::null_mut(),
+                    name: name.as_ptr() as *const c_char,
+                    name_size: name.len(),
+                    ty: PJRT_NamedValue_Type::Int64,
+                    val: PJRT_NamedValue_Union {
+                        int64_value: num_processes as i64,
+                    },
+                    value_size: 1,
+                });
+            }
 
             let mut args: PJRT_Client_Create_Args = std::mem::zeroed();
             args.struct_size = std::mem::size_of::<PJRT_Client_Create_Args>();
@@ -1157,25 +1425,47 @@ impl Api {
                 args.create_options = options.as_ptr();
                 args.num_options = options.len();
             }
+            if let Some(kvp) = kv_ptr {
+                args.kv_get_callback = pjrt_kv_get_cb as *const c_void;
+                args.kv_get_user_arg = kvp as *mut c_void;
+                args.kv_put_callback = pjrt_kv_put_cb as *const c_void;
+                args.kv_put_user_arg = kvp as *mut c_void;
+                args.kv_try_get_callback = pjrt_kv_try_get_cb as *const c_void;
+                args.kv_try_get_user_arg = kvp as *mut c_void;
+            }
             let create_res = self.check_err(create_fn(&mut args));
-            if create_res.is_err() && !options.is_empty() {
-                args.create_options = ptr::null();
-                args.num_options = 0;
-                args.client = ptr::null_mut();
-                self.check_err(create_fn(&mut args))?;
-            } else {
-                create_res?;
+            if let Err(e) = create_res {
+                if dist_cfg.is_some() {
+                    if let Some(kvp) = kv_ptr {
+                        drop(Box::from_raw(kvp));
+                    }
+                    return Err(e);
+                }
+                if !options.is_empty() {
+                    args.create_options = ptr::null();
+                    args.num_options = 0;
+                    args.client = ptr::null_mut();
+                    self.check_err(create_fn(&mut args))?;
+                } else {
+                    return Err(e);
+                }
             }
             drop(options);
             drop(opt_str_vals);
             drop(opt_names);
             if args.client.is_null() {
+                if let Some(kvp) = kv_ptr {
+                    drop(Box::from_raw(kvp));
+                }
                 return Err(Error::msg("PJRT_Client_Create returned null client"));
             }
             let client = Client {
                 raw: Rc::new(ClientRaw {
                     api: *self,
                     ptr: args.client,
+                    kv_store: kv_ptr,
+                    num_processes,
+                    process_id,
                 }),
             };
             Ok(client)
@@ -1186,6 +1476,9 @@ impl Api {
 struct ClientRaw {
     api: Api,
     ptr: *mut PJRT_Client,
+    kv_store: Option<*mut KvStoreClient>,
+    num_processes: usize,
+    process_id: usize,
 }
 
 impl Drop for ClientRaw {
@@ -1199,6 +1492,9 @@ impl Drop for ClientRaw {
                 };
                 let err = destroy_fn(&mut args);
                 let _ = self.api.check_err(err);
+            }
+            if let Some(kvp) = self.kv_store.take() {
+                drop(Box::from_raw(kvp));
             }
         }
     }
@@ -1241,6 +1537,52 @@ impl Client {
 
     pub fn num_devices(&self) -> Result<usize> {
         Ok(self.addressable_devices()?.len())
+    }
+
+    fn all_devices_raw(&self) -> Result<Vec<*mut PJRT_Device>> {
+        unsafe {
+            let Some(devs_fn) = self.raw.api.raw().PJRT_Client_Devices else {
+                return self.addressable_devices();
+            };
+            let mut args = PJRT_Client_Devices_Args {
+                struct_size: std::mem::size_of::<PJRT_Client_Devices_Args>(),
+                extension_start: ptr::null_mut(),
+                client: self.raw.ptr,
+                devices: ptr::null(),
+                num_devices: 0,
+            };
+            self.raw.api.check_err(devs_fn(&mut args))?;
+            if args.num_devices == 0 || args.devices.is_null() {
+                return self.addressable_devices();
+            }
+            let devs = slice::from_raw_parts(args.devices, args.num_devices);
+            Ok(devs.to_vec())
+        }
+    }
+
+    pub fn num_global_devices(&self) -> Result<usize> {
+        Ok(self.all_devices_raw()?.len())
+    }
+
+    pub fn num_processes(&self) -> usize {
+        self.raw.num_processes
+    }
+
+    pub fn process_index(&self) -> usize {
+        unsafe {
+            if let Some(f) = self.raw.api.raw().PJRT_Client_ProcessIndex {
+                let mut args = PJRT_Client_ProcessIndex_Args {
+                    struct_size: PJRT_CLIENT_PROCESS_INDEX_ARGS_STRUCT_SIZE,
+                    extension_start: ptr::null_mut(),
+                    client: self.raw.ptr,
+                    process_index: 0,
+                };
+                if self.raw.api.check_err(f(&mut args)).is_ok() && args.process_index >= 0 {
+                    return args.process_index as usize;
+                }
+            }
+        }
+        self.raw.process_id
     }
 
     pub fn memory_stats(&self, device_idx: usize) -> Result<MemoryStats> {

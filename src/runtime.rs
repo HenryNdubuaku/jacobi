@@ -164,6 +164,57 @@ pub fn backend_name() -> Result<String> {
     Ok(default_engine()?.backend_name().to_string())
 }
 
+/// Configure multi-node PJRT distributed execution before initializing the engine.
+///
+/// Process `0` automatically hosts the lightweight TCP rendezvous store at `coordinator_addr`
+/// (`host:port`), while all processes connect to exchange PJRT/NCCL bootstrap metadata.
+/// Equivalent to setting `JACOBI_COORDINATOR_ADDR`, `JACOBI_NUM_PROCESSES`, and
+/// `JACOBI_PROCESS_ID`.
+pub fn init_distributed(
+    coordinator_addr: impl Into<String>,
+    num_processes: usize,
+    process_id: usize,
+) -> Result<()> {
+    let addr = coordinator_addr.into();
+    if num_processes == 0 {
+        return Err(Error::msg("num_processes must be >= 1"));
+    }
+    if process_id >= num_processes {
+        return Err(Error::msg(format!(
+            "process_id ({}) must be < num_processes ({})",
+            process_id, num_processes
+        )));
+    }
+    if num_processes > 1 && addr.trim().is_empty() {
+        return Err(Error::msg(
+            "coordinator_addr (host:port) must be non-empty for multi-process execution",
+        ));
+    }
+    crate::backend::distributed::set_distributed_config(
+        crate::backend::distributed::DistributedConfig {
+            coordinator_addr: addr,
+            num_processes,
+            process_id,
+        },
+    );
+    Ok(())
+}
+
+/// Return the total number of global PJRT devices across all distributed processes.
+pub fn num_global_devices() -> Result<usize> {
+    default_engine()?.num_global_devices()
+}
+
+/// Return the 0-based index of this process in a distributed multi-node run (`0` on single-node).
+pub fn process_index() -> Result<usize> {
+    Ok(default_engine()?.process_index())
+}
+
+/// Return the total number of processes participating in this run (`1` on single-node).
+pub fn num_processes() -> Result<usize> {
+    Ok(default_engine()?.num_processes())
+}
+
 /// List all addressable PJRT devices on the active default backend.
 pub fn devices() -> Result<Vec<DeviceInfo>> {
     default_engine()?.devices()
@@ -477,6 +528,21 @@ impl Engine {
     /// Return the number of addressable PJRT devices managed by this engine.
     pub fn num_devices(&self) -> Result<usize> {
         self.inner.client.borrow().num_devices()
+    }
+
+    /// Return the total number of global PJRT devices across all distributed processes.
+    pub fn num_global_devices(&self) -> Result<usize> {
+        self.inner.client.borrow().num_global_devices()
+    }
+
+    /// Return the 0-based process index in a multi-node distributed run (`0` on single-node).
+    pub fn process_index(&self) -> usize {
+        self.inner.client.borrow().process_index()
+    }
+
+    /// Return the total number of processes participating in this run (`1` on single-node).
+    pub fn num_processes(&self) -> usize {
+        self.inner.client.borrow().num_processes()
     }
 
     /// Query `PJRT_Device_MemoryStats` for addressable device `device_idx`.

@@ -60,7 +60,8 @@ pub use rng::{
 pub use runtime::{
     Backend, DataLoader, Dataset, DeviceInfo, Engine, EngineConfig, HostData, HostTensor,
     MemoryStats, Prefetcher, all_memory_stats, backend_name, default_engine, devices,
-    installed_accelerator, memory_stats, memory_stats_on, num_devices, set_engine, use_backend,
+    init_distributed, installed_accelerator, memory_stats, memory_stats_on, num_devices,
+    num_global_devices, num_processes, process_index, set_engine, use_backend,
 };
 pub use tensor::{Tensor, einsum, einsum_in};
 pub use transform::{

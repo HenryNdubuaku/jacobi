@@ -434,24 +434,26 @@ impl DeepSeekV4Shard {
             let act = &(gate.silu() * up) * &r_weights.to_bf16().unsqueeze(2);
             moe_dot("ski,skih->sh", &act, &wd_sel).reshape(&[b, t, h])
         } else if e_local > 16 && e_local % 16 == 0 {
-            // Tiled expert loop (16 experts/tile): keeps peak activation & XLA scratchpad tiny!
+            // Tiled expert loop (16 experts/tile), unrolled in Rust so the outer layer
+            // `for_loop` stays single-level and triggers `vjp_checkpointed_while`.
             let tiles = e_local / 16;
             let lr_t = local_routing.to_bf16().transpose(); // [E_local, S]
-            let acc0 = Tensor::zeros(&[s_tok, h]).to_bf16();
-            let acc = for_loop(tiles, acc0, |tile_idx, acc| {
-                let off = &tile_idx * 16.0;
-                let wg = wg_l.dynamic_slice(&off, 16);
-                let wu = wu_l.dynamic_slice(&off, 16);
-                let wd = wd_l.dynamic_slice(&off, 16);
-                let rt = lr_t.dynamic_slice(&off, 16).transpose(); // [S, 16]
+            let mut acc = Tensor::zeros(&[s_tok, h]).to_bf16();
+            for tile in 0..tiles {
+                let start = tile * 16;
+                let end = start + 16;
+                let wg = wg_l.slice_axis(0, start, end);
+                let wu = wu_l.slice_axis(0, start, end);
+                let wd = wd_l.slice_axis(0, start, end);
+                let rt = lr_t.slice_axis(0, start, end).transpose(); // [S, 16]
                 let gate = moe_dot("sh,ehi->sei", &m_in, &wg)
                     .clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
                 let up = moe_dot("sh,ehi->sei", &m_in, &wu)
                     .clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
                 let act = &(gate.silu() * up) * &rt.unsqueeze(2);
                 let delta = moe_dot("sei,eih->sh", &act, &wd);
-                &acc + &delta
-            });
+                acc = &acc + &delta;
+            }
             acc.reshape(&[b, t, h])
         } else {
             let gate =
@@ -554,12 +556,15 @@ fn main() -> Result<()> {
         cfg.num_hidden_layers = layers;
     }
 
-    let avail = num_devices()?;
+    let local_avail = num_devices()?;
+    let global_avail = jacobi::num_global_devices()?;
+    let n_procs = jacobi::num_processes()?;
+    let proc_id = jacobi::process_index()?;
     let requested: Option<usize> = args
         .windows(2)
         .find(|w| w[0] == "--devices")
         .and_then(|w| w[1].parse().ok());
-    let mut ep_size = requested.unwrap_or(avail).min(avail);
+    let mut ep_size = requested.unwrap_or(global_avail).min(global_avail);
     while ep_size > 1
         && (cfg.n_routed_experts % ep_size != 0
             || cfg.vocab_size % ep_size != 0
@@ -568,39 +573,47 @@ fn main() -> Result<()> {
     {
         ep_size /= 2;
     }
+    let local_shards = if n_procs > 1 && ep_size > local_avail {
+        local_avail
+    } else {
+        ep_size
+    };
 
     let total_params = cfg.total_params();
     let bytes_per_exp = if cfg.use_fp8_experts { 1.0 } else { 2.0 };
     let est_gb_per_gpu = (total_params as f64 * bytes_per_exp) / (ep_size as f64 * 1e9);
-    println!(
-        "DeepSeek-V4-Flash ({}, {} layers, {}) on {} x {} (EP={})",
-        if small { "small" } else { "284B-spec" },
-        cfg.num_hidden_layers,
-        if cfg.use_fp8_experts { "FP8 experts + BF16 dense" } else { "BF16" },
-        ep_size,
-        backend_name()?,
-        ep_size
-    );
-    println!(
-        "  hidden={}, heads={}/{} (dim={}, rope={}), mHC={}x{} Sinkhorn, experts={} ({}/GPU, top-{})",
-        cfg.hidden_size,
-        cfg.num_attention_heads,
-        cfg.num_key_value_heads,
-        cfg.head_dim,
-        cfg.qk_rope_head_dim,
-        cfg.hc_mult,
-        cfg.hc_sinkhorn_iters,
-        cfg.n_routed_experts,
-        cfg.n_routed_experts / ep_size,
-        cfg.num_experts_per_tok
-    );
-    println!(
-        "  params: {:.2}B (~{:.2} GB/GPU), batch={}, seq_len={}",
-        total_params as f64 / 1e9,
-        est_gb_per_gpu,
-        batch,
-        seq_len
-    );
+    if proc_id == 0 {
+        println!(
+            "DeepSeek-V4-Flash ({}, {} layers, {}) on {} x {} (EP={}, nodes={})",
+            if small { "small" } else { "284B-spec" },
+            cfg.num_hidden_layers,
+            if cfg.use_fp8_experts { "FP8 experts + BF16 dense" } else { "BF16" },
+            ep_size,
+            backend_name()?,
+            ep_size,
+            n_procs
+        );
+        println!(
+            "  hidden={}, heads={}/{} (dim={}, rope={}), mHC={}x{} Sinkhorn, experts={} ({}/GPU, top-{})",
+            cfg.hidden_size,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            cfg.qk_rope_head_dim,
+            cfg.hc_mult,
+            cfg.hc_sinkhorn_iters,
+            cfg.n_routed_experts,
+            cfg.n_routed_experts / ep_size,
+            cfg.num_experts_per_tok
+        );
+        println!(
+            "  params: {:.2}B (~{:.2} GB/GPU), batch={}, seq_len={}",
+            total_params as f64 / 1e9,
+            est_gb_per_gpu,
+            batch,
+            seq_len
+        );
+    }
 
     manual_seed(42);
     let mesh = Mesh::new(&["ep"], &[ep_size])?;
@@ -752,21 +765,23 @@ fn main() -> Result<()> {
         vec![PartitionSpec::replicated()],
         move |(): ()| DeepSeekV4Shard::init_local(&cfg_init, ep_size),
     );
-    let mut shards = Some(init_fn.call_sharded(vec![(); ep_size])?);
+    let mut shards = Some(init_fn.call_sharded(vec![(); local_shards])?);
     barrier()?;
-    println!(
-        "  initialized {:.2}B weights on {} devices in {:.2}s",
-        total_params as f64 / 1e9,
-        ep_size,
-        t_init.elapsed().as_secs_f64()
-    );
+    if proc_id == 0 {
+        println!(
+            "  initialized {:.2}B weights on {} devices in {:.2}s",
+            total_params as f64 / 1e9,
+            ep_size,
+            t_init.elapsed().as_secs_f64()
+        );
+    }
 
     // 3. Benchmark distributed forward pass (hits AOT-compiled executable immediately)
     let tokens_host: Vec<i32> = (0..(batch * seq_len))
         .map(|i| ((i * 97 + 13) % cfg.vocab_size) as i32)
         .collect();
     let base_ids = Tensor::from_i32(&tokens_host, &[batch, seq_len]);
-    let rep_ids = replicate_n(&base_ids, ep_size)?;
+    let rep_ids = replicate_n(&base_ids, local_shards)?;
 
     if let Some(ref fwd_fn) = fwd_fn {
         let sref = shards.as_ref().unwrap();

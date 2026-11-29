@@ -85,9 +85,9 @@ impl Mesh {
         })
     }
 
-    /// Create a 1D data-parallel mesh spanning all addressable PJRT devices on the default engine.
+    /// Create a 1D data-parallel mesh spanning all global PJRT devices on the default engine.
     pub fn data_parallel(axis_name: &str) -> Result<Self> {
-        let n = default_engine()?.num_devices()?;
+        let n = default_engine()?.num_global_devices()?;
         Self::new(&[axis_name], &[n])
     }
 
@@ -628,22 +628,23 @@ pub fn barrier() -> Result<()> {
     barrier_on(&engine)
 }
 
-/// Synchronize all addressable devices managed by `engine`.
+/// Synchronize all addressable devices (and multi-host processes) managed by `engine`.
 pub fn barrier_on(engine: &Engine) -> Result<()> {
-    let n = engine.num_devices()?;
-    if n <= 1 {
+    let global_n = engine.num_global_devices()?;
+    let local_n = engine.num_devices()?;
+    if global_n <= 1 {
         return Ok(());
     }
-    let group: Vec<String> = (0..n).map(|d| d.to_string()).collect();
+    let group: Vec<String> = (0..global_n).map(|d| d.to_string()).collect();
     let mlir = format!(
         "module {{\n  func.func @main(%0: tensor<i32>) -> (tensor<i32>) {{\n    %1 = \"stablehlo.all_reduce\"(%0) ({{\n    ^bb0(%a: tensor<i32>, %b: tensor<i32>):\n      %c = stablehlo.add %a, %b : tensor<i32>\n      stablehlo.return %c : tensor<i32>\n    }}) {{replica_groups = dense<[[{}]]> : tensor<1x{}xi64>}} : (tensor<i32>) -> tensor<i32>\n    return %1 : tensor<i32>\n  }}\n}}\n",
         group.join(", "),
-        n
+        global_n
     );
-    let exec = engine.compile_with_options(&mlir, n, 1, false)?;
+    let exec = engine.compile_with_options(&mlir, global_n, 1, false)?;
     let token = crate::runtime::HostTensor::scalar_i32(1);
-    let mut bufs = Vec::with_capacity(n);
-    for d in 0..n {
+    let mut bufs = Vec::with_capacity(local_n);
+    for d in 0..local_n {
         bufs.push(engine.upload_on_device(&token, d)?);
     }
     let refs: Vec<Vec<&Buffer>> = bufs.iter().map(|b| vec![b]).collect();
@@ -802,17 +803,37 @@ where
         default_engine()
     }
 
-    fn get_or_compile_local(&self, engine: &Engine, local_example: &I) -> Result<ShardSigKey> {
+    fn local_device_count(&self, engine: &Engine) -> Result<(usize, bool)> {
         let n_devs = self.mesh.size();
-        let avail = engine.num_devices()?;
-        if n_devs > avail {
+        let global_avail = engine.num_global_devices()?;
+        let local_avail = engine.num_devices()?;
+        if n_devs > global_avail {
             return Err(Error::msg(format!(
-                "shard_map mesh {:?} requires {} devices, but only {} addressable PJRT devices are available",
+                "shard_map mesh {:?} requires {} devices, but only {} PJRT devices are available",
                 self.mesh.shape(),
                 n_devs,
-                avail
+                global_avail
             )));
         }
+        let multi_host = engine.num_processes() > 1 && n_devs > local_avail;
+        if multi_host {
+            if n_devs != global_avail {
+                return Err(Error::msg(format!(
+                    "multi-host shard_map mesh {:?} ({} devices) must match global device count ({})",
+                    self.mesh.shape(),
+                    n_devs,
+                    global_avail
+                )));
+            }
+            Ok((local_avail, true))
+        } else {
+            Ok((n_devs, false))
+        }
+    }
+
+    fn get_or_compile_local(&self, engine: &Engine, local_example: &I) -> Result<ShardSigKey> {
+        let n_devs = self.mesh.size();
+        let (local_n, multi_host) = self.local_device_count(engine)?;
         let in_leaves = leaves(local_example);
         for t in &in_leaves {
             t.check()?;
@@ -936,9 +957,13 @@ where
 
         let captured_outer: Vec<ConcreteTensor> =
             trace.captured.into_iter().map(|(_, c)| c).collect();
-        let mut captured_per_device: Vec<Vec<Rc<Buffer>>> = Vec::with_capacity(n_devs);
-        for flat in 0..n_devs {
-            let dev_id = self.mesh.device_ids()[flat];
+        let mut captured_per_device: Vec<Vec<Rc<Buffer>>> = Vec::with_capacity(local_n);
+        for flat in 0..local_n {
+            let dev_id = if multi_host {
+                flat
+            } else {
+                self.mesh.device_ids()[flat]
+            };
             let mut dev_caps = Vec::with_capacity(captured_outer.len());
             for c in &captured_outer {
                 if c.buffer.device_index().unwrap_or(0) == dev_id {
@@ -966,25 +991,31 @@ where
         Ok(key)
     }
 
-    /// Execute directly on already-sharded per-device inputs (`inputs.len() == mesh.size()`),
+    /// Execute directly on already-sharded per-device inputs (`inputs.len() == mesh.size()`,
+    /// or `engine.num_devices()` local shards in multi-host distributed mode),
     /// keeping all weights, activations, and optimizer state device-resident across steps.
     pub fn call_sharded(&self, inputs: Vec<I>) -> Result<Vec<O>> {
-        let n_devs = self.mesh.size();
-        if inputs.len() != n_devs {
+        if inputs.is_empty() {
+            return Err(Error::msg(
+                "shard_map::call_sharded requires at least one per-device shard",
+            ));
+        }
+        let first_leaves = leaves(&inputs[0]);
+        let engine = self.resolve_engine(&first_leaves)?;
+        let (local_n, multi_host) = self.local_device_count(&engine)?;
+        if inputs.len() != local_n {
             return Err(Error::msg(format!(
                 "shard_map::call_sharded expected {} per-device shards for mesh {:?}, got {}",
-                n_devs,
+                local_n,
                 self.mesh.shape(),
                 inputs.len()
             )));
         }
-        let first_leaves = leaves(&inputs[0]);
-        let engine = self.resolve_engine(&first_leaves)?;
         let key = self.get_or_compile_local(&engine, &inputs[0])?;
         drop(first_leaves);
 
         let expected_sig = &key.3;
-        let mut all_dev_leaves: Vec<Vec<Tensor>> = Vec::with_capacity(n_devs);
+        let mut all_dev_leaves: Vec<Vec<Tensor>> = Vec::with_capacity(local_n);
         for (flat, item) in inputs.into_iter().enumerate() {
             let ls = leaves(&item);
             if ls.len() != expected_sig.len() {
@@ -1015,7 +1046,12 @@ where
         let cache = self.cache.borrow();
         let entry = cache.get(&key).unwrap();
 
-        let mut rng_keys_per_dev: Vec<Option<Buffer>> = Vec::with_capacity(n_devs);
+        let proc_offset = if multi_host {
+            engine.process_index() * local_n
+        } else {
+            0
+        };
+        let mut rng_keys_per_dev: Vec<Option<Buffer>> = Vec::with_capacity(local_n);
         if entry.uses_rng {
             let base = crate::rng::take_rng_device_buffer(&engine)?;
             let host = engine.download(&base)?;
@@ -1023,11 +1059,16 @@ where
                 crate::runtime::HostData::U32(v) if v.len() >= 2 => [v[0], v[1]],
                 _ => [0u32, 0u32],
             };
-            for flat in 0..n_devs {
-                let dev_id = self.mesh.device_ids()[flat];
+            for flat in 0..local_n {
+                let dev_id = if multi_host {
+                    flat
+                } else {
+                    self.mesh.device_ids()[flat]
+                };
+                let global_flat = proc_offset + flat;
                 let k = crate::runtime::HostTensor::from_u32(
                     vec![
-                        base_words[0].wrapping_add(flat as u32),
+                        base_words[0].wrapping_add(global_flat as u32),
                         base_words[1].wrapping_add(1),
                     ],
                     vec![2],
@@ -1035,14 +1076,18 @@ where
                 rng_keys_per_dev.push(Some(engine.upload_on_device(&k, dev_id)?));
             }
         } else {
-            for _ in 0..n_devs {
+            for _ in 0..local_n {
                 rng_keys_per_dev.push(None);
             }
         }
 
-        let mut owned_per_dev: Vec<Vec<InputBuf>> = Vec::with_capacity(n_devs);
+        let mut owned_per_dev: Vec<Vec<InputBuf>> = Vec::with_capacity(local_n);
         for (flat, dev_leaves) in all_dev_leaves.into_iter().enumerate() {
-            let dev_id = self.mesh.device_ids()[flat];
+            let dev_id = if multi_host {
+                flat
+            } else {
+                self.mesh.device_ids()[flat]
+            };
             let cap_count = entry.captured_per_device[flat].len();
             let mut dev_bufs =
                 Vec::with_capacity(dev_leaves.len() + cap_count + usize::from(entry.uses_rng));
@@ -1084,7 +1129,7 @@ where
                 let debug_bufs = dev_out.split_off(split_at);
                 for (buf, (label, dt)) in debug_bufs.iter().zip(&entry.debug_meta) {
                     if let Ok(host) = engine.download(buf) {
-                        emit_debug_host(&format!("{}[dev={}]", label, d), &host, *dt);
+                        emit_debug_host(&format!("{}[dev={}]", label, proc_offset + d), &host, *dt);
                     }
                 }
             }
@@ -1101,7 +1146,7 @@ where
             }
         }
 
-        let mut results = Vec::with_capacity(n_devs);
+        let mut results = Vec::with_capacity(local_n);
         for (d, dev_bufs) in all_out_bufs.into_iter().enumerate() {
             let tensors: Vec<Tensor> = dev_bufs
                 .into_iter()
@@ -1111,7 +1156,10 @@ where
                 })
                 .collect();
             for (idx, t) in tensors.iter().enumerate() {
-                check_tensor_nans(&format!("shard_map dev {} output[{}]", d, idx), t)?;
+                check_tensor_nans(
+                    &format!("shard_map dev {} output[{}]", proc_offset + d, idx),
+                    t,
+                )?;
             }
             results.push(unflatten(&entry.out_template, &tensors)?);
         }
