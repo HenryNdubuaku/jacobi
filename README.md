@@ -34,20 +34,17 @@ The git history is preserved for old users of NanoDL and PRs should avoid rebase
 | **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
 | **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
 
-## Production Training 
+## Production Training
 
-Standard AdamW training consumes 3x as much memory as the model weights due to gradients, momentum, and variance. Jacobi's `efficient_grad` and `EfficientAdamW` shrink all three buffers directly inside `jit` and `for_loop`, so instead of storing a dense `M x N` gradient, Jacobi compresses it into two thin matrices `left` (`M x r`) and `right` (`r x N`) whose product `left @ right` reconstructs the update direction. We add numbers for both.
+Standard AdamW training consumes 3x as much memory as the model weights due to gradients, momentum, and variance. Jacobi's `efficient_grad` and `EfficientAdamW` shrink all three buffers directly inside `jit` and `for_loop`, so instead of storing a dense `M x N` gradient, Jacobi compresses it into two thin matrices `left` (`M x r`) and `right` (`r x N`) whose product `left @ right` reconstructs the update direction. This frees up RAM enough to double batch size and saturate GPU compute at full **4K context (`seq_len = 4096`)**. Pretraining time and cost estimates target **Common Corpus (2T tokens)** using on-demand cluster rates (`$42.33/hr` for `8x H200 141GB`, `$71.84/hr` for `16x H200 141GB`).
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch | Sequence | Total Peak RAM | Throughput |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Inkling-2-Mini (26B) | 1x B200 180GB | Single GPU | Forward | FP8 | 128 | 512 | 53.48 GB | 15,982.7 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 128 | 512 | 119.04 GB | 53,936.9 tok/s |
-| Inkling-2-Mini (26B) | 16x RTX PRO 6000 24GB | Expert Parallel | Forward | FP8 | 64 | 512 | 95.20 GB | 7,389.0 tok/s |
-| Inkling-2-Mini (26B) | 16x RTX PRO 6000 24GB | Expert Parallel | Train | FP8 | 16 | 256 | 312.64 GB | 1,705.8 tok/s |
-| Inkling-2-Mini (26B) | 16x RTX PRO 6000 24GB | Expert Parallel | Efficient Train (rank 32) | BF16 | 16 | 256 | 311.68 GB | **1,341.1 tok/s** |
-| DeepSeek-V4-Flash (283B) | 8x H200 141GB | Tensor + Expert Parallel | Forward | FP8 | 128 | 512 | 428.00 GB | 11,978.8 tok/s |
-| DeepSeek-V4-Flash (283B) | 8x H200 141GB | Tensor + Expert Parallel | Train | FP8 | 16 | 256 | 948.40 GB | 1,582.2 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x RTX PRO 6000 24GB | Tensor + Expert Parallel | Forward | FP8 | 32 | 256 | 328.32 GB | 1,861.5 tok/s |
+| Model | Hardware | Parallelism | Mode | Precision | Batch | Total Peak RAM | Throughput | Days (2T Tokens) | Est. Cost |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 42.83 GB | 95,898.5 tok/s | - | - |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 128 | 119.04 GB | 53,936.9 tok/s | - | - |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 64 | 799.68 GB | 11,047.7 tok/s | 2,095 d | $2,128k |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Efficient Train (rank 32) | FP8 | 64 | 802.16 GB | 11,033.9 tok/s | 2,098 d | $2,131k |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Tensor + Expert Parallel | Forward | FP8 | 32 | 1,087.52 GB | 16,065.9 tok/s | - | - |
 
 ## Quick Start
 
@@ -148,6 +145,7 @@ cargo run --release --example cnn
 cargo run --release --example vit
 cargo run --release --example gpt
 cargo run --release --example qwen
+cargo run --release --example gemma4_e4b -- --small
 cargo run --release --example inkling_mini_2_26b -- --small
 cargo run --release --example deepseek_v4_flash -- --small
 cargo run --release --example efficient_grad
@@ -160,6 +158,19 @@ Interactive Jupyter notebooks for VS Code and JupyterLab are in [`notebooks/`](n
 
 ```sh
 cargo test --workspace -- --test-threads=1
+```
+
+## Citation
+
+If you use Jacobi in your research or production workloads, please cite it as
+
+```bibtex
+@software{ndubuaku2026jacobi,
+  author  = {Ndubuaku, Henry},
+  title   = {Jacobi: A Machine Learning Framework for Rust Compiled via XLA and PJRT},
+  year    = {2026},
+  url     = {https://github.com/HenryNdubuaku/jacobi}
+}
 ```
 
 Read the [documentation](https://henryndubuaku.github.io/jacobi/), browse the [examples](https://henryndubuaku.github.io/jacobi/examples/), or point coding agents at [llms.txt](https://henryndubuaku.github.io/jacobi/llms.txt).

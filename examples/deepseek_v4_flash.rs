@@ -383,7 +383,7 @@ impl DeepSeekV4Shard {
 
         // Router with DeepSeek-V4 `sqrtsoftplus` scoring + normalized top-6 weights * 1.5
         let rw = self.router_w.dynamic_slice(layer_idx, 1).squeeze(0).to_f32();
-        let r_scores = m_in.to_f32().matmul(&rw).softplus().sqrt(); // [S, 256]
+        let r_scores = (m_in.to_f32().matmul(&rw).clamp(-30.0, 30.0).softplus() + 1e-6).sqrt(); // [S, 256]
         let (top_vals, top_idx) = r_scores.top_k(cfg.num_experts_per_tok);
         let top_sum = top_vals.sum_axis(1).unsqueeze(1) + 1e-12;
         let r_weights = (&top_vals / &top_sum) * cfg.routed_scaling_factor; // [S, 6]
@@ -543,6 +543,11 @@ fn main() -> Result<()> {
         .find(|w| w[0] == "--runs")
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(5);
+    let lr: f64 = args
+        .windows(2)
+        .find(|w| w[0] == "--lr")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(if small { 1e-4 } else { 1e-5 });
 
     let bname = backend_name()?;
     let native_fp8_dot = matches!(bname.as_str(), "cuda" | "tpu");
@@ -743,7 +748,7 @@ fn main() -> Result<()> {
             },
         );
         let t_eff_aot = Instant::now();
-        let opt_spec = EfficientAdamW::spec_for(&spec_shard, 1e-4, eff_rank);
+        let opt_spec = EfficientAdamW::spec_for(&spec_shard, lr, eff_rank);
         let _ = f.compile_for(&(
             spec_shard.clone(),
             opt_spec,
@@ -874,7 +879,7 @@ fn main() -> Result<()> {
             mesh.clone(),
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
-            move |shard: DeepSeekV4Shard| AdamW::new(&shard, 1e-4),
+            move |shard: DeepSeekV4Shard| AdamW::new(&shard, lr),
         );
         let mut cur_opts = opt_init.call_sharded(cur_shards.clone())?;
         let t_warm = Instant::now();
@@ -940,7 +945,7 @@ fn main() -> Result<()> {
             mesh,
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
-            move |shard: DeepSeekV4Shard| EfficientAdamW::new(&shard, 1e-4, eff_rank),
+            move |shard: DeepSeekV4Shard| EfficientAdamW::new(&shard, lr, eff_rank),
         );
         let mut cur_opts = opt_init.call_sharded(cur_shards.clone())?;
         let eff_gb = cur_opts[0].state_bytes() as f64 / 1e9;
