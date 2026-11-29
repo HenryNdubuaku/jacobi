@@ -37,7 +37,7 @@ Gradually testing all optimisation I stacked up over time and merging in, the gi
 | **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
 | **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput | BF16 MFU | Cost / 1T (Jac / Meg / DS) |
+| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput | BF16 MFU | Cost / 1T (Jacobi / Megatron / DeepSpeed) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s | N/A | N/A |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 174 GB | 36,674 tok/s | 48.5% / 52.0% | **$37.9k** / $39.3k / $49.2k |
