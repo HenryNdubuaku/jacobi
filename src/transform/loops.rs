@@ -15,6 +15,24 @@ pub fn for_loop<S: Module>(steps: usize, init: S, body: impl Fn(Tensor, S) -> S)
     for_loop_traced(steps, init, &body)
 }
 
+pub fn for_loop_selective<S: Module>(
+    steps: usize,
+    ckpt_steps: usize,
+    init: S,
+    body: impl Fn(Tensor, S) -> S,
+) -> S {
+    let ckpt = ckpt_steps.min(steps);
+    let mut state = if ckpt > 0 {
+        for_loop(ckpt, init, &body)
+    } else {
+        init
+    };
+    for i in ckpt..steps {
+        state = body(Tensor::scalar_i64(i as i64), state);
+    }
+    state
+}
+
 pub fn scan<S, X, Y>(xs: &X, init: S, body: impl Fn(S, X) -> (S, Y)) -> (S, Y)
 where
     S: Module,

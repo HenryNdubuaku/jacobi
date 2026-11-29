@@ -110,14 +110,12 @@ struct DeepSeekV4Shard {
     wq_a: Tensor,
     q_norm_g: Tensor,
     wq_b: Tensor,
-    wk: Tensor,
-    wv: Tensor,
+    wkv: Tensor,
     wo_a: Tensor,
     wo_b: Tensor,
 
     moe_norm_g: Tensor,
-    shared_gate: Tensor,
-    shared_up: Tensor,
+    shared_gate_up: Tensor,
     shared_down: Tensor,
     router_w: Tensor,
     w_gate: Tensor,
@@ -178,13 +176,11 @@ impl DeepSeekV4Shard {
             wq_a: Tensor::spec(&[l, h, cfg.q_lora_rank], exp_dt),
             q_norm_g: Tensor::spec(&[l, cfg.q_lora_rank], Dtype::F32),
             wq_b: Tensor::spec(&[l, cfg.q_lora_rank, q_out], exp_dt),
-            wk: Tensor::spec(&[l, h, kv_out], exp_dt),
-            wv: Tensor::spec(&[l, h, kv_out], exp_dt),
+            wkv: Tensor::spec(&[l, h, 2 * kv_out], exp_dt),
             wo_a: Tensor::spec(&[l, q_out, cfg.o_lora_rank], exp_dt),
             wo_b: Tensor::spec(&[l, cfg.o_lora_rank, h], exp_dt),
             moe_norm_g: Tensor::spec(&[l, h], Dtype::F32),
-            shared_gate: Tensor::spec(&[l, h, cfg.moe_intermediate_size], exp_dt),
-            shared_up: Tensor::spec(&[l, h, cfg.moe_intermediate_size], exp_dt),
+            shared_gate_up: Tensor::spec(&[l, h, 2 * cfg.moe_intermediate_size], exp_dt),
             shared_down: Tensor::spec(&[l, cfg.moe_intermediate_size, h], exp_dt),
             router_w: Tensor::spec(&[l, h, cfg.n_routed_experts], Dtype::BF16),
             w_gate: Tensor::spec(&[l, e_local, h, cfg.moe_intermediate_size], exp_dt),
@@ -228,16 +224,15 @@ impl DeepSeekV4Shard {
             wq_b: (Tensor::randn(&[l, cfg.q_lora_rank, q_out])
                 * (1.0 / (cfg.q_lora_rank as f64).sqrt()))
             .cast(exp_dt),
-            wk: (Tensor::randn(&[l, h, kv_out]) * scale).cast(exp_dt),
-            wv: (Tensor::randn(&[l, h, kv_out]) * scale).cast(exp_dt),
+            wkv: (Tensor::randn(&[l, h, 2 * kv_out]) * scale).cast(exp_dt),
             wo_a: (Tensor::randn(&[l, q_out, cfg.o_lora_rank]) * (1.0 / (q_out as f64).sqrt()))
                 .cast(exp_dt),
             wo_b: (Tensor::randn(&[l, cfg.o_lora_rank, h])
                 * (1.0 / (cfg.o_lora_rank as f64).sqrt()))
             .cast(exp_dt),
             moe_norm_g: Tensor::ones(&[l, h]),
-            shared_gate: (Tensor::randn(&[l, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
-            shared_up: (Tensor::randn(&[l, h, cfg.moe_intermediate_size]) * scale).cast(exp_dt),
+            shared_gate_up: (Tensor::randn(&[l, h, 2 * cfg.moe_intermediate_size]) * scale)
+                .cast(exp_dt),
             shared_down: (Tensor::randn(&[l, cfg.moe_intermediate_size, h]) * moe_scale)
                 .cast(exp_dt),
             router_w: (Tensor::randn(&[l, h, cfg.n_routed_experts]) * 0.02).to_bf16(),
@@ -270,11 +265,11 @@ impl DeepSeekV4Shard {
         let an_g = self.attn_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let h_in = rms_norm(&x_attn, &an_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
 
+        let kv_out = cfg.num_key_value_heads * cfg.head_dim;
         let wqa = self.wq_a.dynamic_slice(layer_idx, 1).squeeze(0);
         let qn_g = self.q_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let wqb = self.wq_b.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wk = self.wk.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wv = self.wv.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wkv = self.wkv.dynamic_slice(layer_idx, 1).squeeze(0);
         let woa = self.wo_a.dynamic_slice(layer_idx, 1).squeeze(0);
         let wob = self.wo_b.dynamic_slice(layer_idx, 1).squeeze(0);
 
@@ -282,10 +277,13 @@ impl DeepSeekV4Shard {
         let q = lin(&q_lat, &wqb)
             .reshape(&[b, t, cfg.num_attention_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
-        let k = lin(&h_in, &wk)
+        let kv = lin(&h_in, &wkv);
+        let k = kv
+            .slice_axis(1, 0, kv_out)
             .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
-        let v = lin(&h_in, &wv)
+        let v = kv
+            .slice_axis(1, kv_out, 2 * kv_out)
             .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
 
@@ -311,11 +309,12 @@ impl DeepSeekV4Shard {
         let x_moe = mhc_aggregate(&streams, &pre_m);
         let m_in = rms_norm(&x_moe, &mn_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
 
-        let sg = self.shared_gate.dynamic_slice(layer_idx, 1).squeeze(0);
-        let su = self.shared_up.dynamic_slice(layer_idx, 1).squeeze(0);
+        let sgu = self.shared_gate_up.dynamic_slice(layer_idx, 1).squeeze(0);
         let sd = self.shared_down.dynamic_slice(layer_idx, 1).squeeze(0);
-        let s_gate = lin(&m_in, &sg).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
-        let s_up = lin(&m_in, &su).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
+        let s_both = lin(&m_in, &sgu).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
+        let s_inter = cfg.moe_intermediate_size;
+        let s_gate = s_both.slice_axis(1, 0, s_inter);
+        let s_up = s_both.slice_axis(1, s_inter, 2 * s_inter);
         let shared_out = lin(&(s_gate.silu() * s_up), &sd).reshape(&[b, t, h]);
 
         let rw = self
@@ -366,9 +365,17 @@ impl DeepSeekV4Shard {
             .broadcast_to(&[b, t, cfg.hc_mult, cfg.hidden_size]);
         let rope = RoPE::new(cfg.qk_rope_head_dim, t.max(64));
 
-        let streams = for_loop(cfg.num_hidden_layers, streams0, |layer_idx, st| {
-            self.run_layer(cfg, ep_size, &rope, &layer_idx, &st)
-        });
+        let ckpt_layers = std::env::var("JACOBI_CKPT_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(cfg.num_hidden_layers)
+            .min(cfg.num_hidden_layers);
+        let streams = for_loop_selective(
+            cfg.num_hidden_layers,
+            ckpt_layers,
+            streams0,
+            |layer_idx, st| self.run_layer(cfg, ep_size, &rope, &layer_idx, &st),
+        );
 
         let h_final = streams.to_f32().mean_axis(2).to_bf16();
         rms_norm(&h_final, &self.final_norm_g, cfg.rms_norm_eps)
@@ -403,13 +410,11 @@ fn sync_deepseek_grads(mut g: DeepSeekV4Shard, ep_size: usize, dp_size: usize) -
         g.wq_a = psum_axis(&g.wq_a, "ep");
         g.q_norm_g = psum_axis(&g.q_norm_g, "ep");
         g.wq_b = psum_axis(&g.wq_b, "ep");
-        g.wk = psum_axis(&g.wk, "ep");
-        g.wv = psum_axis(&g.wv, "ep");
+        g.wkv = psum_axis(&g.wkv, "ep");
         g.wo_a = psum_axis(&g.wo_a, "ep");
         g.wo_b = psum_axis(&g.wo_b, "ep");
         g.moe_norm_g = psum_axis(&g.moe_norm_g, "ep");
-        g.shared_gate = psum_axis(&g.shared_gate, "ep");
-        g.shared_up = psum_axis(&g.shared_up, "ep");
+        g.shared_gate_up = psum_axis(&g.shared_gate_up, "ep");
         g.shared_down = psum_axis(&g.shared_down, "ep");
         g.router_w = psum_axis(&g.router_w, "ep");
     }

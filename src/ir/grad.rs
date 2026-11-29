@@ -42,9 +42,39 @@ impl Graph {
         if y.id > stop {
             for id in (stop + 1..=y.id).rev() {
                 if let Some(cots) = while_cots.remove(&id) {
-                    for (input_id, contribution) in self.vjp_checkpointed_while(id, &cots)? {
+                    for (input_id, mut contribution) in self.vjp_checkpointed_while(id, &cots)? {
                         let merged = match cot.remove(&input_id) {
-                            Some(prev) => self.ewise("add", prev, contribution)?,
+                            Some(mut prev) => {
+                                if contribution.dtype == Dtype::F8E5M2
+                                    && prev.dtype != Dtype::F8E5M2
+                                    && DEFER_FP8_GRAD_UNSCALE.with(|c| c.get())
+                                {
+                                    let bf16 = self.convert(&contribution, Dtype::BF16);
+                                    let inv_c = self.constant(FP8_GRAD_INV_SCALE, Dtype::BF16);
+                                    let inv_s = self.broadcast(&inv_c, &bf16.shape);
+                                    contribution = self.ewise("multiply", bf16, inv_s)?;
+                                }
+                                if prev.dtype != contribution.dtype {
+                                    let target = if prev.dtype == Dtype::F64
+                                        || contribution.dtype == Dtype::F64
+                                    {
+                                        Dtype::F64
+                                    } else if prev.dtype == Dtype::F32
+                                        || contribution.dtype == Dtype::F32
+                                    {
+                                        Dtype::F32
+                                    } else {
+                                        Dtype::BF16
+                                    };
+                                    if prev.dtype != target {
+                                        prev = self.convert(&prev, target);
+                                    }
+                                    if contribution.dtype != target {
+                                        contribution = self.convert(&contribution, target);
+                                    }
+                                }
+                                self.ewise("add", prev, contribution)?
+                            }
                             None => contribution,
                         };
                         cot.insert(input_id, merged);
@@ -160,9 +190,30 @@ impl Graph {
                         continue;
                     }
                 }
-                for (input_id, contribution) in self.vjp(id, &g)? {
+                for (input_id, mut contribution) in self.vjp(id, &g)? {
                     let merged = match cot.remove(&input_id) {
-                        Some(prev) => self.ewise("add", prev, contribution)?,
+                        Some(mut prev) => {
+                            if prev.dtype != contribution.dtype {
+                                let target = if prev.dtype == Dtype::F64
+                                    || contribution.dtype == Dtype::F64
+                                {
+                                    Dtype::F64
+                                } else if prev.dtype == Dtype::F32
+                                    || contribution.dtype == Dtype::F32
+                                {
+                                    Dtype::F32
+                                } else {
+                                    Dtype::BF16
+                                };
+                                if prev.dtype != target {
+                                    prev = self.convert(&prev, target);
+                                }
+                                if contribution.dtype != target {
+                                    contribution = self.convert(&contribution, target);
+                                }
+                            }
+                            self.ewise("add", prev, contribution)?
+                        }
                         None => contribution,
                     };
                     cot.insert(input_id, merged);
@@ -1837,6 +1888,7 @@ impl Graph {
                 | Dtype::I64
                 | Dtype::U8
                 | Dtype::U32 => Ok(vec![]),
+                dt if dt.is_fp8_or_fp4() => Ok(vec![(ins[0].id, g.clone())]),
                 _ => Ok(vec![(ins[0].id, self.convert(g, ins[0].dtype))]),
             },
             OpKind::Broadcast(dims) => {

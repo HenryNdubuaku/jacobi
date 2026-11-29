@@ -440,9 +440,17 @@ impl Tensor {
             let val = tr.graph.emit(
                 OpKind::Gather(1),
                 vec![x.val.id, indices.id],
-                shape,
+                shape.clone(),
                 x.val.dtype,
             );
+            let x_numel: usize = x.val.shape.iter().product::<usize>().max(1);
+            let val =
+                if x.val.dtype.is_fp8_or_fp4() && x.val.shape.len() >= 3 && x_numel >= 16_777_216 {
+                    tr.graph
+                        .emit(OpKind::OptBarrier, vec![val.id], shape, x.val.dtype)
+                } else {
+                    val
+                };
             Ok(BVal { val, bdims: 0 })
         })
     }

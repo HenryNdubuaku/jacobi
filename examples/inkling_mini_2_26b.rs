@@ -107,9 +107,7 @@ struct InklingShard {
     final_norm_g: Tensor,
 
     attn_norm_g: Tensor,
-    wq: Tensor,
-    wk: Tensor,
-    wv: Tensor,
+    wqkv: Tensor,
     wo: Tensor,
     sconv_w: Tensor,
     mlp_norm_g: Tensor,
@@ -178,9 +176,7 @@ impl InklingShard {
             lm_head_w: Tensor::spec(&[h, cfg.vocab_size], Dtype::BF16),
             final_norm_g: Tensor::spec(&[h], Dtype::F32),
             attn_norm_g: Tensor::spec(&[l, h], Dtype::F32),
-            wq: Tensor::spec(&[l, h, qd], w_dt),
-            wk: Tensor::spec(&[l, h, kvd], w_dt),
-            wv: Tensor::spec(&[l, h, kvd], w_dt),
+            wqkv: Tensor::spec(&[l, h, qd + 2 * kvd], w_dt),
             wo: Tensor::spec(&[l, qd, h], w_dt),
             sconv_w: Tensor::spec(&[l, cfg.sconv_kernel_size, h], Dtype::BF16),
             mlp_norm_g: Tensor::spec(&[l, h], Dtype::F32),
@@ -213,9 +209,7 @@ impl InklingShard {
             lm_head_w: (Tensor::randn(&[h, cfg.vocab_size]) * 0.02).to_bf16(),
             final_norm_g: Tensor::ones(&[h]),
             attn_norm_g: Tensor::ones(&[l, h]),
-            wq: (Tensor::randn(&[l, h, qd]) * scale).cast(w_dt),
-            wk: (Tensor::randn(&[l, h, kvd]) * scale).cast(w_dt),
-            wv: (Tensor::randn(&[l, h, kvd]) * scale).cast(w_dt),
+            wqkv: (Tensor::randn(&[l, h, qd + 2 * kvd]) * scale).cast(w_dt),
             wo: (Tensor::randn(&[l, qd, h]) * scale).cast(w_dt),
             sconv_w: (Tensor::ones(&[l, cfg.sconv_kernel_size, h])
                 * (1.0 / cfg.sconv_kernel_size as f64))
@@ -243,9 +237,7 @@ impl InklingShard {
         let (b, t, h) = (shape[0], shape[1], shape[2]);
 
         let an_g = self.attn_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wq = self.wq.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wk = self.wk.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wv = self.wv.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wqkv = self.wqkv.dynamic_slice(layer_idx, 1).squeeze(0);
         let wo = self.wo.dynamic_slice(layer_idx, 1).squeeze(0);
         let sc = self.sconv_w.dynamic_slice(layer_idx, 1).squeeze(0);
 
@@ -253,13 +245,19 @@ impl InklingShard {
         let h_conv = causal_short_conv(&h_norm, &sc, cfg.sconv_kernel_size);
         let h_flat = h_conv.reshape(&[b * t, h]);
         let lin = |inp: &Tensor, w: &Tensor| -> Tensor { nn::quantized_matmul(inp, w) };
-        let q = lin(&h_flat, &wq)
+        let qd = cfg.num_attention_heads * cfg.head_dim;
+        let kvd = cfg.num_key_value_heads * cfg.head_dim;
+        let qkv = lin(&h_flat, &wqkv);
+        let q = qkv
+            .slice_axis(1, 0, qd)
             .reshape(&[b, t, cfg.num_attention_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
-        let k = lin(&h_flat, &wk)
+        let k = qkv
+            .slice_axis(1, qd, qd + kvd)
             .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
-        let v = lin(&h_flat, &wv)
+        let v = qkv
+            .slice_axis(1, qd + kvd, qd + 2 * kvd)
             .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
 
@@ -339,7 +337,11 @@ impl InklingShard {
         let pass_table = Tensor::from_i32(&pass_sched, &[total_visits]);
         let gate_table = Tensor::from_f32(&gate_mask_vals, &[total_visits]).to_bf16();
 
-        h = for_loop(total_visits, h, |step_idx, st| {
+        let ckpt_visits = std::env::var("JACOBI_CKPT_LAYERS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(total_visits);
+        h = for_loop_selective(total_visits, ckpt_visits, h, |step_idx, st| {
             let s_idx = step_idx.to_i32().reshape(&[1]);
             let l_idx = layer_table.take(&s_idx).squeeze(0).to_f32();
             let p_idx = pass_table.take(&s_idx).squeeze(0).to_f32();
@@ -385,9 +387,7 @@ fn sync_replicated_inkling_grads(mut g: InklingShard, ep_size: usize) -> Inkling
     g.lm_head_w = psum_axis(&g.lm_head_w, "ep");
     g.final_norm_g = psum_axis(&g.final_norm_g, "ep");
     g.attn_norm_g = psum_axis(&g.attn_norm_g, "ep");
-    g.wq = psum_axis(&g.wq, "ep");
-    g.wk = psum_axis(&g.wk, "ep");
-    g.wv = psum_axis(&g.wv, "ep");
+    g.wqkv = psum_axis(&g.wqkv, "ep");
     g.wo = psum_axis(&g.wo, "ep");
     g.sconv_w = psum_axis(&g.sconv_w, "ep");
     g.mlp_norm_g = psum_axis(&g.mlp_norm_g, "ep");

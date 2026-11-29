@@ -176,62 +176,58 @@ pub(crate) fn tiled_flash_attention_bwd(
 ) -> (Tensor, Tensor, Tensor) {
     let q_shape = q.shape();
     let k_shape = k.shape();
+    let v_shape = v.shape();
     let (b, h_q, s_q, d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
-    let (h_kv, s_kv) = (k_shape[1], k_shape[2]);
+    let (h_kv, s_kv, d_v) = (k_shape[1], k_shape[2], v_shape[3]);
     let dt = q.dtype();
+    let group = h_q / h_kv;
 
-    let (k4, v4) = if h_q == h_kv {
-        (k.clone(), v.clone())
-    } else {
-        let group = h_q / h_kv;
-        (
-            k.unsqueeze(2)
-                .broadcast_to(&[b, h_kv, group, s_kv, d])
-                .reshape(&[b, h_q, s_kv, d]),
-            v.unsqueeze(2)
-                .broadcast_to(&[b, h_kv, group, s_kv, d])
-                .reshape(&[b, h_q, s_kv, d]),
-        )
-    };
-
-    let d_row = (dout.to_f32() * out.to_f32()).sum_axis(3).unsqueeze(3);
+    let d_row = (dout.to_f32() * out.to_f32())
+        .sum_axis(3)
+        .reshape(&[b, h_kv, group, s_q, 1]);
 
     const Q_TILE: usize = 512;
-    let (dq, dk4, dv4) = if causal && s_q == s_kv && s_q >= 2 * Q_TILE && s_q % Q_TILE == 0 {
+    if causal && s_q == s_kv && s_q >= 2 * Q_TILE && s_q % Q_TILE == 0 {
+        let q_g = q.reshape(&[b, h_kv, group, s_q, d]);
+        let dout_g = dout.reshape(&[b, h_kv, group, s_q, d_v]);
         let n_tiles = s_q / Q_TILE;
         let mut dq_blocks: Vec<Tensor> = Vec::with_capacity(n_tiles);
         let mut dk_blocks: Vec<Option<Tensor>> = vec![None; n_tiles];
         let mut dv_blocks: Vec<Option<Tensor>> = vec![None; n_tiles];
+        let gq = group * Q_TILE;
         for t in 0..n_tiles {
             let q_start = t * Q_TILE;
             let k_end = (t + 1) * Q_TILE;
-            let qt = q.slice_axis(2, q_start, k_end);
-            let dot = dout.slice_axis(2, q_start, k_end);
-            let dt_row = d_row.slice_axis(2, q_start, k_end);
-            let kt = k4.slice_axis(2, 0, k_end);
-            let vt = v4.slice_axis(2, 0, k_end);
+            let qt = q_g.slice_axis(3, q_start, k_end).reshape(&[b, h_kv, gq, d]);
+            let dot = dout_g
+                .slice_axis(3, q_start, k_end)
+                .reshape(&[b, h_kv, gq, d_v]);
+            let dt_row = d_row.slice_axis(3, q_start, k_end);
+            let kt = k.slice_axis(2, 0, k_end);
+            let vt = v.slice_axis(2, 0, k_end);
 
             let kt_t = kt.permute(&[0, 1, 3, 2]);
-            let mut sc = if dt.is_low_precision() {
+            let sc_raw = if dt.is_low_precision() {
                 qt.matmul_in(&kt_t, dt).to_f32() * scale
             } else {
                 qt.matmul(&kt_t) * scale
             };
+            let mut sc = sc_raw.reshape(&[b, h_kv, group, Q_TILE, k_end]);
             let q_pos =
-                Tensor::arange(q_start as f64, k_end as f64, 1.0).reshape(&[1, 1, Q_TILE, 1]);
-            let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, k_end]);
+                Tensor::arange(q_start as f64, k_end as f64, 1.0).reshape(&[1, 1, 1, Q_TILE, 1]);
+            let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
             sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
             let p = sc.softmax();
 
-            let p_lo = if dt.is_low_precision() {
-                p.to_dtype(dt)
+            let p_flat = if dt.is_low_precision() {
+                p.to_dtype(dt).reshape(&[b, h_kv, gq, k_end])
             } else {
-                p.clone()
+                p.reshape(&[b, h_kv, gq, k_end])
             };
             let dv_t = if dt.is_low_precision() {
-                p_lo.permute(&[0, 1, 3, 2]).matmul_in(&dot, dt)
+                p_flat.permute(&[0, 1, 3, 2]).matmul_in(&dot, dt)
             } else {
-                p_lo.permute(&[0, 1, 3, 2]).matmul(&dot)
+                p_flat.permute(&[0, 1, 3, 2]).matmul(&dot)
             };
 
             let vt_t = vt.permute(&[0, 1, 3, 2]);
@@ -239,22 +235,24 @@ pub(crate) fn tiled_flash_attention_bwd(
                 dot.matmul_in(&vt_t, dt).to_f32()
             } else {
                 dot.matmul(&vt_t)
-            };
+            }
+            .reshape(&[b, h_kv, group, Q_TILE, k_end]);
             let ds_f32 = &p * &(dp - &dt_row) * scale;
-            let ds = if dt.is_low_precision() {
-                ds_f32.to_dtype(dt)
+            let ds_flat = if dt.is_low_precision() {
+                ds_f32.to_dtype(dt).reshape(&[b, h_kv, gq, k_end])
             } else {
-                ds_f32
+                ds_f32.reshape(&[b, h_kv, gq, k_end])
             };
             let dq_t = if dt.is_low_precision() {
-                ds.matmul_in(&kt, dt)
+                ds_flat.matmul_in(&kt, dt)
             } else {
-                ds.matmul(&kt)
-            };
+                ds_flat.matmul(&kt)
+            }
+            .reshape(&[b, h_kv, group, Q_TILE, d]);
             let dk_t = if dt.is_low_precision() {
-                ds.permute(&[0, 1, 3, 2]).matmul_in(&qt, dt)
+                ds_flat.permute(&[0, 1, 3, 2]).matmul_in(&qt, dt)
             } else {
-                ds.permute(&[0, 1, 3, 2]).matmul(&qt)
+                ds_flat.permute(&[0, 1, 3, 2]).matmul(&qt)
             };
 
             dq_blocks.push(dq_t);
@@ -278,75 +276,63 @@ pub(crate) fn tiled_flash_attention_bwd(
         let dv_v: Vec<Tensor> = dv_blocks.into_iter().map(|o| o.unwrap()).collect();
         let dk_refs: Vec<&Tensor> = dk_v.iter().collect();
         let dv_refs: Vec<&Tensor> = dv_v.iter().collect();
-        (
-            Tensor::concat(&dq_refs, 2),
+        return (
+            Tensor::concat(&dq_refs, 3).reshape(&[b, h_q, s_q, d]),
             Tensor::concat(&dk_refs, 2),
             Tensor::concat(&dv_refs, 2),
-        )
-    } else {
-        let kt_t = k4.permute(&[0, 1, 3, 2]);
-        let mut sc = if dt.is_low_precision() {
-            q.matmul_in(&kt_t, dt).to_f32() * scale
-        } else {
-            q.matmul(&kt_t) * scale
-        };
-        if causal {
-            let q_pos = Tensor::arange(0.0, s_q as f64, 1.0).reshape(&[1, 1, s_q, 1]);
-            let k_pos = Tensor::arange(0.0, s_kv as f64, 1.0).reshape(&[1, 1, 1, s_kv]);
-            sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
-        }
-        let p = sc.softmax();
-        let p_lo = if dt.is_low_precision() {
-            p.to_dtype(dt)
-        } else {
-            p.clone()
-        };
-        let dv4 = if dt.is_low_precision() {
-            p_lo.permute(&[0, 1, 3, 2]).matmul_in(dout, dt)
-        } else {
-            p_lo.permute(&[0, 1, 3, 2]).matmul(dout)
-        };
-        let vt_t = v4.permute(&[0, 1, 3, 2]);
-        let dp = if dt.is_low_precision() {
-            dout.matmul_in(&vt_t, dt).to_f32()
-        } else {
-            dout.matmul(&vt_t)
-        };
-        let ds_f32 = &p * &(dp - &d_row) * scale;
-        let ds = if dt.is_low_precision() {
-            ds_f32.to_dtype(dt)
-        } else {
-            ds_f32
-        };
-        let dq = if dt.is_low_precision() {
-            ds.matmul_in(&k4, dt)
-        } else {
-            ds.matmul(&k4)
-        };
-        let dk4 = if dt.is_low_precision() {
-            ds.permute(&[0, 1, 3, 2]).matmul_in(q, dt)
-        } else {
-            ds.permute(&[0, 1, 3, 2]).matmul(q)
-        };
-        (dq, dk4, dv4)
-    };
-
-    if h_q == h_kv {
-        (dq, dk4, dv4)
-    } else {
-        let group = h_q / h_kv;
-        let dk = dk4
-            .reshape(&[b, h_kv, group, s_kv, d])
-            .to_f32()
-            .sum_axis(2)
-            .cast(dt);
-        let dv = dv4
-            .reshape(&[b, h_kv, group, s_kv, d])
-            .to_f32()
-            .sum_axis(2)
-            .cast(dt);
-        (dq, dk, dv)
+        );
     }
+
+    let q_flat = q.reshape(&[b, h_kv, group * s_q, d]);
+    let dout_flat = dout.reshape(&[b, h_kv, group * s_q, d_v]);
+    let kt_t = k.permute(&[0, 1, 3, 2]);
+    let sc_raw = if dt.is_low_precision() {
+        q_flat.matmul_in(&kt_t, dt).to_f32() * scale
+    } else {
+        q_flat.matmul(&kt_t) * scale
+    };
+    let mut sc = sc_raw.reshape(&[b, h_kv, group, s_q, s_kv]);
+    if causal {
+        let q_pos = Tensor::arange(0.0, s_q as f64, 1.0).reshape(&[1, 1, 1, s_q, 1]);
+        let k_pos = Tensor::arange(0.0, s_kv as f64, 1.0).reshape(&[1, 1, 1, 1, s_kv]);
+        sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
+    }
+    let p = sc.softmax();
+    let p_flat = if dt.is_low_precision() {
+        p.to_dtype(dt).reshape(&[b, h_kv, group * s_q, s_kv])
+    } else {
+        p.reshape(&[b, h_kv, group * s_q, s_kv])
+    };
+    let dv = if dt.is_low_precision() {
+        p_flat.permute(&[0, 1, 3, 2]).matmul_in(&dout_flat, dt)
+    } else {
+        p_flat.permute(&[0, 1, 3, 2]).matmul(&dout_flat)
+    };
+    let vt_t = v.permute(&[0, 1, 3, 2]);
+    let dp = if dt.is_low_precision() {
+        dout_flat.matmul_in(&vt_t, dt).to_f32()
+    } else {
+        dout_flat.matmul(&vt_t)
+    }
+    .reshape(&[b, h_kv, group, s_q, s_kv]);
+    let ds_f32 = &p * &(dp - &d_row) * scale;
+    let ds_flat = if dt.is_low_precision() {
+        ds_f32.to_dtype(dt).reshape(&[b, h_kv, group * s_q, s_kv])
+    } else {
+        ds_f32.reshape(&[b, h_kv, group * s_q, s_kv])
+    };
+    let dq = if dt.is_low_precision() {
+        ds_flat.matmul_in(k, dt)
+    } else {
+        ds_flat.matmul(k)
+    }
+    .reshape(&[b, h_q, s_q, d]);
+    let dk = if dt.is_low_precision() {
+        ds_flat.permute(&[0, 1, 3, 2]).matmul_in(&q_flat, dt)
+    } else {
+        ds_flat.permute(&[0, 1, 3, 2]).matmul(&q_flat)
+    };
+    (dq, dk, dv)
 }
 
 pub fn flash_attention(
@@ -395,11 +381,63 @@ pub fn flash_attention(
     }
 
     let orig_dtype = q.dtype();
+    let group = h_q / h_kv;
+
+    const Q_TILE: usize = 512;
+    if causal && s_q == s_kv && s_q >= 2 * Q_TILE && s_q % Q_TILE == 0 {
+        return crate::transform::custom_vjp(
+            &(q.clone(), k.clone(), v.clone()),
+            move |(q_in, k_in, v_in)| {
+                let q_g = q_in.reshape(&[b, h_kv, group, s_q, d]);
+                let n_tiles = s_q / Q_TILE;
+                let gq = group * Q_TILE;
+                let mut tiles = Vec::with_capacity(n_tiles);
+                for t in 0..n_tiles {
+                    let q_start = t * Q_TILE;
+                    let k_end = (t + 1) * Q_TILE;
+                    let qt = q_g.slice_axis(3, q_start, k_end).reshape(&[b, h_kv, gq, d]);
+                    let kt_chunk = k_in.slice_axis(2, 0, k_end);
+                    let vt_chunk = v_in.slice_axis(2, 0, k_end);
+                    let kt_t = kt_chunk.permute(&[0, 1, 3, 2]);
+                    let sc_raw = if orig_dtype.is_low_precision() {
+                        qt.matmul_in(&kt_t, orig_dtype).to_f32() * scale_val
+                    } else {
+                        qt.matmul(&kt_t) * scale_val
+                    };
+                    let mut sc = sc_raw.reshape(&[b, h_kv, group, Q_TILE, k_end]);
+                    let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
+                        .reshape(&[1, 1, 1, Q_TILE, 1]);
+                    let k_pos =
+                        Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
+                    sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
+                    let probs = sc.softmax();
+                    let p_flat = if orig_dtype.is_low_precision() {
+                        probs.to_dtype(orig_dtype).reshape(&[b, h_kv, gq, k_end])
+                    } else {
+                        probs.reshape(&[b, h_kv, gq, k_end])
+                    };
+                    let out_t = if orig_dtype.is_low_precision() {
+                        p_flat.matmul_in(&vt_chunk, orig_dtype)
+                    } else {
+                        p_flat.matmul(&vt_chunk)
+                    }
+                    .reshape(&[b, h_kv, group, Q_TILE, d_v]);
+                    tiles.push(out_t);
+                }
+                let tile_refs: Vec<&Tensor> = tiles.iter().collect();
+                let out = Tensor::concat(&tile_refs, 3).reshape(&[b, h_q, s_q, d_v]);
+                (out.clone(), (q_in, k_in, v_in, out))
+            },
+            move |(q_s, k_s, v_s, out_s), dout| {
+                let dout_dt = dout.cast(orig_dtype);
+                tiled_flash_attention_bwd(&q_s, &k_s, &v_s, &out_s, &dout_dt, true, scale_val)
+            },
+        );
+    }
 
     let (k4, v4) = if h_q == h_kv {
         (k.clone(), v.clone())
     } else {
-        let group = h_q / h_kv;
         let k_exp = k
             .unsqueeze(2)
             .broadcast_to(&[b, h_kv, group, s_kv, d])
@@ -410,44 +448,6 @@ pub fn flash_attention(
             .reshape(&[b, h_q, s_kv, d_v]);
         (k_exp, v_exp)
     };
-
-    const Q_TILE: usize = 512;
-    if causal && s_q == s_kv && s_q >= 2 * Q_TILE && s_q % Q_TILE == 0 {
-        let n_tiles = s_q / Q_TILE;
-        let mut tiles = Vec::with_capacity(n_tiles);
-        for t in 0..n_tiles {
-            let q_start = t * Q_TILE;
-            let k_end = (t + 1) * Q_TILE;
-            let qt = q.slice_axis(2, q_start, k_end);
-            let kt_chunk = k4.slice_axis(2, 0, k_end);
-            let vt_chunk = v4.slice_axis(2, 0, k_end);
-            let out_t = crate::transform::remat(
-                |(qt, kt_c, vt_c): (Tensor, Tensor, Tensor)| {
-                    let kt_t = kt_c.permute(&[0, 1, 3, 2]);
-                    let mut sc = if orig_dtype.is_low_precision() {
-                        qt.matmul_in(&kt_t, orig_dtype).to_f32() * scale_val
-                    } else {
-                        qt.matmul(&kt_t) * scale_val
-                    };
-                    let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
-                        .reshape(&[1, 1, Q_TILE, 1]);
-                    let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, k_end]);
-                    let m = k_pos.le(&q_pos).where_scalars(0.0, -1e9);
-                    sc = sc + m;
-                    let probs = sc.softmax();
-                    if orig_dtype.is_low_precision() {
-                        probs.to_dtype(orig_dtype).matmul_in(&vt_c, orig_dtype)
-                    } else {
-                        probs.matmul(&vt_c)
-                    }
-                },
-                &(qt, kt_chunk, vt_chunk),
-            );
-            tiles.push(out_t);
-        }
-        let tile_refs: Vec<&Tensor> = tiles.iter().collect();
-        return Tensor::concat(&tile_refs, 2);
-    }
 
     let mask = if causal {
         let q_pos = Tensor::arange(0.0, s_q as f64, 1.0).reshape(&[1, 1, s_q, 1]);

@@ -85,14 +85,11 @@ struct Gemma4Model {
     input_norm_g: Tensor,
     q_norm_g: Tensor,
     k_norm_g: Tensor,
-    wq: Tensor,
-    wk: Tensor,
-    wv: Tensor,
+    wqkv: Tensor,
     wo: Tensor,
     post_attn_norm_g: Tensor,
     pre_ff_norm_g: Tensor,
-    w_gate: Tensor,
-    w_up: Tensor,
+    w_gate_up: Tensor,
     w_down: Tensor,
     post_ff_norm_g: Tensor,
     ple_gate_w: Tensor,
@@ -129,14 +126,11 @@ impl Gemma4Model {
             input_norm_g: Tensor::spec(&[l, h], Dtype::F32),
             q_norm_g: Tensor::spec(&[l, cfg.head_dim], Dtype::F32),
             k_norm_g: Tensor::spec(&[l, cfg.head_dim], Dtype::F32),
-            wq: Tensor::spec(&[l, h, qd], w_dt),
-            wk: Tensor::spec(&[l, h, kvd], w_dt),
-            wv: Tensor::spec(&[l, h, kvd], w_dt),
+            wqkv: Tensor::spec(&[l, h, qd + 2 * kvd], w_dt),
             wo: Tensor::spec(&[l, qd, h], w_dt),
             post_attn_norm_g: Tensor::spec(&[l, h], Dtype::F32),
             pre_ff_norm_g: Tensor::spec(&[l, h], Dtype::F32),
-            w_gate: Tensor::spec(&[l, h, cfg.intermediate_size], w_dt),
-            w_up: Tensor::spec(&[l, h, cfg.intermediate_size], w_dt),
+            w_gate_up: Tensor::spec(&[l, h, 2 * cfg.intermediate_size], w_dt),
             w_down: Tensor::spec(&[l, cfg.intermediate_size, h], w_dt),
             post_ff_norm_g: Tensor::spec(&[l, h], Dtype::F32),
             ple_gate_w: Tensor::spec(&[l, h, cfg.ple_dim], w_dt),
@@ -168,14 +162,11 @@ impl Gemma4Model {
             input_norm_g: Tensor::ones(&[l, h]),
             q_norm_g: Tensor::ones(&[l, cfg.head_dim]),
             k_norm_g: Tensor::ones(&[l, cfg.head_dim]),
-            wq: (Tensor::randn(&[l, h, qd]) * scale).cast(w_dt),
-            wk: (Tensor::randn(&[l, h, kvd]) * scale).cast(w_dt),
-            wv: (Tensor::randn(&[l, h, kvd]) * scale).cast(w_dt),
+            wqkv: (Tensor::randn(&[l, h, qd + 2 * kvd]) * scale).cast(w_dt),
             wo: (Tensor::randn(&[l, qd, h]) * (1.0 / (qd as f64).sqrt())).cast(w_dt),
             post_attn_norm_g: Tensor::ones(&[l, h]),
             pre_ff_norm_g: Tensor::ones(&[l, h]),
-            w_gate: (Tensor::randn(&[l, h, cfg.intermediate_size]) * scale).cast(w_dt),
-            w_up: (Tensor::randn(&[l, h, cfg.intermediate_size]) * scale).cast(w_dt),
+            w_gate_up: (Tensor::randn(&[l, h, 2 * cfg.intermediate_size]) * scale).cast(w_dt),
             w_down: (Tensor::randn(&[l, cfg.intermediate_size, h]) * mlp_scale).cast(w_dt),
             post_ff_norm_g: Tensor::ones(&[l, h]),
             ple_gate_w: (Tensor::randn(&[l, h, cfg.ple_dim]) * scale).cast(w_dt),
@@ -199,26 +190,27 @@ impl Gemma4Model {
         let shape = x.shape();
         let (b, t, h) = (shape[0], shape[1], shape[2]);
 
+        let qd = cfg.num_attention_heads * cfg.head_dim;
+        let kvd = cfg.num_key_value_heads * cfg.head_dim;
         let in_g = self.input_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let qn_g = self.q_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
         let kn_g = self.k_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wq = self.wq.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wk = self.wk.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wv = self.wv.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wqkv = self.wqkv.dynamic_slice(layer_idx, 1).squeeze(0);
         let wo = self.wo.dynamic_slice(layer_idx, 1).squeeze(0);
         let post_a_g = self.post_attn_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
 
         let h_in = rms_norm(x, &in_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
-        let q = self
-            .lin(cfg, &h_in, &wq)
+        let qkv = self.lin(cfg, &h_in, &wqkv);
+        let q = qkv
+            .slice_axis(1, 0, qd)
             .reshape(&[b, t, cfg.num_attention_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
-        let k = self
-            .lin(cfg, &h_in, &wk)
+        let k = qkv
+            .slice_axis(1, qd, qd + kvd)
             .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
-        let v = self
-            .lin(cfg, &h_in, &wv)
+        let v = qkv
+            .slice_axis(1, qd + kvd, qd + 2 * kvd)
             .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
 
@@ -232,14 +224,15 @@ impl Gemma4Model {
         let x = x + &rms_norm(&attn, &post_a_g, cfg.rms_norm_eps);
 
         let pre_f_g = self.pre_ff_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wg = self.w_gate.dynamic_slice(layer_idx, 1).squeeze(0);
-        let wu = self.w_up.dynamic_slice(layer_idx, 1).squeeze(0);
+        let w_gu = self.w_gate_up.dynamic_slice(layer_idx, 1).squeeze(0);
         let wd = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0);
         let post_f_g = self.post_ff_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
 
         let f_in = rms_norm(&x, &pre_f_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
-        let gate = self.lin(cfg, &f_in, &wg).gelu();
-        let up = self.lin(cfg, &f_in, &wu);
+        let gu = self.lin(cfg, &f_in, &w_gu);
+        let inter = cfg.intermediate_size;
+        let gate = gu.slice_axis(1, 0, inter).gelu();
+        let up = gu.slice_axis(1, inter, 2 * inter);
         let mlp = self.lin(cfg, &(gate * up), &wd).reshape(&[b, t, h]);
         let x = &x + &rms_norm(&mlp, &post_f_g, cfg.rms_norm_eps);
 
@@ -278,7 +271,12 @@ impl Gemma4Model {
 
         let rope = RoPE::new(cfg.head_dim, t.max(64));
 
-        let h_final = for_loop(l, h0, |layer_idx, st| {
+        let ckpt_layers = std::env::var("JACOBI_CKPT_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(l)
+            .min(l);
+        let h_final = for_loop_selective(l, ckpt_layers, h0, |layer_idx, st| {
             self.run_layer(cfg, &rope, &ple_all, &layer_idx, &st)
         });
 

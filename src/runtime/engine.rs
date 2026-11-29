@@ -317,7 +317,29 @@ fn ensure_backend_plugin(name: &str, auto_download: bool) -> Result<String> {
     install_backend(name)
 }
 
-fn load_client(plugin_path: &str) -> Result<(Api, Client)> {
+fn apply_default_cuda_xla_flags() {
+    if std::env::var_os("JACOBI_DISABLE_DEFAULT_XLA_FLAGS").is_some() {
+        return;
+    }
+    let cur = std::env::var("XLA_FLAGS").unwrap_or_default();
+    let mut additions = Vec::new();
+    if !cur.contains("xla_gpu_all_reduce_combine_threshold_bytes") {
+        additions.push("--xla_gpu_all_reduce_combine_threshold_bytes=1073741824");
+    }
+    if !additions.is_empty() {
+        let joined = if cur.trim().is_empty() {
+            additions.join(" ")
+        } else {
+            format!("{} {}", cur.trim(), additions.join(" "))
+        };
+        unsafe { std::env::set_var("XLA_FLAGS", joined) };
+    }
+}
+
+fn load_client(plugin_path: &str, backend_name: &str) -> Result<(Api, Client)> {
+    if backend_name == "cuda" {
+        apply_default_cuda_xla_flags();
+    }
     let api = Api::load(plugin_path).map_err(|e| {
         Error::msg(format!(
             "cannot load PJRT plugin at {}: {}{}",
@@ -350,7 +372,7 @@ fn resolve_and_load(config: &EngineConfig) -> Result<(String, String, Api, Clien
             } else {
                 "cpu"
             };
-            let (api, client) = load_client(&s)?;
+            let (api, client) = load_client(&s, name)?;
             Ok((s, name.to_string(), api, client))
         }
         Backend::Auto => {
@@ -363,7 +385,7 @@ fn resolve_and_load(config: &EngineConfig) -> Result<(String, String, Api, Clien
                 std::env::var("JACOBI_BACKEND").or_else(|_| std::env::var("VECTOR_BACKEND"))
             {
                 let path = ensure_backend_plugin(&b, auto_dl)?;
-                let (api, client) = load_client(&path)?;
+                let (api, client) = load_client(&path, &b)?;
                 return Ok((path, b, api, client));
             }
 
@@ -371,7 +393,7 @@ fn resolve_and_load(config: &EngineConfig) -> Result<(String, String, Api, Clien
                 .or_else(|| detect_backends().into_iter().find(|&b| b != "cpu"));
             if let Some(accel) = candidate_accel {
                 match ensure_backend_plugin(accel, auto_dl).and_then(|p| {
-                    let (api, client) = load_client(&p)?;
+                    let (api, client) = load_client(&p, accel)?;
                     Ok((p, api, client))
                 }) {
                     Ok((path, api, client)) => return Ok((path, accel.to_string(), api, client)),
@@ -384,13 +406,13 @@ fn resolve_and_load(config: &EngineConfig) -> Result<(String, String, Api, Clien
                 }
             }
             let cpu_path = ensure_backend_plugin("cpu", auto_dl)?;
-            let (api, client) = load_client(&cpu_path)?;
+            let (api, client) = load_client(&cpu_path, "cpu")?;
             Ok((cpu_path, "cpu".to_string(), api, client))
         }
         other => {
             let name = other.name();
             let path = ensure_backend_plugin(name, auto_dl)?;
-            let (api, client) = load_client(&path)?;
+            let (api, client) = load_client(&path, name)?;
             Ok((path, name.to_string(), api, client))
         }
     }
