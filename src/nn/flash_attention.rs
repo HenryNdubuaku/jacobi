@@ -258,7 +258,14 @@ pub(crate) fn tiled_flash_attention_bwd(
             let (kq, ik) = quant_e4m3(k);
             let (vq, iv) = quant_e4m3(v);
             let (doq, ido) = quant_e4m3(&dout_g);
-            Some((qq, iq, kq, ik, vq, iv, doq, ido))
+            let kq_t = kq.permute(&[0, 1, 3, 2]);
+            Some((qq, iq, kq, kq_t, ik, vq, iv, doq, ido))
+        } else {
+            None
+        };
+
+        let bf16_kv_t = if fp8_cached.is_none() {
+            Some((k.permute(&[0, 1, 3, 2]), v.permute(&[0, 1, 3, 2])))
         } else {
             None
         };
@@ -272,6 +279,7 @@ pub(crate) fn tiled_flash_attention_bwd(
                 ref qq_all,
                 ref iq,
                 ref kq_all,
+                ref kq_t_all,
                 ref ik,
                 ref vq_all,
                 ref iv,
@@ -286,6 +294,7 @@ pub(crate) fn tiled_flash_attention_bwd(
                     .slice_axis(3, q_start, k_end)
                     .reshape(&[b, h_kv, gq, d_v]);
                 let kt_q = kq_all.slice_axis(2, 0, k_end);
+                let kt_q_t = kq_t_all.slice_axis(3, 0, k_end);
                 let vt_q = vq_all.slice_axis(2, 0, k_end);
 
                 let sc_raw = crate::tensor::einsum_in(
@@ -333,7 +342,6 @@ pub(crate) fn tiled_flash_attention_bwd(
                 let (ds_q_5, ids) = quant_e5m2(&ds_f32);
                 let ds_q = ds_q_5.reshape(&[b, h_kv, gq, k_end]);
 
-                let kt_q_t = kt_q.permute(&[0, 1, 3, 2]);
                 let dq_raw = crate::tensor::einsum_in(
                     "bhgk,bhdk->bhgd",
                     &[&ds_q, &kt_q_t],
@@ -355,10 +363,9 @@ pub(crate) fn tiled_flash_attention_bwd(
                 let dot = dout_g
                     .slice_axis(3, q_start, k_end)
                     .reshape(&[b, h_kv, gq, d_v]);
+                let (k_t_all, v_t_all) = bf16_kv_t.as_ref().unwrap();
                 let kt = k.slice_axis(2, 0, k_end);
-                let vt = v.slice_axis(2, 0, k_end);
-
-                let kt_t = kt.permute(&[0, 1, 3, 2]);
+                let kt_t = k_t_all.slice_axis(3, 0, k_end);
                 let sc_raw = if dt.is_low_precision() {
                     qt.matmul_in(&kt_t, dt).to_f32() * scale
                 } else {
@@ -387,7 +394,7 @@ pub(crate) fn tiled_flash_attention_bwd(
                     p_flat.permute(&[0, 1, 3, 2]).matmul(&dot)
                 };
 
-                let vt_t = vt.permute(&[0, 1, 3, 2]);
+                let vt_t = v_t_all.slice_axis(3, 0, k_end);
                 let dp = if dt.is_low_precision() {
                     dot.matmul_in(&vt_t, dt).to_f32()
                 } else {
@@ -547,6 +554,12 @@ pub fn flash_attention(
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v >= 64)
         .unwrap_or(512);
+    let use_fp8_fwd = orig_dtype == crate::ir::graph::Dtype::BF16
+        && std::env::var("JACOBI_FMHA_FWD_FP8").ok().as_deref() == Some("1")
+        && matches!(
+            crate::runtime::backend_name().ok().as_deref(),
+            Some("cuda" | "tpu")
+        );
     if causal && s_q == s_kv && s_q >= 2 * q_tile && s_q % q_tile == 0 {
         return crate::transform::custom_vjp(
             &(q.clone(), k.clone(), v.clone()),
@@ -556,40 +569,112 @@ pub fn flash_attention(
                 let gq = group * q_tile;
                 let mut tiles = Vec::with_capacity(n_tiles);
                 let mut lse_tiles = Vec::with_capacity(n_tiles);
+                let fp8_fwd_cached = if use_fp8_fwd {
+                    let quant = |t: &Tensor| -> (Tensor, Tensor) {
+                        let f = t.to_f32();
+                        let amax = f.abs().max().max_scalar(1e-12);
+                        let qmax = crate::ir::graph::Dtype::F8E4M3FN.max_finite();
+                        let sc = &Tensor::scalar(qmax) / &amax;
+                        let inv = &amax / qmax;
+                        let qv = (&f * &sc)
+                            .clamp(-qmax, qmax)
+                            .cast(crate::ir::graph::Dtype::F8E4M3FN);
+                        (qv, inv)
+                    };
+                    let (qq, iq) = quant(&q_g);
+                    let (kq, ik) = quant(&k_in);
+                    let (vq, iv) = quant(&v_in);
+                    let vq_t = vq.permute(&[0, 1, 3, 2]);
+                    Some((qq, iq, kq, ik, vq_t, iv))
+                } else {
+                    None
+                };
+                let k_t_all = if fp8_fwd_cached.is_none() {
+                    Some(k_in.permute(&[0, 1, 3, 2]))
+                } else {
+                    None
+                };
                 for t in 0..n_tiles {
                     let q_start = t * q_tile;
                     let k_end = (t + 1) * q_tile;
-                    let qt = q_g.slice_axis(3, q_start, k_end).reshape(&[b, h_kv, gq, d]);
-                    let kt_chunk = k_in.slice_axis(2, 0, k_end);
-                    let vt_chunk = v_in.slice_axis(2, 0, k_end);
-                    let kt_t = kt_chunk.permute(&[0, 1, 3, 2]);
-                    let sc_raw = if orig_dtype.is_low_precision() {
-                        qt.matmul_in(&kt_t, orig_dtype).to_f32() * scale_val
+                    let (out_t, lse_t) = if let Some((
+                        ref qq_all,
+                        ref iq,
+                        ref kq_all,
+                        ref ik,
+                        ref vq_t_all,
+                        ref iv,
+                    )) = fp8_fwd_cached
+                    {
+                        let qt_q = qq_all
+                            .slice_axis(3, q_start, k_end)
+                            .reshape(&[b, h_kv, gq, d]);
+                        let kt_q = kq_all.slice_axis(2, 0, k_end);
+                        let vt_q_t = vq_t_all.slice_axis(3, 0, k_end);
+                        let sc_raw = crate::tensor::einsum_in(
+                            "bhgd,bhkd->bhgk",
+                            &[&qt_q, &kt_q],
+                            crate::ir::graph::Dtype::BF16,
+                        )
+                        .to_f32()
+                            * (&(iq * ik) * scale_val);
+                        let mut sc = sc_raw.reshape(&[b, h_kv, group, q_tile, k_end]);
+                        let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
+                            .reshape(&[1, 1, 1, q_tile, 1]);
+                        let k_pos =
+                            Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
+                        sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
+                        let sc_max = sc.max_axis(4).unsqueeze(4);
+                        let ex = (&sc - &sc_max).exp();
+                        let ex_sum = ex.sum_axis(4).unsqueeze(4);
+                        let lse_t = &sc_max + &ex_sum.log();
+                        let probs = &ex / &ex_sum;
+                        let p_qmax = crate::ir::graph::Dtype::F8E4M3FN.max_finite();
+                        let p_q = (&probs * p_qmax)
+                            .clamp(0.0, p_qmax)
+                            .cast(crate::ir::graph::Dtype::F8E4M3FN)
+                            .reshape(&[b, h_kv, gq, k_end]);
+                        let out_raw = crate::tensor::einsum_in(
+                            "bhgk,bhdk->bhgd",
+                            &[&p_q, &vt_q_t],
+                            crate::ir::graph::Dtype::BF16,
+                        );
+                        let out_t = (out_raw * (iv / p_qmax).cast(orig_dtype))
+                            .reshape(&[b, h_kv, group, q_tile, d_v]);
+                        (out_t, lse_t)
                     } else {
-                        qt.matmul(&kt_t) * scale_val
+                        let qt = q_g.slice_axis(3, q_start, k_end).reshape(&[b, h_kv, gq, d]);
+                        let kt_t = k_t_all.as_ref().unwrap().slice_axis(3, 0, k_end);
+                        let vt_chunk = v_in.slice_axis(2, 0, k_end);
+                        let sc_raw = if orig_dtype.is_low_precision() {
+                            qt.matmul_in(&kt_t, orig_dtype).to_f32() * scale_val
+                        } else {
+                            qt.matmul(&kt_t) * scale_val
+                        };
+                        let mut sc = sc_raw.reshape(&[b, h_kv, group, q_tile, k_end]);
+                        let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
+                            .reshape(&[1, 1, 1, q_tile, 1]);
+                        let k_pos =
+                            Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
+                        sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
+                        let sc_max = sc.max_axis(4).unsqueeze(4);
+                        let ex = (&sc - &sc_max).exp();
+                        let ex_sum = ex.sum_axis(4).unsqueeze(4);
+                        let lse_t = &sc_max + &ex_sum.log();
+                        let probs = &ex / &ex_sum;
+                        let p_flat = if orig_dtype.is_low_precision() {
+                            probs.to_dtype(orig_dtype).reshape(&[b, h_kv, gq, k_end])
+                        } else {
+                            probs.reshape(&[b, h_kv, gq, k_end])
+                        };
+                        let out_t = if orig_dtype.is_low_precision() {
+                            p_flat.matmul_in(&vt_chunk, orig_dtype)
+                        } else {
+                            p_flat.matmul(&vt_chunk)
+                        }
+                        .reshape(&[b, h_kv, group, q_tile, d_v]);
+                        (out_t, lse_t)
                     };
-                    let mut sc = sc_raw.reshape(&[b, h_kv, group, q_tile, k_end]);
-                    let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
-                        .reshape(&[1, 1, 1, q_tile, 1]);
-                    let k_pos =
-                        Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
-                    sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
-                    let sc_max = sc.max_axis(4).unsqueeze(4);
-                    let ex = (&sc - &sc_max).exp();
-                    let ex_sum = ex.sum_axis(4).unsqueeze(4);
-                    let lse_t = &sc_max + &ex_sum.log();
-                    let probs = &ex / &ex_sum;
-                    let p_flat = if orig_dtype.is_low_precision() {
-                        probs.to_dtype(orig_dtype).reshape(&[b, h_kv, gq, k_end])
-                    } else {
-                        probs.reshape(&[b, h_kv, gq, k_end])
-                    };
-                    let out_t = if orig_dtype.is_low_precision() {
-                        p_flat.matmul_in(&vt_chunk, orig_dtype)
-                    } else {
-                        p_flat.matmul(&vt_chunk)
-                    }
-                    .reshape(&[b, h_kv, group, q_tile, d_v]);
                     tiles.push(out_t);
                     lse_tiles.push(lse_t.squeeze(4));
                 }

@@ -138,16 +138,40 @@ fn sinkhorn_doubly_stochastic(logits: &Tensor, iters: usize, eps: f64) -> Tensor
 }
 
 fn mhc_aggregate(streams: &Tensor, pre_logits: &Tensor) -> Tensor {
+    let m = streams.shape()[2];
     let w = pre_logits.to_f32().sigmoid().to_bf16();
-    einsum("btmh,m->bth", &[streams, &w])
+    let mut acc =
+        streams.slice_axis(2, 0, 1).squeeze(2) * w.slice_axis(0, 0, 1).reshape(&[1, 1, 1]);
+    for i in 1..m {
+        let si = streams.slice_axis(2, i, i + 1).squeeze(2);
+        let wi = w.slice_axis(0, i, i + 1).reshape(&[1, 1, 1]);
+        acc = &acc + &(si * wi);
+    }
+    acc
 }
 
 fn mhc_update(streams: &Tensor, delta: &Tensor, mix: &Tensor, post_logits: &Tensor) -> Tensor {
+    let m = streams.shape()[2];
     let mix_bf16 = mix.to_bf16();
-    let mixed = einsum("btnh,mn->btmh", &[streams, &mix_bf16]);
     let w_post = (post_logits.to_f32().sigmoid() * 2.0).to_bf16();
-    let dist = einsum("bth,m->btmh", &[delta, &w_post]);
-    &mixed + &dist
+    let s_slices: Vec<Tensor> = (0..m)
+        .map(|j| streams.slice_axis(2, j, j + 1).squeeze(2))
+        .collect();
+    let mut out_slices: Vec<Tensor> = Vec::with_capacity(m);
+    for i in 0..m {
+        let wp = w_post.slice_axis(0, i, i + 1).reshape(&[1, 1, 1]);
+        let mut row = delta * &wp;
+        for (j, sj) in s_slices.iter().enumerate() {
+            let mij = mix_bf16
+                .slice_axis(0, i, i + 1)
+                .slice_axis(1, j, j + 1)
+                .reshape(&[1, 1, 1]);
+            row = &row + &(sj * mij);
+        }
+        out_slices.push(row.unsqueeze(2));
+    }
+    let refs: Vec<&Tensor> = out_slices.iter().collect();
+    Tensor::concat(&refs, 2)
 }
 
 impl DeepSeekV4Shard {

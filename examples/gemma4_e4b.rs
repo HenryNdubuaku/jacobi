@@ -286,7 +286,12 @@ impl Gemma4Model {
     fn forward_loss(&self, cfg: &Gemma4Config, token_ids: &Tensor, squared: bool) -> Tensor {
         let h_norm = self.forward_hidden(cfg, token_ids);
         let cap = cfg.final_logit_softcapping;
-        chunked_lm_head_loss(&h_norm, &self.embed_w.transpose(), 2048, |logits| {
+        let lm_chunk: usize = std::env::var("JACOBI_LM_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 256)
+            .unwrap_or(2048);
+        chunked_lm_head_loss(&h_norm, &self.embed_w.transpose(), lm_chunk, |logits| {
             let l = softcap(&logits, cap).to_f32();
             if squared { (&l * &l).mean() } else { l.mean() }
         })
