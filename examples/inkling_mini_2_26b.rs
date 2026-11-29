@@ -376,19 +376,20 @@ impl InklingShard {
         } else if e_local > 16 && e_local % 16 == 0 {
             let tiles = e_local / 16;
             let lr_t = local_routing.to_bf16().transpose();
-            let acc0 = Tensor::zeros(&[s_tok, h]).to_bf16();
-            let acc = for_loop(tiles, acc0, |tile_idx, acc| {
-                let off = &tile_idx * 16.0;
-                let wgt = wg.dynamic_slice(&off, 16);
-                let wut = wu.dynamic_slice(&off, 16);
-                let wdt = wd.dynamic_slice(&off, 16);
-                let rt = lr_t.dynamic_slice(&off, 16).transpose();
+            let mut acc = Tensor::zeros(&[s_tok, h]).to_bf16();
+            for tile in 0..tiles {
+                let start = tile * 16;
+                let end = start + 16;
+                let wgt = wg.slice_axis(0, start, end);
+                let wut = wu.slice_axis(0, start, end);
+                let wdt = wd.slice_axis(0, start, end);
+                let rt = lr_t.slice_axis(0, start, end).transpose();
                 let gate = softcap(&moe_dot("sh,ehi->sei", &m_in, &wgt), cfg.mlp_gate_softcap);
                 let up = softcap(&moe_dot("sh,ehi->sei", &m_in, &wut), cfg.mlp_up_softcap);
                 let act = &(gate.silu() * up) * &rt.unsqueeze(2);
                 let delta = moe_dot("sei,eih->sh", &act, &wdt);
-                &acc + &delta
-            });
+                acc = &acc + &delta;
+            }
             acc.reshape(&[b, t, h])
         } else {
             let gate = softcap(&moe_dot("sh,ehi->sei", &m_in, &wg), cfg.mlp_gate_softcap);
@@ -432,20 +433,22 @@ impl InklingShard {
             self.run_layer(cfg, ep_size, &rope, &layer_idx, &st)
         });
 
-        // Looped Core: layers core_start..core_end executed `num_passes` (3) times with per-pass gate
+        // Looped Core: layers core_start..core_end executed `num_passes` (3) times with per-pass gate.
+        // Unrolling the 3 passes in Rust keeps each 12-layer `for_loop` single-level so Jacobi's
+        // `vjp_checkpointed_while` automatically checkpoints activations on all 48 logical layers.
         let core_len = cfg.core_end - cfg.core_start;
         let core_start_f = cfg.core_start as f64;
-        h = for_loop(cfg.num_passes, h, |pass_idx, st| {
-            let gd = self.loop_gate_down.dynamic_slice(&pass_idx, 1).squeeze(0);
-            let gu = self.loop_gate_up.dynamic_slice(&pass_idx, 1).squeeze(0);
-            let flat = st.reshape(&[b * t, cfg.hidden_size]);
+        for pass in 0..cfg.num_passes {
+            let gd = self.loop_gate_down.slice_axis(0, pass, pass + 1).squeeze(0);
+            let gu = self.loop_gate_up.slice_axis(0, pass, pass + 1).squeeze(0);
+            let flat = h.reshape(&[b * t, cfg.hidden_size]);
             let gate = flat.matmul(&gd).silu().matmul(&gu).sigmoid().reshape(&[b, t, cfg.hidden_size]);
-            let core_in = &st * &(gate + 0.5);
-            for_loop(core_len, core_in, |k, inner| {
+            let core_in = &h * &(gate + 0.5);
+            h = for_loop(core_len, core_in, |k, inner| {
                 let l_idx = &k + core_start_f;
                 self.run_layer(cfg, ep_size, &rope, &l_idx, &inner)
-            })
-        });
+            });
+        }
 
         // Postlude: layers core_end..num_hidden_layers (once)
         let tail_len = cfg.num_hidden_layers - cfg.core_end;
