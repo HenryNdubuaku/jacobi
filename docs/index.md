@@ -83,14 +83,14 @@ let step = jit(move |(mut m, mut o): (Mlp, AdamW<Mlp>)| {
 
 Large-scale 4K-context FP8 LLM forward and training throughput across single-GPU, 8x H200 Expert Parallel, and 16x H200 Data + Expert Parallel clusters.
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 174 GB | 36,674 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 319,291 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,004 GB | 100,217 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080 GB | 215,072 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 96 | 2,241 GB | 54,673 tok/s |
+| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput | Jacobi BF16 MFU (Causal / PaLM) | Est. Cost / 1T (Jacobi) | Est. Cost / 1T (DeepSpeed) | Est. Cost / 1T (Megatron-Core) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s | N/A | N/A | N/A | N/A |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 174 GB | 36,674 tok/s | 48.5% / 52.0% | $37.9k | $49.2k (~40% MFU) | $39.3k (~50% MFU) |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 319,291 tok/s | N/A | N/A | N/A | N/A |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,004 GB | 100,217 tok/s | 38.4% / 43.0% | $77.6k | $123.6k (~27% MFU) | $83.5k (~40% MFU) |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080 GB | 215,072 tok/s | N/A | N/A | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 96 | 2,241 GB | 54,673 tok/s | 36.0% / 47.9% | $284.5k | $592.9k (~23% MFU) | $378.8k (~36% MFU) |
 
 [Full hardware benchmarks and MFU analysis &rarr;](examples/benchmark.md)
 
