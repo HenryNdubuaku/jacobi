@@ -10,6 +10,7 @@ cargo run --release --example gpt
 cargo run --release --example qwen
 cargo run --release --example inkling_mini_2_26b -- --small
 cargo run --release --example deepseek_v4_flash -- --small
+cargo run --release --example efficient_grad
 cargo run --release --example benchmark
 ```
 
@@ -31,4 +32,5 @@ Put `JACOBI_BACKEND=cpu` in front of any command to force CPU execution. Interac
 
 <ul class="jacobi-list">
   <li><a href="benchmark/">Hardware Benchmark</a><span>Compares compile time, steady-state execution time, and loss parity between CPU and installed GPU or TPU accelerators.</span></li>
+  <li><a href="https://github.com/HenryNdubuaku/jacobi/blob/main/examples/efficient_grad.rs">Low-Rank Training (efficient_grad)</a><span>Trains a 4-layer MLP and a 4-layer Transformer LM with low-rank gradients and factorized AdamW moments, saving 86% to 95% of non-weight RAM.</span></li>
 </ul>

@@ -64,13 +64,14 @@ pub use runtime::{
 };
 pub use tensor::{Tensor, einsum, einsum_in};
 pub use transform::{
-    JitFn, Mesh, NamedSharding, PartitionSpec, PendingCall, PmapFn, ShardMapFn, TensorSpec,
-    all_gather, all_gather_axis, axis_index, barrier, barrier_on, checkpoint, cond, custom_vjp,
-    eval, eval_shape, for_loop, gather_shards, grad, hvp, jacfwd, jacobian, jit, jit_autocast,
-    jit_on, jvp, pmap, pmap_on, pmax, pmax_axis, pmean, pmean_axis, pmin, pmin_axis, psum,
-    psum_axis, remat, replica_id, replicate, replicate_n, scan, shard_batch, shard_batch_n,
-    shard_map, shard_map_on, switch, unreplicate, value_and_grad, vmap, while_loop,
-    with_sharding_constraint,
+    EfficientGrad, EfficientGradConfig, FactoredTensor, JitFn, Mesh, NamedSharding, PartitionSpec,
+    PendingCall, PmapFn, ShardMapFn, TensorSpec, all_gather, all_gather_axis, axis_index, barrier,
+    barrier_on, checkpoint, cond, custom_vjp, efficient_grad, efficient_grad_with, eval,
+    eval_shape, for_loop, gather_shards, grad, hvp, jacfwd, jacobian, jit, jit_autocast, jit_on,
+    jvp, pmap, pmap_on, pmax, pmax_axis, pmean, pmean_axis, pmin, pmin_axis, psum, psum_axis,
+    remat, replica_id, replicate, replicate_n, scan, shard_batch, shard_batch_n, shard_map,
+    shard_map_on, switch, unreplicate, value_and_efficient_grad, value_and_efficient_grad_warm,
+    value_and_efficient_grad_with, value_and_grad, vmap, while_loop, with_sharding_constraint,
 };
 
 pub mod prelude {
@@ -97,7 +98,7 @@ pub mod prelude {
         ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, Layer, LayerNorm, Linear,
         LoraLinear, MultiheadAttention, RmsNorm, RoPE, Sequential,
     };
-    pub use crate::optim::{self, Adam, AdamW, Ema, Muon, RMSprop, Sgd};
+    pub use crate::optim::{self, Adam, AdamW, EfficientAdamW, Ema, Muon, RMSprop, Sgd};
     pub use crate::rng::{
         bernoulli, kaiming_normal, kaiming_uniform, manual_seed, rand, rand_uniform, randint,
         randn, randperm, sample_top_k, sample_top_p, set_seed, truncated_normal,
@@ -109,13 +110,15 @@ pub mod prelude {
     };
     pub use crate::tensor::{Tensor, einsum, einsum_in};
     pub use crate::transform::{
-        JitFn, Mesh, NamedSharding, PartitionSpec, PendingCall, PmapFn, ShardMapFn, TensorSpec,
-        all_gather, all_gather_axis, axis_index, barrier, barrier_on, checkpoint, cond, custom_vjp,
-        eval, eval_shape, for_loop, gather_shards, grad, hvp, jacfwd, jacobian, jit, jit_autocast,
-        jit_on, jvp, pmap, pmap_on, pmax, pmax_axis, pmean, pmean_axis, pmin, pmin_axis, psum,
-        psum_axis, remat, replica_id, replicate, replicate_n, scan, shard_batch, shard_batch_n,
-        shard_map, shard_map_on, switch, unreplicate, value_and_grad, vmap, while_loop,
-        with_sharding_constraint,
+        EfficientGrad, EfficientGradConfig, FactoredTensor, JitFn, Mesh, NamedSharding,
+        PartitionSpec, PendingCall, PmapFn, ShardMapFn, TensorSpec, all_gather, all_gather_axis,
+        axis_index, barrier, barrier_on, checkpoint, cond, custom_vjp, efficient_grad,
+        efficient_grad_with, eval, eval_shape, for_loop, gather_shards, grad, hvp, jacfwd,
+        jacobian, jit, jit_autocast, jit_on, jvp, pmap, pmap_on, pmax, pmax_axis, pmean,
+        pmean_axis, pmin, pmin_axis, psum, psum_axis, remat, replica_id, replicate, replicate_n,
+        scan, shard_batch, shard_batch_n, shard_map, shard_map_on, switch, unreplicate,
+        value_and_efficient_grad, value_and_efficient_grad_warm, value_and_efficient_grad_with,
+        value_and_grad, vmap, while_loop, with_sharding_constraint,
     };
     pub use jacobi_macros::module;
 }

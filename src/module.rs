@@ -310,6 +310,16 @@ impl_module_tuple!(
     (A: 0, B: 1, C: 2, D: 3, E: 4, F: 5),
 );
 
+impl<T> Module for std::marker::PhantomData<T> {
+    fn flatten(&self, _out: &mut Vec<Tensor>) {}
+
+    fn flatten_named(&self, _prefix: &str, _out: &mut Vec<(String, Tensor)>) {}
+
+    fn unflatten(&self, _leaves: &mut std::slice::Iter<'_, Tensor>) -> Result<Self> {
+        Ok(std::marker::PhantomData)
+    }
+}
+
 pub fn leaves<M: Module>(m: &M) -> Vec<Tensor> {
     let mut out = Vec::new();
     m.flatten(&mut out);

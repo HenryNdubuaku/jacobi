@@ -129,6 +129,23 @@ mod imp {
         }
     }
 
+    #[cfg(jacobi_apple_sme2)]
+    unsafe extern "C" {
+        fn jacobi_sme2_sgemm(
+            trans_a: c_int,
+            trans_b: c_int,
+            m: usize,
+            n: usize,
+            k: usize,
+            a: *const f32,
+            lda: usize,
+            b: *const f32,
+            ldb: usize,
+            c: *mut f32,
+            ldc: usize,
+        ) -> c_int;
+    }
+
     unsafe fn run_sgemm(frame: *mut XlaFfiCallFrame, trans_a: bool, trans_b: bool) -> *mut c_void {
         unsafe {
             let f = &mut *frame;
@@ -149,6 +166,26 @@ mod imp {
             let lda = a_dims[1] as usize;
             let ldb = b_dims[1] as usize;
             let ldc = c_dims[1] as usize;
+
+            #[cfg(jacobi_apple_sme2)]
+            {
+                if jacobi_sme2_sgemm(
+                    c_int::from(trans_a),
+                    c_int::from(trans_b),
+                    m,
+                    n,
+                    k,
+                    a_buf.data as *const f32,
+                    lda,
+                    b_buf.data as *const f32,
+                    ldb,
+                    c_buf.data as *mut f32,
+                    ldc,
+                ) != 0
+                {
+                    return std::ptr::null_mut();
+                }
+            }
 
             let split_m = m >= n;
             let split_dim = if split_m { m } else { n };

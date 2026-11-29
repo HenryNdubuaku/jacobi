@@ -1,4 +1,5 @@
 mod autodiff;
+mod efficient;
 mod jit;
 mod loops;
 mod parallel;
@@ -7,6 +8,11 @@ mod sharding;
 pub use autodiff::{
     checkpoint, custom_vjp, grad, hvp, jacfwd, jacobian, jvp, remat, value_and_grad, vmap,
 };
+pub use efficient::{
+    EfficientGrad, EfficientGradConfig, FactoredTensor, efficient_grad, efficient_grad_with,
+    value_and_efficient_grad, value_and_efficient_grad_warm, value_and_efficient_grad_with,
+};
+pub(crate) use efficient::{efficient_sketch_basis, value_and_efficient_grad_periodic};
 pub use jit::{JitFn, PendingCall, TensorSpec, eval, eval_shape, jit, jit_autocast, jit_on};
 pub use loops::{cond, for_loop, scan, switch, while_loop};
 pub use parallel::{

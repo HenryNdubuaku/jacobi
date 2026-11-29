@@ -3458,3 +3458,89 @@ fn nd_take_one_hot_and_nested_for_loop_vjp() -> Result<()> {
     assert_close(&dw.to_vec_f32()?, &dw_ref.to_vec_f32()?, 1e-4);
     Ok(())
 }
+
+#[test]
+fn efficient_grad_and_low_rank_adamw() -> Result<()> {
+    init_cpu();
+    manual_seed(11);
+
+    // 1. Exact recovery of a rank-4 matrix gradient using rank-8 efficient_grad.
+    let u = randn(&[64, 4]);
+    let v = randn(&[4, 96]);
+    let target_g = u.matmul(&v);
+    let w0 = Tensor::zeros(&[64, 96]);
+    let eg = efficient_grad(|w: Tensor| (&w * &target_g).sum(), &w0, 8);
+    assert!(eg.leaves[0].is_low_rank());
+    assert_eq!(eg.leaves[0].left.shape(), vec![64, 8]);
+    assert_eq!(eg.leaves[0].right.as_ref().unwrap().shape(), vec![8, 96]);
+    assert!(eg.compression_ratio() > 4.0);
+    let rec = eg.to_dense(&w0);
+    let err = (&rec - &target_g).powf(2.0).sum().sqrt().item()?
+        / target_g.powf(2.0).sum().sqrt().item()?;
+    assert!(err < 1e-3, "low-rank recovery relative error too large: {err}");
+
+    // 2. Subspace accumulation preserves sum of two gradients in low-rank form.
+    let eg2 = eg.add_in_subspace(&eg);
+    let rec2 = eg2.to_dense(&w0);
+    let doubled = &target_g * 2.0;
+    let err2 = (&rec2 - &doubled).powf(2.0).sum().sqrt().item()?
+        / doubled.powf(2.0).sum().sqrt().item()?;
+    assert!(err2 < 1e-3, "subspace accumulation error too large: {err2}");
+
+    // 3. Full jit + for_loop training with EfficientAdamW (factorized + subspace variance).
+    let x = Tensor::linspace(-std::f64::consts::PI, std::f64::consts::PI, 128).reshape(&[128, 1]);
+    let y = x.sin();
+    let model0 = (
+        Linear::new(1, 64),
+        Linear::new(64, 64),
+        Linear::new(64, 1),
+    );
+    let loss_fn = |(l1, l2, l3): &(Linear, Linear, Linear)| -> Tensor {
+        let h1 = l1.forward(&x).tanh();
+        let h2 = l2.forward(&h1).tanh();
+        let diff = l3.forward(&h2) - &y;
+        (&diff * &diff).mean()
+    };
+    let init_loss = loss_fn(&model0).item()?;
+
+    type ThreeLin = (Linear, Linear, Linear);
+    for sub_var in [false, true] {
+        let opt = if sub_var {
+            EfficientAdamW::subspace_variance(&model0, 1e-2, 8).weight_decay(0.0)
+        } else {
+            EfficientAdamW::new(&model0, 1e-2, 8).weight_decay(0.0)
+        };
+        assert!(opt.compression_ratio(&model0) > 2.0);
+        let train = jit(|(m, o): (ThreeLin, EfficientAdamW<ThreeLin>)| {
+            for_loop(30, (m, o), |_, (mut m, mut o)| {
+                let (_, g) = o.value_and_grad(|p| loss_fn(&p), &m);
+                o.step(&mut m, &g);
+                (m, o)
+            })
+        });
+        let m_copy = (
+            Linear { w: model0.0.w.clone(), b: model0.0.b.clone() },
+            Linear { w: model0.1.w.clone(), b: model0.1.b.clone() },
+            Linear { w: model0.2.w.clone(), b: model0.2.b.clone() },
+        );
+        let (trained, _) = train.call((m_copy, opt))?;
+        let final_loss = loss_fn(&trained).item()?;
+        assert!(
+            final_loss < init_loss * 0.2,
+            "EfficientAdamW (sub_var={sub_var}) failed to converge: {init_loss} -> {final_loss}"
+        );
+    }
+
+    // 4. Non-multiple-of-32 large GEMM parity (exercises SME2 edge tiles on Apple Silicon).
+    let a = randn(&[131, 137]);
+    let b = randn(&[137, 139]);
+    let c = a.matmul(&b);
+    assert_eq!(c.shape(), vec![131, 139]);
+    let row0 = a.slice_axis(0, 0, 1).matmul(&b);
+    assert_close(
+        &c.slice_axis(0, 0, 1).to_vec_f32()?,
+        &row0.to_vec_f32()?,
+        1e-3,
+    );
+    Ok(())
+}

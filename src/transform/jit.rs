@@ -33,7 +33,8 @@ impl InputBuf {
 }
 
 struct CompiledEntry<O> {
-    executable: Rc<LoadedExecutable>,
+    executable: Option<Rc<LoadedExecutable>>,
+    native_metal: Option<Rc<crate::backend::metal_native::MetalExecutable>>,
     mlir: String,
     captured: Vec<ConcreteTensor>,
     donated: Vec<bool>,
@@ -306,13 +307,24 @@ where
             &[],
             engine.emit_target(),
         );
-        let executable = engine.compile(&mlir)?;
+        let native_metal = if engine.is_metal() && !uses_rng && debug_meta.is_empty() {
+            crate::backend::metal_native::try_compile(&trace.graph.nodes, &param_ids, &out_vals)
+                .map(Rc::new)
+        } else {
+            None
+        };
+        let executable = if native_metal.is_some() {
+            None
+        } else {
+            Some(engine.compile(&mlir)?)
+        };
         let captured = trace.captured.into_iter().map(|(_, c)| c).collect();
 
         self.cache.borrow_mut().insert(
             key.clone(),
             CompiledEntry {
                 executable,
+                native_metal,
                 mlir,
                 captured,
                 donated,
@@ -357,7 +369,11 @@ where
         }
 
         let buf_refs: Vec<&Buffer> = buffers.iter().map(InputBuf::as_ref).collect();
-        let (out_buffers, event) = engine.run_buffers_async(&entry.executable, &buf_refs)?;
+        let (out_buffers, event) = if let Some(ref mtl) = entry.native_metal {
+            (mtl.execute(&engine, &buf_refs)?, None)
+        } else {
+            engine.run_buffers_async(entry.executable.as_ref().unwrap(), &buf_refs)?
+        };
         Ok(PendingCall {
             engine,
             _input_buffers: buffers,

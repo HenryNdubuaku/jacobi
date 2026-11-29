@@ -1,7 +1,12 @@
+use std::marker::PhantomData;
+
 use jacobi_macros::module;
 
 use crate::module::{Module, leaves, module_map, module_zip_map, named_leaves, unflatten};
 use crate::tensor::Tensor;
+use crate::transform::{
+    EfficientGrad, EfficientGradConfig, value_and_efficient_grad_warm,
+};
 
 /// PyTorch-style SGD optimizer with optional momentum and weight decay.
 ///
@@ -184,6 +189,357 @@ impl<M: Module> Adam<M> {
         *model = unflatten(model, &new_p_leaves).expect("adam model unflatten");
         self.m = next_m;
         self.v = next_v;
+        self.step = next_step;
+    }
+}
+
+/// Per-leaf optimizer state for [`EfficientAdamW`].
+///
+/// For dense leaves (`basis == None`): `m` and `v` match the full parameter shape.
+/// For low-rank leaves (`basis == Some(Q)`): `Q` has shape `[small, r]` (or `[r, small]` when
+/// `basis_on_right`), `m` has shape `[r, large]` (first moment / mean in subspace), and `v` is
+/// either `[r, large]` (subspace second moment via [`EfficientAdamW::subspace_variance`]) or
+/// factorized into `v: [r, 1]` and `v_col: Some([1, large])` (default via [`EfficientAdamW::new`]).
+#[module]
+#[derive(Debug, Clone)]
+pub struct EfficientAdamLeaf {
+    pub basis: Option<Tensor>,
+    pub m: Tensor,
+    pub v: Tensor,
+    pub v_col: Option<Tensor>,
+    pub basis_on_right: bool,
+}
+
+impl EfficientAdamLeaf {
+    pub fn byte_size(&self) -> usize {
+        let b = self
+            .basis
+            .as_ref()
+            .map_or(0, |t| t.numel() * t.dtype().byte_size());
+        let m = self.m.numel() * self.m.dtype().byte_size();
+        let v = self.v.numel() * self.v.dtype().byte_size();
+        let vc = self
+            .v_col
+            .as_ref()
+            .map_or(0, |t| t.numel() * t.dtype().byte_size());
+        b + m + v + vc
+    }
+}
+
+/// Memory-efficient low-rank AdamW optimizer paired with [`crate::efficient_grad`].
+///
+/// Stores the orthonormal gradient subspace basis `Q`, first moment (mean) `M_r`, and second
+/// moment (variance) `V_r` as low-rank matrices for large 2D weights while keeping 1D biases and
+/// norm scales exact full-rank. Smoothly rotates momentum into the new subspace via
+/// `C = Q_new^T Q_old` whenever the basis evolves. Works eagerly and inside `jit` / `for_loop`.
+#[module]
+#[derive(Debug)]
+pub struct EfficientAdamW<M> {
+    pub states: Vec<EfficientAdamLeaf>,
+    pub step: Tensor,
+    pub lr: Tensor,
+    pub rank: usize,
+    pub min_dim: usize,
+    pub update_proj_gap: usize,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub eps: f64,
+    pub weight_decay: f64,
+    pub scale: f64,
+    pub factorized_var: bool,
+    _marker: PhantomData<M>,
+}
+
+impl<M: Module> EfficientAdamW<M> {
+    /// Create a low-rank AdamW optimizer with target rank `rank` and learning rate `lr`.
+    ///
+    /// Uses rank-1 factorized variance in the low-rank subspace (saving ~90-95% of gradient and
+    /// optimizer RAM while preserving unrotated column variance across basis rotations) and
+    /// refreshes the orthonormal subspace every `10` steps by default.
+    pub fn new(model: &M, lr: f64, rank: usize) -> Self {
+        Self::with_options(model, lr, rank, rank.saturating_mul(2), true)
+    }
+
+    /// Create a variant that stores the full `[r, max(m, n)]` subspace second moment instead of
+    /// rank-1 factorized variance.
+    pub fn subspace_variance(model: &M, lr: f64, rank: usize) -> Self {
+        Self::with_options(model, lr, rank, rank.saturating_mul(2), false)
+    }
+
+    pub fn with_options(
+        model: &M,
+        lr: f64,
+        rank: usize,
+        min_dim: usize,
+        factorized_var: bool,
+    ) -> Self {
+        let cfg = EfficientGradConfig::new(rank).min_dim(min_dim);
+        let states = leaves(model)
+            .into_iter()
+            .map(|p| {
+                let shape = p.shape();
+                let dt = p.dtype();
+                if shape.len() == 2
+                    && dt.is_float()
+                    && rank > 0
+                    && shape[0].min(shape[1]) >= cfg.min_dim.max(rank + 1)
+                    && (shape[0] + shape[1]) * rank < shape[0] * shape[1]
+                {
+                    let (m, n) = (shape[0], shape[1]);
+                    let basis_on_right = m > n;
+                    let (small, large) = (m.min(n), m.max(n));
+                    let q0 = crate::transform::efficient_sketch_basis(small, rank, dt);
+                    let basis = if basis_on_right { q0.transpose() } else { q0 };
+                    let m_buf = Tensor::zeros(&[rank, large]).to_dtype(dt);
+                    if factorized_var {
+                        EfficientAdamLeaf {
+                            basis: Some(basis),
+                            m: m_buf,
+                            v: Tensor::zeros(&[rank, 1]).to_dtype(dt),
+                            v_col: Some(Tensor::zeros(&[1, large]).to_dtype(dt)),
+                            basis_on_right,
+                        }
+                    } else {
+                        EfficientAdamLeaf {
+                            basis: Some(basis),
+                            m: m_buf,
+                            v: Tensor::zeros(&[rank, large]).to_dtype(dt),
+                            v_col: None,
+                            basis_on_right,
+                        }
+                    }
+                } else {
+                    EfficientAdamLeaf {
+                        basis: None,
+                        m: Tensor::zeros(&shape).to_dtype(dt),
+                        v: Tensor::zeros(&shape).to_dtype(dt),
+                        v_col: None,
+                        basis_on_right: false,
+                    }
+                }
+            })
+            .collect();
+        Self {
+            states,
+            step: Tensor::scalar(0.0),
+            lr: Tensor::scalar(lr as f32),
+            rank,
+            min_dim,
+            update_proj_gap: 10,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.01,
+            scale: 1.0,
+            factorized_var,
+            _marker: PhantomData,
+        }
+    }
+
+    /// How often (in steps) to refresh the orthonormal subspace basis via power iteration and
+    /// Newton-Schulz orthogonalization (default `10`; `1` refreshes every step).
+    pub fn update_proj_gap(mut self, gap: usize) -> Self {
+        self.update_proj_gap = gap.max(1);
+        self
+    }
+
+    pub fn betas(mut self, beta1: f64, beta2: f64) -> Self {
+        self.beta1 = beta1;
+        self.beta2 = beta2;
+        self
+    }
+
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    pub fn weight_decay(mut self, weight_decay: f64) -> Self {
+        self.weight_decay = weight_decay;
+        self
+    }
+
+    /// Subspace update scaling factor (default `1.0`; GaLore often uses `0.25..1.0`).
+    pub fn scale(mut self, scale: f64) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Update learning rate without triggering XLA recompilation.
+    pub fn set_lr(&mut self, lr: f64) {
+        self.lr = Tensor::scalar(lr as f32);
+    }
+
+    /// Borrow the current orthonormal bases for warm-started [`value_and_efficient_grad_warm`].
+    pub fn bases(&self) -> Vec<Option<Tensor>> {
+        self.states.iter().map(|s| s.basis.clone()).collect()
+    }
+
+    /// Compute warm-started `(loss, EfficientGrad<M>)` using this optimizer's current subspace
+    /// bases. On steps divisible by `update_proj_gap`, refreshes each orthonormal basis via one
+    /// subspace power iteration and Newton-Schulz orthogonalization; on intermediate steps,
+    /// projects directly onto the current basis in a single low-rank matmul (`Q^T @ G`).
+    pub fn value_and_grad(&self, f: impl Fn(M) -> Tensor, model: &M) -> (Tensor, EfficientGrad<M>) {
+        let bases = self.bases();
+        let cfg = EfficientGradConfig::new(self.rank).min_dim(self.min_dim);
+        if self.update_proj_gap <= 1 {
+            return value_and_efficient_grad_warm(f, model, &bases, cfg);
+        }
+        let gap = self.update_proj_gap as f64;
+        let q_step = (&self.step / gap).floor();
+        let rem = &self.step - q_step * gap;
+        let should_refresh = rem.lt(&Tensor::scalar(0.5));
+        crate::transform::value_and_efficient_grad_periodic(
+            f,
+            model,
+            &bases,
+            &should_refresh,
+            cfg,
+        )
+    }
+
+    /// Exact device memory in bytes held by this optimizer's moment & basis buffers.
+    pub fn state_bytes(&self) -> usize {
+        self.states.iter().map(EfficientAdamLeaf::byte_size).sum()
+    }
+
+    /// Bytes that standard full-rank `AdamW` moments (`m` + `v`) would require for `model`.
+    pub fn dense_adamw_bytes(model: &M) -> usize {
+        leaves(model)
+            .iter()
+            .map(|t| 2 * t.numel() * t.dtype().byte_size())
+            .sum()
+    }
+
+    /// Memory compression ratio vs full-rank `AdamW` (`dense_adamw_bytes / state_bytes`).
+    pub fn compression_ratio(&self, model: &M) -> f64 {
+        Self::dense_adamw_bytes(model) as f64 / self.state_bytes().max(1) as f64
+    }
+
+    /// Apply one low-rank AdamW update in place to `model` and internal moment/basis buffers.
+    pub fn step(&mut self, model: &mut M, grads: &EfficientGrad<M>) {
+        let next_step = &self.step + 1.0;
+        let b1 = self.beta1;
+        let b2 = self.beta2;
+        let bc1 = 1.0 - Tensor::constant(b1, self.step.dtype()).pow(&next_step);
+        let bc2 = 1.0 - Tensor::constant(b2, self.step.dtype()).pow(&next_step);
+
+        let p_leaves = leaves(model);
+        let mut new_params = Vec::with_capacity(p_leaves.len());
+        let mut new_states = Vec::with_capacity(self.states.len());
+
+        for ((p, st), g) in p_leaves.iter().zip(&self.states).zip(&grads.leaves) {
+            match (&st.basis, &g.right) {
+                (Some(q_old), Some(g_right)) => {
+                    // Canonicalize to `q: [small, r]` and `r_grad: [r, large]`.
+                    let (q_new, r_grad, q_old_canon) = if g.basis_on_right {
+                        (
+                            g_right.transpose(),
+                            g.left.transpose(),
+                            q_old.transpose(),
+                        )
+                    } else {
+                        (g.left.clone(), g_right.clone(), q_old.clone())
+                    };
+
+                    // Orthogonal subspace rotation C = Q_new^T @ Q_old: [r, r].
+                    let rot = q_new.transpose().matmul(&q_old_canon);
+                    let m_rot = rot.matmul(&st.m);
+                    let next_m = &m_rot * b1 + &r_grad * (1.0 - b1);
+
+                    let (next_v, next_v_col, upd_sub) = if let Some(ref v_col_old) = st.v_col {
+                        // Ultra-low-RAM rank-1 factorized variance in subspace: v [r, 1], v_col [1, large].
+                        let r_dim = r_grad.shape()[0];
+                        let l_dim = r_grad.shape()[1];
+                        let g2 = &r_grad * &r_grad;
+                        let r_mean = g2.mean_axes(&[1]).reshape(&[r_dim, 1]);
+                        let c_mean = g2.mean_axes(&[0]).reshape(&[1, l_dim]);
+                        let rot2 = &rot * &rot;
+                        let row_norm = rot2.sum_axes(&[1]).reshape(&[r_dim, 1]) + 1e-6;
+                        let w_rot = &rot2 / &row_norm;
+                        let v_row_rot = w_rot.matmul(&st.v);
+                        let next_vr = &v_row_rot * b2 + &r_mean * (1.0 - b2);
+                        let next_vc = v_col_old * b2 + &c_mean * (1.0 - b2);
+                        let vr_hat = &next_vr / &bc2;
+                        let vc_hat = &next_vc / &bc2;
+                        let denom = vr_hat.mean() + self.eps;
+                        let v_est = vr_hat.matmul(&vc_hat) / denom;
+                        let mh = &next_m / &bc1;
+                        let upd = mh / (v_est.sqrt() + self.eps);
+                        (next_vr, Some(next_vc), upd)
+                    } else {
+                        // Subspace variance V_r: [r, large] with row-normalized non-negative rotation
+                        // W_rot = (C ⊙ C) / row_sum(C ⊙ C) so variance never collapses on basis shifts.
+                        let r_dim = r_grad.shape()[0];
+                        let rot2 = &rot * &rot;
+                        let row_norm = rot2.sum_axes(&[1]).reshape(&[r_dim, 1]) + 1e-6;
+                        let w_rot = &rot2 / &row_norm;
+                        let v_rot = w_rot.matmul(&st.v);
+                        let next_v = &v_rot * b2 + (&r_grad * &r_grad) * (1.0 - b2);
+                        let mh = &next_m / &bc1;
+                        let vh = &next_v / &bc2;
+                        let upd = mh / (vh.sqrt() + self.eps);
+                        (next_v, None, upd)
+                    };
+
+                    // Project adaptive update back to weight space: Q_new @ upd_sub (or transposed).
+                    let full_upd = if g.basis_on_right {
+                        upd_sub.transpose().matmul(g_right)
+                    } else {
+                        q_new.matmul(&upd_sub)
+                    };
+                    let scaled_upd = if (self.scale - 1.0).abs() > 1e-12 {
+                        full_upd * self.scale
+                    } else {
+                        full_upd
+                    };
+                    let next_p = if self.weight_decay != 0.0 {
+                        p - (&scaled_upd + p * self.weight_decay) * &self.lr
+                    } else {
+                        p - &scaled_upd * &self.lr
+                    };
+                    let stored_basis = if g.basis_on_right {
+                        g_right.clone()
+                    } else {
+                        q_new
+                    };
+                    new_params.push(next_p);
+                    new_states.push(EfficientAdamLeaf {
+                        basis: Some(stored_basis),
+                        m: next_m,
+                        v: next_v,
+                        v_col: next_v_col,
+                        basis_on_right: g.basis_on_right,
+                    });
+                }
+                _ => {
+                    // Exact full-rank AdamW for 1D biases, norm scales, or unfactored leaves.
+                    let gd = g.to_dense();
+                    let next_m = &st.m * b1 + &gd * (1.0 - b1);
+                    let next_v = &st.v * b2 + (&gd * &gd) * (1.0 - b2);
+                    let mh = &next_m / &bc1;
+                    let vh = &next_v / &bc2;
+                    let upd = mh / (vh.sqrt() + self.eps);
+                    let apply_wd = self.weight_decay != 0.0 && p.ndim() >= 2;
+                    let next_p = if apply_wd {
+                        p - (upd + p * self.weight_decay) * &self.lr
+                    } else {
+                        p - upd * &self.lr
+                    };
+                    new_params.push(next_p);
+                    new_states.push(EfficientAdamLeaf {
+                        basis: None,
+                        m: next_m,
+                        v: next_v,
+                        v_col: None,
+                        basis_on_right: false,
+                    });
+                }
+            }
+        }
+
+        *model = unflatten(model, &new_params).expect("efficient_adamw model unflatten");
+        self.states = new_states;
         self.step = next_step;
     }
 }

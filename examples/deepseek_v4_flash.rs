@@ -506,6 +506,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let small = args.iter().any(|a| a == "--small");
     let use_fp8 = !args.iter().any(|a| a == "--bf16");
+    let do_train = args.iter().any(|a| a == "--train");
     let seq_len: usize = args
         .windows(2)
         .find(|w| w[0] == "--seq")
@@ -663,6 +664,68 @@ fn main() -> Result<()> {
         tok_per_s,
         (median_s * 1000.0) / cfg.num_hidden_layers as f64
     );
+
+    if do_train {
+        let cfg_tr = cfg.clone();
+        let train_mesh = Mesh::new(&["ep"], &[ep_size])?;
+        let train_fn = shard_map(
+            train_mesh,
+            vec![PartitionSpec::replicated()],
+            vec![PartitionSpec::replicated()],
+            move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
+                let (loss, g) = value_and_grad(
+                    |s: DeepSeekV4Shard| s.forward(&cfg_tr, ep_size, &ids).to_f32().mean(),
+                    &shard,
+                );
+                let mut next = shard;
+                let mut opt = Sgd::new(&next, 1e-4);
+                opt.step(&mut next, &g);
+                (next, loss)
+            },
+        );
+        let t_tr_aot = Instant::now();
+        let _ = train_fn.compile_for(&spec_in)?;
+        println!(
+            "  AOT compiled train step in {:.2}s",
+            t_tr_aot.elapsed().as_secs_f64()
+        );
+        let mut tr_shards = shards.clone();
+        let warm_tr = train_fn.call_sharded(
+            tr_shards
+                .iter()
+                .cloned()
+                .zip(rep_ids.iter().cloned())
+                .collect(),
+        )?;
+        let loss0 = warm_tr[0].1.item_f32()?;
+        assert!(loss0.is_finite(), "non-finite train loss: {loss0}");
+        tr_shards = warm_tr.into_iter().map(|(s, _)| s).collect();
+
+        let mut tr_times = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let inp: Vec<(DeepSeekV4Shard, Tensor)> = tr_shards
+                .iter()
+                .cloned()
+                .zip(rep_ids.iter().cloned())
+                .collect();
+            barrier()?;
+            let t0 = Instant::now();
+            let out = train_fn.call_sharded(inp)?;
+            let _ = out[0].1.item_f32()?;
+            tr_times.push(t0.elapsed().as_secs_f64());
+            tr_shards = out.into_iter().map(|(s, _)| s).collect();
+        }
+        tr_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let tr_med = tr_times[tr_times.len() / 2];
+        println!(
+            "  train step (fwd+bwd+SGD) median ({} runs): {:.4}s ({:.1} tok/s, {:.2} ms/layer, loss={:.6})",
+            runs,
+            tr_med,
+            (batch * seq_len) as f64 / tr_med,
+            (tr_med * 1000.0) / cfg.num_hidden_layers as f64,
+            loss0
+        );
+    }
 
     if let Ok(st) = memory_stats() {
         println!(
