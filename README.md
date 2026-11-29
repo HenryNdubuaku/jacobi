@@ -39,12 +39,12 @@ Gradually testing all optimisation I stacked up over time and merging in, the gi
 
 | Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 400 | 135.64 GB | 157,371.9 tok/s |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 64 | 142.24 GB | 30,847.9 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 256 | 178.88 GB | 175,064.6 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 775.36 GB | 53,765.1 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 256 | 1,520.96 GB | 146,888.0 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 16 | 2,219.20 GB | 22,023.3 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 400 | 135 GB | 157,371 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 64 | 142 GB | 30,847 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 256 | 178 GB | 175,064 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 775 GB | 53,765 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 256 | 1,520 GB | 146,888 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 16 | 2,219 GB | 22,023 tok/s |
 
 ## Quick Start
 

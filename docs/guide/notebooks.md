@@ -10,9 +10,11 @@ Starter notebooks live in [`notebooks/`](https://github.com/HenryNdubuaku/jacobi
 
 ## Running in VS Code
 
-1. Install the Rust Jupyter kernel once in your terminal.
+1. Install the Rust Jupyter kernel once in your terminal, then restart VS Code. The latest `evcxr_jupyter` requires a recent Rust toolchain, so update stable first.
 
 ```sh
+rustup update stable
+rustup component add rust-src
 cargo install --locked evcxr_jupyter
 evcxr_jupyter --install
 ```
