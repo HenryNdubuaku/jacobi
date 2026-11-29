@@ -57,9 +57,13 @@ impl MoeDispatchConfig {
 fn moe_dot(spec: &str, a: &Tensor, w: &Tensor, native_fp8_dot: bool) -> Tensor {
     if w.dtype().is_fp8_or_fp4() {
         if native_fp8_dot {
-            let lim = w.dtype().max_finite();
-            let aq = a.clamp(-lim, lim).cast(w.dtype());
-            einsum_in(spec, &[&aq, w], Dtype::BF16)
+            if a.dtype() == w.dtype() {
+                einsum_in(spec, &[a, w], Dtype::BF16)
+            } else {
+                let lim = w.dtype().max_finite();
+                let aq = a.clamp(-lim, lim).cast(w.dtype());
+                einsum_in(spec, &[&aq, w], Dtype::BF16)
+            }
         } else {
             einsum(spec, &[a, &w.to_bf16()])
         }
@@ -332,7 +336,6 @@ pub fn moe_swiglu_dispatch_all_to_all(
         let total_slots = n_experts_total * cap_send;
 
         let flat_e = top_idx.reshape(&[n_assign]).to_i32();
-        let flat_w = top_weights.to_f32().reshape(&[n_assign]);
         let flat_tok = Tensor::arange(0.0, s_local as f64, 1.0)
             .to_i32()
             .unsqueeze(1)
@@ -342,7 +345,6 @@ pub fn moe_swiglu_dispatch_all_to_all(
         let perm = flat_e.argsort();
         let e_sorted = flat_e.take(&perm);
         let tok_sorted = flat_tok.take(&perm);
-        let w_sorted = flat_w.take(&perm);
 
         let counts = Tensor::ones(&[n_assign]).segment_sum(&e_sorted, n_experts_total);
         let starts = counts.cumsum() - &counts;
@@ -355,15 +357,28 @@ pub fn moe_swiglu_dispatch_all_to_all(
         let sentinel = Tensor::full(&[n_assign], total_slots as f64, Dtype::F32);
         let dest_idx = Tensor::where_select(&keep, &valid_dest, &sentinel).to_i32();
 
-        let packed_tok = Tensor::full(&[total_slots + 1], 0.0, Dtype::I32)
+        let dummy_rows = 256usize.min(s_local.max(1));
+        let empty_slots = (Tensor::arange(0.0, (total_slots + 1) as f64, 1.0)
+            .modulo(&Tensor::scalar(dummy_rows as f64))
+            + s_local as f64)
+            .to_i32();
+        let packed_tok = empty_slots
             .scatter_set(0, &dest_idx, &tok_sorted)
             .slice_axis(0, 0, total_slots);
-        let packed_w = Tensor::zeros(&[total_slots + 1])
-            .scatter_add(0, &dest_idx, &(&w_sorted * &keep.to_f32()))
-            .slice_axis(0, 0, total_slots);
+
+        let orig_dest_idx = Tensor::full(&[n_assign], total_slots as f64, Dtype::I32)
+            .scatter_set(0, &perm, &dest_idx);
+
+        let x_dispatch = if w_gate.dtype().is_fp8_or_fp4() && cfg.native_fp8_dot {
+            let lim = w_gate.dtype().max_finite();
+            x.clamp(-lim, lim).cast(w_gate.dtype())
+        } else {
+            x.clone()
+        };
+        let x_pad = x_dispatch.pad(&[(0, dummy_rows as i64), (0, 0)], 0.0);
 
         let ax = ep_axis.unwrap_or("ep");
-        let send_x = x
+        let send_x = x_pad
             .take(&packed_tok)
             .reshape(&[ep_size.max(1), e_local, cap_send, h]);
         let recv_x = if ep_size <= 1 {
@@ -372,8 +387,19 @@ pub fn moe_swiglu_dispatch_all_to_all(
             all_to_all_axis(&send_x, ax, 0, 2).squeeze(0)
         };
 
-        let gate = moe_dot("ech,ehi->eci", &recv_x, w_gate, cfg.native_fp8_dot);
-        let up = moe_dot("ech,ehi->eci", &recv_x, w_up, cfg.native_fp8_dot);
+        let (gate, up) = if w_gate.shape() == w_up.shape() && w_gate.dtype() == w_up.dtype() {
+            let w_gu = Tensor::concat(&[w_gate, w_up], 2);
+            let gu = moe_dot("ech,ehi->eci", &recv_x, &w_gu, cfg.native_fp8_dot);
+            (
+                gu.slice_axis(2, 0, inter),
+                gu.slice_axis(2, inter, inter * 2),
+            )
+        } else {
+            (
+                moe_dot("ech,ehi->eci", &recv_x, w_gate, cfg.native_fp8_dot),
+                moe_dot("ech,ehi->eci", &recv_x, w_up, cfg.native_fp8_dot),
+            )
+        };
         let (gate, up) = shape_gate_up(gate, up, cfg);
         let act = gate.silu() * up;
         let y_recv = moe_dot("eci,eih->ech", &act, w_down, cfg.native_fp8_dot);
@@ -383,8 +409,9 @@ pub fn moe_swiglu_dispatch_all_to_all(
         } else {
             all_to_all_axis(&y_recv.unsqueeze(0), ax, 2, 0).reshape(&[total_slots, h])
         };
-        let y_weighted = &y_back * &packed_w.cast(y_back.dtype()).unsqueeze(1);
-        y_weighted.segment_sum(&packed_tok, s_local)
+        let y_pad = y_back.pad(&[(0, 1), (0, 0)], 0.0);
+        let y_tok_k = y_pad.take(&orig_dest_idx).reshape(&[s_local, k, h]);
+        (&y_tok_k * &top_weights.cast(y_back.dtype()).unsqueeze(2)).sum_axis(1)
     };
     if orig_shape.len() == 2 {
         out_2d

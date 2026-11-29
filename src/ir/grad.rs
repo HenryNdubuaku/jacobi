@@ -1860,8 +1860,13 @@ impl Graph {
             }
             OpKind::Dot(lb, rb, lc, rc, precision) => {
                 let (a, b) = (&ins[0], &ins[1]);
-                let da = self.dot_vjp_lhs(g, a, b, lb, rb, lc, rc, *precision)?;
-                let db = self.dot_vjp_rhs(g, a, b, lb, rb, lc, rc, *precision)?;
+                let fp8_g = if Self::use_dynamic_fp8_bwd(g, b) || Self::use_dynamic_fp8_bwd(g, a) {
+                    Some(self.quantize_fp8_dynamic(g)?)
+                } else {
+                    None
+                };
+                let da = self.dot_vjp_lhs(g, a, b, lb, rb, lc, rc, *precision, fp8_g.as_ref())?;
+                let db = self.dot_vjp_rhs(g, a, b, lb, rb, lc, rc, *precision, fp8_g.as_ref())?;
                 Ok(vec![(a.id, da), (b.id, db)])
             }
             OpKind::Select => {
@@ -1940,23 +1945,10 @@ impl Graph {
         if let Ok(v) = std::env::var("JACOBI_FP8_BWD") {
             return v != "0";
         }
-
-        match crate::runtime::backend_name().ok().as_deref() {
-            Some("tpu") => true,
-            Some("cuda") => crate::runtime::devices()
-                .ok()
-                .and_then(|ds| ds.into_iter().next())
-                .map(|d| {
-                    let k = d.kind.to_ascii_uppercase();
-                    k.contains("B200")
-                        || k.contains("B100")
-                        || k.contains("B300")
-                        || k.contains("GB200")
-                        || k.contains("BLACKWELL")
-                })
-                .unwrap_or(false),
-            _ => false,
-        }
+        matches!(
+            crate::runtime::backend_name().ok().as_deref(),
+            Some("cuda" | "tpu")
+        )
     }
 
     fn quantize_fp8_dynamic(&mut self, g: &Val) -> Result<(Val, Val)> {
@@ -1970,19 +1962,28 @@ impl Graph {
         };
         let eps = self.constant(1e-12, Dtype::F32);
         let safe_amax = self.ewise("maximum", amax, eps)?;
-        let fp8_max = self.constant(Dtype::F8E4M3FN.max_finite(), Dtype::F32);
+        let q_dtype = Dtype::F8E5M2;
+        let fp8_max = self.constant(q_dtype.max_finite(), Dtype::F32);
         let inv_scale_f32 = self.ewise("divide", safe_amax.clone(), fp8_max.clone())?;
         let scale_f32 = self.ewise("divide", fp8_max.clone(), safe_amax)?;
         let scale_b = self.broadcast(&scale_f32, &g.shape);
         let g_scaled = self.ewise("multiply", g_f32, scale_b)?;
-        let lo_c = self.constant(-Dtype::F8E4M3FN.max_finite(), Dtype::F32);
+        let lo_c = self.constant(-q_dtype.max_finite(), Dtype::F32);
         let lo = self.broadcast(&lo_c, &g.shape);
         let hi = self.broadcast(&fp8_max, &g.shape);
         let above_lo = self.ewise("maximum", g_scaled, lo)?;
         let clamped = self.ewise("minimum", above_lo, hi)?;
-        let g_fp8 = self.convert(&clamped, Dtype::F8E4M3FN);
+        let g_fp8 = self.convert(&clamped, q_dtype);
         let inv_scale_bf16 = self.convert(&inv_scale_f32, Dtype::BF16);
         Ok((g_fp8, inv_scale_bf16))
+    }
+
+    fn permute_axes(&mut self, v: &Val, perm: &[usize]) -> Val {
+        if perm.iter().enumerate().all(|(i, &p)| i == p) {
+            return v.clone();
+        }
+        let shape: Vec<usize> = perm.iter().map(|&p| v.shape[p]).collect();
+        self.emit(OpKind::Transpose(perm.to_vec()), vec![v.id], shape, v.dtype)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1996,6 +1997,7 @@ impl Graph {
         lc: &[usize],
         rc: &[usize],
         precision: Precision,
+        fp8_g: Option<&(Val, Val)>,
     ) -> Result<Val> {
         let nb = lb.len();
         let a_free: Vec<usize> = (0..a.shape.len())
@@ -2009,29 +2011,36 @@ impl Graph {
         let g_contract: Vec<usize> =
             (nb + a_free.len()..nb + a_free.len() + b_free.len()).collect();
         let mut rescale: Option<Val> = None;
-        let (gl, br, out_dtype) = if Self::use_dynamic_fp8_bwd(g, b) {
-            let (g_fp8, inv_scale) = self.quantize_fp8_dynamic(g)?;
+        let (gl, br, out_dtype, use_tn) = if Self::use_dynamic_fp8_bwd(g, b) {
+            let (g_fp8, inv_scale) = match fp8_g {
+                Some((gf, s)) => (gf.clone(), s.clone()),
+                None => self.quantize_fp8_dynamic(g)?,
+            };
             rescale = Some(inv_scale);
-            (g_fp8, b.clone(), Dtype::BF16)
+            (g_fp8, b.clone(), Dtype::BF16, true)
         } else if b.dtype.is_fp8_or_fp4() {
             let b_hi = self.convert(b, g.dtype);
-            (g.clone(), b_hi, g.dtype)
+            (g.clone(), b_hi, g.dtype, false)
         } else if g.dtype != b.dtype {
             let g_lo = self.convert(g, b.dtype);
-            (g_lo, b.clone(), g.dtype)
+            (g_lo, b.clone(), g.dtype, false)
         } else {
-            (g.clone(), b.clone(), g.dtype)
+            (g.clone(), b.clone(), g.dtype, false)
         };
-        let mut raw = self.dot_with_dtype_and_precision(
-            &gl,
-            &br,
-            g_batch,
-            rb.to_vec(),
-            g_contract,
-            b_free,
-            out_dtype,
-            precision,
-        );
+        let (gl, br, lb_d, rb_d, lc_d, rc_d) = if use_tn {
+            let mut b_perm: Vec<usize> = Vec::with_capacity(br.shape.len());
+            b_perm.extend_from_slice(rb);
+            b_perm.extend_from_slice(rc);
+            b_perm.extend_from_slice(&b_free);
+            let br_tn = self.permute_axes(&br, &b_perm);
+            let rb_tn: Vec<usize> = (0..nb).collect();
+            let rc_tn: Vec<usize> = (nb + rc.len()..nb + rc.len() + b_free.len()).collect();
+            (gl, br_tn, g_batch, rb_tn, g_contract, rc_tn)
+        } else {
+            (gl, br, g_batch, rb.to_vec(), g_contract, b_free)
+        };
+        let mut raw = self
+            .dot_with_dtype_and_precision(&gl, &br, lb_d, rb_d, lc_d, rc_d, out_dtype, precision);
         if let Some(inv_scale) = rescale {
             let s_b = self.broadcast(&inv_scale, &raw.shape);
             raw = self.ewise("multiply", raw, s_b)?;
@@ -2055,6 +2064,7 @@ impl Graph {
         lc: &[usize],
         rc: &[usize],
         precision: Precision,
+        fp8_g: Option<&(Val, Val)>,
     ) -> Result<Val> {
         let nb = lb.len();
         let a_free: Vec<usize> = (0..a.shape.len())
@@ -2066,29 +2076,44 @@ impl Graph {
         let g_batch: Vec<usize> = (0..nb).collect();
         let g_contract: Vec<usize> = (nb..nb + a_free.len()).collect();
         let mut rescale: Option<Val> = None;
-        let (al, gr, out_dtype) = if Self::use_dynamic_fp8_bwd(g, a) {
-            let (g_fp8, inv_scale) = self.quantize_fp8_dynamic(g)?;
+        let (al, gr, out_dtype, use_tn) = if Self::use_dynamic_fp8_bwd(g, a) {
+            let (g_fp8, inv_scale) = match fp8_g {
+                Some((gf, s)) => (gf.clone(), s.clone()),
+                None => self.quantize_fp8_dynamic(g)?,
+            };
             rescale = Some(inv_scale);
-            (a.clone(), g_fp8, Dtype::BF16)
+            (a.clone(), g_fp8, Dtype::BF16, true)
         } else if a.dtype.is_fp8_or_fp4() {
             let a_hi = self.convert(a, g.dtype);
-            (a_hi, g.clone(), g.dtype)
+            (a_hi, g.clone(), g.dtype, false)
         } else if g.dtype != a.dtype {
             let g_lo = self.convert(g, a.dtype);
-            (a.clone(), g_lo, g.dtype)
+            (a.clone(), g_lo, g.dtype, false)
         } else {
-            (a.clone(), g.clone(), g.dtype)
+            (a.clone(), g.clone(), g.dtype, false)
         };
-        let mut raw = self.dot_with_dtype_and_precision(
-            &al,
-            &gr,
-            lb.to_vec(),
-            g_batch,
-            a_free,
-            g_contract,
-            out_dtype,
-            precision,
-        );
+        let (al, gr, lb_d, rb_d, lc_d, rc_d) = if use_tn {
+            let mut a_perm: Vec<usize> = Vec::with_capacity(al.shape.len());
+            a_perm.extend_from_slice(lb);
+            a_perm.extend_from_slice(lc);
+            a_perm.extend_from_slice(&a_free);
+            let al_tn = self.permute_axes(&al, &a_perm);
+            let lb_tn: Vec<usize> = (0..nb).collect();
+            let lc_tn: Vec<usize> = (nb + lc.len()..nb + lc.len() + a_free.len()).collect();
+
+            let mut g_perm: Vec<usize> = Vec::with_capacity(gr.shape.len());
+            g_perm.extend_from_slice(&g_batch);
+            g_perm.extend(nb + a_free.len()..gr.shape.len());
+            g_perm.extend_from_slice(&g_contract);
+            let gr_tn = self.permute_axes(&gr, &g_perm);
+            let rb_tn: Vec<usize> = (0..nb).collect();
+            let rc_tn: Vec<usize> = (gr.shape.len() - a_free.len()..gr.shape.len()).collect();
+            (al_tn, gr_tn, lb_tn, rb_tn, lc_tn, rc_tn)
+        } else {
+            (al, gr, lb.to_vec(), g_batch, a_free, g_contract)
+        };
+        let mut raw = self
+            .dot_with_dtype_and_precision(&al, &gr, lb_d, rb_d, lc_d, rc_d, out_dtype, precision);
         if let Some(inv_scale) = rescale {
             let s_b = self.broadcast(&inv_scale, &raw.shape);
             raw = self.ewise("multiply", raw, s_b)?;
