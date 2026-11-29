@@ -205,6 +205,7 @@ Select backend with `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal |
 | `JACOBI_FP8_BWD=0\|1` | Override dynamic FP8 backward GEMMs (auto ON on Blackwell/TPU, OFF on Hopper) |
 | `JACOBI_FP8_GRAD_ACC=0` | Disable scaled `F8E5M2` outer loop gradient accumulation |
 | `JACOBI_COORDINATOR_ADDR` | Multi-node coordinator `host:port` |
+| `JACOBI_COORDINATOR_TOKEN` | Required shared auth token for non-loopback coordinator binds (unless `JACOBI_COORDINATOR_ALLOW_UNAUTHENTICATED=1`) |
 | `JACOBI_NUM_PROCESSES` | Multi-node process count |
 | `JACOBI_PROCESS_ID` | Zero-based multi-node process rank |
 | `JACOBI_DEBUG_NANS=1` | Error immediately on any `NaN` or `Inf` output |
@@ -213,18 +214,43 @@ Select backend with `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal |
 
 ---
 
-## 6. Verified Production Benchmarks (4,096 Context, FP8)
+## 6. Domain Primitives: RL Rollout, Diffusion, and Speech
 
-| Model | Hardware | Parallelism | Mode | Batch (4k Context) | Peak RAM | Throughput | BF16 MFU (Causal / PaLM) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B, 4.61B active) | 1x B200 180GB | Single GPU | Forward | 16 | 75.51 GB | 161,131.0 tok/s | N/A |
-| Gemma-4-E4B (7.4B, 4.61B active) | 1x B200 180GB | Single GPU | Train (Full AdamW / EfficientAdamW) | 8 / 8 (up to 16) | 173.96 GB / 148.18 GB | 36,673.7 / 35,052.3 tok/s | 48.5% / 52.0% |
-| Inkling-2-Mini (26B, 4.45B active) | 8x H200 141GB | Expert Parallel | Forward | 192 | 210.00 GB | 319,290.8 tok/s | N/A |
-| Inkling-2-Mini (26B, 4.45B active) | 8x H200 141GB | Expert Parallel | Train (Full AdamW, cf=1.00 / cf=1.25) | 192 | 1,003.84 GB / 588.96 GB | 100,217.3 / 87,023.7 tok/s | 38.4% / 43.0% |
-| DeepSeek-V4-Flash (283B, 11.58B active) | 16x H200 141GB | Data + Expert Parallel | Forward | 64 | 1,080.00 GB | 215,071.8 tok/s | N/A |
-| DeepSeek-V4-Flash (283B, 11.58B active) | 16x H200 141GB | Data + Expert Parallel | Train (EfficientAdamW rank 32, cf=1.00 / cf=1.25) | 96 / 64 | 2,241.12 GB / 1,957.76 GB | 54,672.5 / 50,118.0 tok/s | 36.0% / 47.9% |
+- **RL Rollout, GRPO, PPO, and DPO (`jacobi::nn::rl`)**:
+  - `RolloutKvCache::new_sliding_window(layers, batch, kv_heads, window, head_dim, Dtype::F8E4M3FN)` stores compact FP8 ring-buffer KV caches updated in place via single-op 5D `dynamic_update_slice`.
+  - `nn::sage_attention(&q, &k, &v, mask, scale)` and `nn::kv_cache_attention_with_options(..., sliding_window, use_sage, scale)` combine per-head K-smoothing, GQA/MQA collapse, and native FP8 `Q @ K^T` on CUDA/TPU.
+  - `batched_rollout_loop`, `gather_token_log_probs`, `grpo_advantages`, `grpo_loss`, `gae_advantages`, `ppo_clipped_loss`, and `dpo_loss`.
+- **Diffusion & Rectified Flow Matching (`jacobi::nn::diffusion`)**:
+  - `patchify_2d`, `unpatchify_2d`, `rope_2d`, `timestep_embedding`, `modulate`, `ada_ln_zero`, `logit_normal_timesteps`, `flow_matching_interpolate`, `flow_matching_loss`, and `NoiseSchedule::{linear, cosine}`.
+- **Speech & Audio (`jacobi::nn::audio`)**:
+  - On-device `stft_power`, `log_mel_spectrogram`, `spec_augment`, `CausalConv1d`, channel-last `ConformerConvModule`, and log-space differentiable `ctc_loss`.
+- **FP8 Optimizer Modes (`jacobi::optim::Fp8UpdateMode`)**:
+  - `MasterF32` (`+4 B/param`, default), `MasterBf16` (`+2 B/param`), and `StochasticRounding` (`0` extra bytes, unbiased) across `Sgd`, `RMSprop`, `Adam`, `AdamW`, `Muon`, and `EfficientAdamW`.
+
+---
+
+## 7. Architecture Benchmarks (4,096 Context, FP8, `PleIAs/SYNTH` Cross-Entropy & Rollout)
+
+Measured on random-weight architecture replicas with live `PleIAs/SYNTH` next-token cross-entropy and batched RL Rollout (`128`-token prefill + `256` rollout tokens, SageAttention + `window=512` FP8 KV cache). Cluster `Peak RAM` is `device-0 peak HBM x GPU count`.
+
+| Model | Hardware | Parallelism | Mode | Batch | Peak RAM (dev0 x N) | Throughput | 15-Step CE Loss | Est. Cost / 1T |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward (4k) | 16 | 21.59 GB | 154,127.0 tok/s | N/A | N/A |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW, 4k) | 8 | 155.07 GB | 35,020.9 tok/s | 12.83 -> 8.85 | $39.7k |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout (Sage + SW-512) | 512 | 24.56 GB | 29,439.6 tok/s | N/A | N/A |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward (4k) | 192 | 210.00 GB | 356,043.9 tok/s | N/A | N/A |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW, 4k) | 192 | 1,015.44 GB | 105,419.8 tok/s | 12.66 -> 8.32 | $73.8k |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout (Sage + SW-512) | 2,048 | 167.92 GB | 60,159.7 tok/s | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward (4k) | 64 | 743.84 GB | 217,233.5 tok/s | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (rank-32 EfficientAdamW, 4k) | 80 | 2,115.04 GB | 52,965.7 tok/s | 12.57 -> 10.62 | $293.7k |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout (Sage + SW-512) | 4,096 | 875.36 GB | 73,088.4 tok/s | N/A | N/A |
 
 Source examples:
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/diffusion.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/speech_to_speech.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/grpo.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/ppo.rs
+- https://github.com/HenryNdubuaku/jacobi/blob/main/examples/rl_rollout.rs
 - https://github.com/HenryNdubuaku/jacobi/blob/main/examples/gemma4_e4b.rs
 - https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs
 - https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs

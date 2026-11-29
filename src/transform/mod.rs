@@ -1,3 +1,10 @@
+//! Composable functional program transformations over traced [`Tensor`] graphs.
+//!
+//! Includes JIT compilation ([`jit`], [`eval`]), automatic differentiation ([`grad`],
+//! [`value_and_grad`], [`jvp`], [`jacobian`], [`hessian`]), memory-efficient factored gradients
+//! ([`efficient_grad`]), vectorization ([`vmap`]), structured control flow ([`scan`], [`cond`],
+//! [`while_loop`]), and multi-device parallelism ([`pmap`], [`shard_map`]).
+
 mod autodiff;
 mod efficient;
 mod jit;

@@ -1,12 +1,21 @@
+//! Pytree / parameter-tree traversal via the [`crate::module::Module`] trait and flattening utilities.
+//!
+//! Derive [`crate::module::Module`] (or annotate a struct with `#[module]`) so neural network parameters,
+//! optimizer states, and custom containers can be traced through [`crate::jit`], differentiated
+//! with [`crate::grad`], and serialized to safetensors.
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::tensor::Tensor;
 
+/// A pytree of [`Tensor`] leaves with static metadata preserved across flatten/unflatten.
 pub trait Module: Sized {
+    /// Appends every [`Tensor`] leaf in deterministic traversal order into `out`.
     fn flatten(&self, out: &mut Vec<Tensor>);
 
+    /// Appends `(name, tensor)` pairs with dot-separated paths prefixed by `prefix`.
     fn flatten_named(&self, prefix: &str, out: &mut Vec<(String, Tensor)>) {
         let mut leaves = Vec::new();
         self.flatten(&mut leaves);
@@ -20,33 +29,41 @@ pub trait Module: Sized {
         }
     }
 
+    /// Reconstructs a `Self` with the same structure using tensors consumed from `leaves`.
     fn unflatten(&self, leaves: &mut std::slice::Iter<'_, Tensor>) -> Result<Self>;
 
+    /// Applies `f` to every tensor leaf, returning a new module with the same structure.
     fn map(&self, f: impl FnMut(&Tensor) -> Tensor) -> Self {
         module_map(self, f)
     }
 
+    /// Applies `f` pairwise across leaves of `self` and `other`.
     fn zip_map(&self, other: &Self, f: impl FnMut(&Tensor, &Tensor) -> Tensor) -> Result<Self> {
         module_zip_map(self, other, f)
     }
 
+    /// Returns the total scalar element count across all tensor leaves.
     fn num_params(&self) -> usize {
         leaves(self).iter().map(|t| t.numel()).sum()
     }
 
+    /// Returns a copy updated by one SGD step: `w - lr * g`.
     fn update(&self, grads: &Self, lr: f64) -> Self {
         self.zip_map(grads, |w, g| w - g * lr)
             .expect("grads structure matches module")
     }
 
+    /// Updates `self` in place by one SGD step: `w -= lr * g`.
     fn update_in_place(&mut self, grads: &Self, lr: f64) {
         *self = self.update(grads, lr);
     }
 
+    /// Returns a module with the same structure whose leaves are zero-filled.
     fn zeros_like(&self) -> Self {
         self.map(|t| t.zeros_like())
     }
 
+    /// Casts all floating-point leaves to `dtype`, leaving integer/boolean leaves unchanged.
     fn to_dtype(&self, dtype: crate::ir::graph::Dtype) -> Self {
         self.map(|t| {
             if t.dtype().is_float() {
@@ -57,26 +74,32 @@ pub trait Module: Sized {
         })
     }
 
+    /// Casts all floating-point leaves to `BF16`.
     fn to_bf16(&self) -> Self {
         self.to_dtype(crate::ir::graph::Dtype::BF16)
     }
 
+    /// Casts all floating-point leaves to `F16`.
     fn to_f16(&self) -> Self {
         self.to_dtype(crate::ir::graph::Dtype::F16)
     }
 
+    /// Casts all floating-point leaves to `F32`.
     fn to_f32(&self) -> Self {
         self.to_dtype(crate::ir::graph::Dtype::F32)
     }
 
+    /// Saves all named tensor leaves to a `.safetensors` file at `path`.
     fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         crate::io::safetensors::save(self, path)
     }
 
+    /// Loads matching named leaves from a `.safetensors` file at `path`.
     fn load(&self, path: impl AsRef<Path>) -> Result<Self> {
         crate::io::safetensors::load_into(self, path)
     }
 
+    /// Traces `forward` with `example_input` and exports StableHLO MLIR to `path`.
     fn export<I: Module, O: Module>(
         &self,
         example_input: &I,
@@ -86,6 +109,7 @@ pub trait Module: Sized {
         crate::io::export::export_mlir(self, example_input, forward, path)
     }
 
+    /// Traces `forward` with `example_input` and exports an ONNX model to `path`.
     fn export_onnx<I: Module, O: Module>(
         &self,
         example_input: &I,
@@ -303,18 +327,21 @@ impl<T> Module for std::marker::PhantomData<T> {
     }
 }
 
+/// Collects all [`Tensor`] leaves of `m` in traversal order.
 pub fn leaves<M: Module>(m: &M) -> Vec<Tensor> {
     let mut out = Vec::new();
     m.flatten(&mut out);
     out
 }
 
+/// Collects all `(name, tensor)` leaves of `m` with dot-separated hierarchical keys.
 pub fn named_leaves<M: Module>(m: &M) -> Vec<(String, Tensor)> {
     let mut out = Vec::new();
     m.flatten_named("", &mut out);
     out
 }
 
+/// Reconstructs a module matching `template`'s structure from an exact slice of `leaves`.
 pub fn unflatten<M: Module>(template: &M, leaves: &[Tensor]) -> Result<M> {
     let mut iter = leaves.iter();
     let res = template.unflatten(&mut iter)?;
@@ -324,12 +351,14 @@ pub fn unflatten<M: Module>(template: &M, leaves: &[Tensor]) -> Result<M> {
     Ok(res)
 }
 
+/// Maps `f` over every tensor leaf in `m`, preserving module structure.
 pub fn module_map<M: Module>(m: &M, f: impl FnMut(&Tensor) -> Tensor) -> M {
     let ls = leaves(m);
     let mapped: Vec<Tensor> = ls.iter().map(f).collect();
     unflatten(m, &mapped).expect("module_map preserves structure")
 }
 
+/// Maps `f` pairwise across corresponding leaves of `a` and `b`.
 pub fn module_zip_map<M: Module>(
     a: &M,
     b: &M,
@@ -348,6 +377,7 @@ pub fn module_zip_map<M: Module>(
     unflatten(a, &mapped)
 }
 
+/// Inverse mapping returned by [`ravel_module`] that unpacks a flat 1D vector back into `M`.
 pub struct Unravel<M> {
     template: M,
     shapes: Vec<Vec<usize>>,
@@ -357,14 +387,17 @@ pub struct Unravel<M> {
 }
 
 impl<M: Module> Unravel<M> {
+    /// Total number of elements in the flattened 1D parameter vector.
     pub fn len(&self) -> usize {
         self.total_len
     }
 
+    /// Returns `true` if the flattened parameter vector has zero elements.
     pub fn is_empty(&self) -> bool {
         self.total_len == 0
     }
 
+    /// Slices, reshapes, and casts `flat` back into the original `M` structure.
     pub fn unravel(&self, flat: &Tensor) -> Result<M> {
         let fshape = flat.shape();
         if fshape.len() != 1 || fshape[0] != self.total_len {
@@ -389,6 +422,8 @@ impl<M: Module> Unravel<M> {
     }
 }
 
+/// Concatenates all tensor leaves of `m` into a single 1D [`Tensor`] paired with an [`Unravel`]
+/// decoder to restore the original shapes and dtypes.
 pub fn ravel_module<M: Module>(m: &M) -> (Tensor, Unravel<M>) {
     let ls = leaves(m);
     let template = module_map(m, |t| t.clone());

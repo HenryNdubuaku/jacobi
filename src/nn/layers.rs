@@ -1,3 +1,5 @@
+//! Core neural network building blocks: linear, LoRA, normalization, embeddings, and dropout.
+
 use jacobi_macros::module;
 
 use super::layer_norm;
@@ -5,18 +7,23 @@ use crate::ir::graph::Dtype;
 use crate::rng::{InitRng, with_default_rng};
 use crate::tensor::Tensor;
 
+/// Dense affine projection `y = x @ w + b`.
 #[module]
 #[derive(Debug)]
 pub struct Linear {
+    /// Weight matrix of shape `[in_features, out_features]`.
     pub w: Tensor,
+    /// Bias vector of shape `[out_features]`.
     pub b: Tensor,
 }
 
 impl Linear {
+    /// Creates a `Linear` layer with Glorot-uniform weights and zero bias using the default RNG.
     pub fn new(in_features: usize, out_features: usize) -> Self {
         with_default_rng(|rng| Self::with_rng(rng, in_features, out_features))
     }
 
+    /// Creates a `Linear` layer initialized from an explicit [`InitRng`].
     pub fn with_rng(rng: &mut InitRng, in_features: usize, out_features: usize) -> Self {
         Self {
             w: rng.glorot_uniform(in_features, out_features),
@@ -24,18 +31,28 @@ impl Linear {
         }
     }
 
+    /// Applies `x @ self.w + self.b` along the last axis of `x`.
     pub fn forward(&self, x: &Tensor) -> Tensor {
         x.matmul(&self.w) + &self.b
     }
 }
 
+/// Low-Rank Adaptation (LoRA) wrapper over a frozen [`Linear`] base layer.
+///
+/// Only the low-rank factors `a` and `b` are exposed as trainable [`crate::Module`] leaves.
 #[derive(Debug, Clone)]
 pub struct LoraLinear {
+    /// Frozen base weight matrix `[in_features, out_features]`.
     pub base_w: Tensor,
+    /// Frozen base bias `[out_features]`.
     pub base_b: Tensor,
+    /// Trainable down-projection matrix `[in_features, rank]`.
     pub a: Tensor,
+    /// Trainable up-projection matrix `[rank, out_features]` (zero-initialized).
     pub b: Tensor,
+    /// LoRA scaling numerator `alpha`.
     pub alpha: f64,
+    /// Adapter bottleneck rank `r`.
     pub rank: usize,
 }
 
@@ -81,6 +98,7 @@ impl crate::module::Module for LoraLinear {
 }
 
 impl LoraLinear {
+    /// Wraps `base` with trainable rank-`rank` LoRA adapters scaled by `alpha / rank`.
     pub fn from_linear(base: Linear, rank: usize, alpha: f64) -> Self {
         let shape = base.w.shape();
         let (in_f, out_f) = (shape[0], shape[1]);
@@ -102,16 +120,19 @@ impl LoraLinear {
         }
     }
 
+    /// Returns the LoRA scaling factor `alpha / rank`.
     pub fn scale(&self) -> f64 {
         self.alpha / self.rank.max(1) as f64
     }
 
+    /// Evaluates the frozen base projection plus the scaled low-rank delta `(x @ a @ b) * scale`.
     pub fn forward(&self, x: &Tensor) -> Tensor {
         let base_out = x.matmul(&self.base_w.detach()) + &self.base_b.detach();
         let delta = x.matmul(&self.a).matmul(&self.b) * self.scale();
         base_out + delta
     }
 
+    /// Folds the LoRA adapter into `base_w` and returns a standard [`Linear`] layer.
     pub fn merge(&self) -> Linear {
         let delta_w = self.a.matmul(&self.b) * self.scale();
         let merged_w = if delta_w.dtype() != self.base_w.dtype() {
@@ -126,15 +147,20 @@ impl LoraLinear {
     }
 }
 
+/// Layer normalization over the last axis with learnable `gain` and `bias`.
 #[module]
 #[derive(Debug)]
 pub struct LayerNorm {
+    /// Learnable scale parameter `[dim]`.
     pub gain: Tensor,
+    /// Learnable shift parameter `[dim]`.
     pub bias: Tensor,
+    /// Variance stabilization epsilon (default `1e-5`).
     pub eps: f64,
 }
 
 impl LayerNorm {
+    /// Creates a `LayerNorm` with unit gain, zero bias, and `eps = 1e-5`.
     pub fn new(dim: usize) -> Self {
         Self {
             gain: Tensor::ones(&[dim]),
@@ -143,24 +169,30 @@ impl LayerNorm {
         }
     }
 
+    /// Sets the numerical stability epsilon.
     pub fn eps(mut self, eps: f64) -> Self {
         self.eps = eps;
         self
     }
 
+    /// Normalizes `x` along its last dimension.
     pub fn forward(&self, x: &Tensor) -> Tensor {
         layer_norm(x, &self.gain, &self.bias, self.eps)
     }
 }
 
+/// Root-Mean-Square normalization over the last axis with learnable `gain`.
 #[module]
 #[derive(Debug)]
 pub struct RmsNorm {
+    /// Learnable scale parameter `[dim]`.
     pub gain: Tensor,
+    /// Variance stabilization epsilon (default `1e-5`).
     pub eps: f64,
 }
 
 impl RmsNorm {
+    /// Creates an `RmsNorm` with unit gain and `eps = 1e-5`.
     pub fn new(dim: usize) -> Self {
         Self {
             gain: Tensor::ones(&[dim]),
@@ -168,57 +200,75 @@ impl RmsNorm {
         }
     }
 
+    /// Sets the numerical stability epsilon.
     pub fn eps(mut self, eps: f64) -> Self {
         self.eps = eps;
         self
     }
 
+    /// Applies RMS normalization along the last dimension of `x`.
     pub fn forward(&self, x: &Tensor) -> Tensor {
         super::rms_norm(x, &self.gain, self.eps)
     }
 }
 
+/// Lookup table mapping integer token IDs to dense vectors of width `embedding_dim`.
 #[module]
 #[derive(Debug)]
 pub struct Embedding {
+    /// Embedding table of shape `[num_embeddings, embedding_dim]`.
     pub w: Tensor,
 }
 
 impl Embedding {
+    /// Creates an `Embedding` table initialized from `N(0, 0.02^2)`.
     pub fn new(num_embeddings: usize, embedding_dim: usize) -> Self {
         with_default_rng(|rng| Self::with_rng(rng, num_embeddings, embedding_dim))
     }
 
+    /// Creates an `Embedding` table using an explicit [`InitRng`].
     pub fn with_rng(rng: &mut InitRng, num_embeddings: usize, embedding_dim: usize) -> Self {
         Self {
             w: rng.normal(&[num_embeddings, embedding_dim], 0.02),
         }
     }
 
+    /// Gathers embedding vectors for integer index tensor `ids`.
     pub fn forward(&self, ids: &Tensor) -> Tensor {
         self.w.take(ids)
     }
 }
 
+/// Updated running mean and variance statistics returned by [`BatchNorm2d::forward_train`].
 #[module]
 #[derive(Debug)]
 pub struct BatchNormStats {
+    /// Updated exponential moving average of channel means `[C]`.
     pub running_mean: Tensor,
+    /// Updated exponential moving average of channel variances `[C]`.
     pub running_var: Tensor,
 }
 
+/// 2D batch normalization over NHWC inputs `[N, H, W, C]`.
 #[module]
 #[derive(Debug)]
 pub struct BatchNorm2d {
+    /// Learnable per-channel scale `[C]`.
     pub weight: Tensor,
+    /// Learnable per-channel bias `[C]`.
     pub bias: Tensor,
+    /// Running per-channel mean `[C]` used during evaluation.
     pub running_mean: Tensor,
+    /// Running per-channel variance `[C]` used during evaluation.
     pub running_var: Tensor,
+    /// Exponential moving average momentum for running statistics (default `0.1`).
     pub momentum: f64,
+    /// Variance stabilization epsilon (default `1e-5`).
     pub eps: f64,
 }
 
 impl BatchNorm2d {
+    /// Creates a `BatchNorm2d` layer for `num_features` channels.
     pub fn new(num_features: usize) -> Self {
         Self {
             weight: Tensor::ones(&[num_features]),
@@ -230,16 +280,19 @@ impl BatchNorm2d {
         }
     }
 
+    /// Sets the running-statistics EMA momentum.
     pub fn momentum(mut self, momentum: f64) -> Self {
         self.momentum = momentum;
         self
     }
 
+    /// Sets the numerical stability epsilon.
     pub fn eps(mut self, eps: f64) -> Self {
         self.eps = eps;
         self
     }
 
+    /// Normalizes using batch statistics and returns `(output, updated_stats)` for pure functional training.
     pub fn forward_train(&self, x: &Tensor) -> (Tensor, BatchNormStats) {
         let orig_dtype = x.dtype();
         let x32 = if orig_dtype.is_low_precision() {
@@ -301,6 +354,7 @@ impl BatchNorm2d {
         )
     }
 
+    /// Normalizes `x` using stored `running_mean` and `running_var` (inference mode).
     pub fn forward_eval(&self, x: &Tensor) -> Tensor {
         let orig_dtype = x.dtype();
         let x32 = if orig_dtype.is_low_precision() {
@@ -336,11 +390,13 @@ impl BatchNorm2d {
         }
     }
 
+    /// Replaces `running_mean` and `running_var` with `stats`.
     pub fn apply_stats(&mut self, stats: BatchNormStats) {
         self.running_mean = stats.running_mean;
         self.running_var = stats.running_var;
     }
 
+    /// Runs training or eval batch normalization without mutating running statistics.
     pub fn forward(&self, x: &Tensor, training: bool) -> Tensor {
         if training {
             self.forward_train(x).0
@@ -349,6 +405,7 @@ impl BatchNorm2d {
         }
     }
 
+    /// Runs training or eval batch normalization, updating running statistics in place when `training` is `true`.
     pub fn forward_mut(&mut self, x: &Tensor, training: bool) -> Tensor {
         if training {
             let (out, stats) = self.forward_train(x);
@@ -360,17 +417,21 @@ impl BatchNorm2d {
     }
 }
 
+/// Inverted dropout layer that zeroes elements with probability `p` during training.
 #[module]
 #[derive(Debug)]
 pub struct Dropout {
+    /// Drop probability in `[0, 1)`.
     pub p: f64,
 }
 
 impl Dropout {
+    /// Creates a `Dropout` layer with drop probability `p`.
     pub fn new(p: f64) -> Self {
         Self { p }
     }
 
+    /// Applies dropout when `training` is `true`, otherwise returns `x` unchanged.
     pub fn forward(&self, x: &Tensor, training: bool) -> Tensor {
         if training {
             super::dropout(x, self.p)
@@ -380,17 +441,24 @@ impl Dropout {
     }
 }
 
+/// Group normalization over channels-last tensors `[B, ..., C]`.
 #[module]
 #[derive(Debug)]
 pub struct GroupNorm {
+    /// Learnable per-channel scale `[num_channels]`.
     pub weight: Tensor,
+    /// Learnable per-channel shift `[num_channels]`.
     pub bias: Tensor,
+    /// Number of channel groups.
     pub num_groups: usize,
+    /// Total number of channels (must be divisible by `num_groups`).
     pub num_channels: usize,
+    /// Variance stabilization epsilon (default `1e-5`).
     pub eps: f64,
 }
 
 impl GroupNorm {
+    /// Creates a `GroupNorm` layer splitting `num_channels` into `num_groups` groups.
     pub fn new(num_groups: usize, num_channels: usize) -> Self {
         assert!(
             num_groups > 0 && num_channels % num_groups == 0,
@@ -407,11 +475,13 @@ impl GroupNorm {
         }
     }
 
+    /// Sets the numerical stability epsilon.
     pub fn eps(mut self, eps: f64) -> Self {
         self.eps = eps;
         self
     }
 
+    /// Applies group normalization across spatial dimensions and channels within each group.
     pub fn forward(&self, x: &Tensor) -> Tensor {
         let shape = x.shape();
         if shape.len() < 2 || shape[shape.len() - 1] != self.num_channels {

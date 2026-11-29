@@ -441,3 +441,122 @@ fn test_speech_audio_primitives_and_ctc_loss() -> Result<()> {
     assert!(g_lg.abs().sum().item()? > 0.0);
     Ok(())
 }
+
+#[test]
+fn test_fp8_modes_across_optimizers_and_accounting() -> Result<()> {
+    init_cpu();
+    manual_seed(97);
+
+    let x = randn(&[16, 16]);
+    let target = x.matmul(&randn(&[16, 16])) * 0.5;
+
+    for mode in [
+        Fp8UpdateMode::MasterF32,
+        Fp8UpdateMode::MasterBf16,
+        Fp8UpdateMode::StochasticRounding,
+    ] {
+        let mut w_sgd = (randn(&[16, 16]) * 0.25).to_fp8_e4m3();
+        let mut sgd = Sgd::with_fp8_mode(&w_sgd, 2e-2, 0.9, mode);
+        let l0 = nn::mse_loss(&x.matmul(&w_sgd.to_f32()), &target).item()?;
+        for _ in 0..40 {
+            let (_, g) = value_and_grad(
+                |wi: Tensor| nn::mse_loss(&x.matmul(&wi.to_f32()), &target),
+                &w_sgd,
+            );
+            sgd.step(&mut w_sgd, &g);
+        }
+        let l1 = nn::mse_loss(&x.matmul(&w_sgd.to_f32()), &target).item()?;
+        assert_eq!(w_sgd.dtype(), Dtype::F8E4M3FN);
+        assert!(l1 < l0, "Sgd {:?} did not improve: {l0} -> {l1}", mode);
+
+        let mut w_rms = (randn(&[16, 16]) * 0.25).to_fp8_e4m3();
+        let mut rms = RMSprop::with_fp8_mode(&w_rms, 5e-3, 0.0, mode);
+        let r0 = nn::mse_loss(&x.matmul(&w_rms.to_f32()), &target).item()?;
+        for _ in 0..40 {
+            let (_, g) = value_and_grad(
+                |wi: Tensor| nn::mse_loss(&x.matmul(&wi.to_f32()), &target),
+                &w_rms,
+            );
+            rms.step(&mut w_rms, &g);
+        }
+        let r1 = nn::mse_loss(&x.matmul(&w_rms.to_f32()), &target).item()?;
+        assert_eq!(w_rms.dtype(), Dtype::F8E4M3FN);
+        assert!(r1 < r0, "RMSprop {:?} did not improve: {r0} -> {r1}", mode);
+
+        let w_eff = (randn(&[32, 32]) * 0.25).to_fp8_e4m3();
+        let eff = EfficientAdamW::with_fp8_mode(&w_eff, 1e-3, 4, mode);
+        let dense_total = EfficientAdamW::dense_adamw_bytes_for_mode(&w_eff, mode);
+        let dense_mom = EfficientAdamW::dense_adamw_bytes(&w_eff);
+        assert!(eff.state_bytes() < dense_total);
+        assert!(eff.moment_state_bytes() < dense_mom);
+        assert_eq!(
+            eff.state_bytes() - eff.moment_state_bytes(),
+            w_eff.numel() * mode.master_bytes_per_param()
+        );
+        assert!(eff.compression_ratio(&w_eff) > 1.0);
+        assert!(eff.moment_compression_ratio(&w_eff) > 1.0);
+    }
+
+    let mut w_muon = (randn(&[16, 16]) * 0.25).to_fp8_e4m3();
+    let mut muon = Muon::with_fp8_mode(&w_muon, 5e-3, Fp8UpdateMode::StochasticRounding);
+    let m0 = nn::mse_loss(&x.matmul(&w_muon.to_f32()), &target).item()?;
+    for _ in 0..30 {
+        let (_, g) = value_and_grad(
+            |wi: Tensor| nn::mse_loss(&x.matmul(&wi.to_f32()), &target),
+            &w_muon,
+        );
+        muon.step(&mut w_muon, &g);
+    }
+    let m1 = nn::mse_loss(&x.matmul(&w_muon.to_f32()), &target).item()?;
+    assert_eq!(w_muon.dtype(), Dtype::F8E4M3FN);
+    assert!(m1 < m0, "Muon SR did not improve: {m0} -> {m1}");
+    Ok(())
+}
+
+#[test]
+fn test_sage_attention_and_sliding_window_rollout_cache() -> Result<()> {
+    init_cpu();
+    manual_seed(109);
+
+    let (b, h_q, h_kv, s_kv, d) = (2usize, 8usize, 2usize, 16usize, 32usize);
+    let q = randn(&[b, h_q, 1, d]);
+    let k = randn(&[b, h_kv, s_kv, d]);
+    let v = randn(&[b, h_kv, s_kv, d]);
+    let pos = Tensor::scalar_i32(7);
+    let mask = nn::kv_cache_sliding_window_mask(s_kv, 1, &pos, 4);
+
+    let out_sage = nn::sage_attention(&q, &k, &v, Some(&mask), None);
+    let k_rep = k
+        .unsqueeze(2)
+        .broadcast_to(&[b, h_kv, h_q / h_kv, s_kv, d])
+        .reshape(&[b, h_q, s_kv, d]);
+    let v_rep = v
+        .unsqueeze(2)
+        .broadcast_to(&[b, h_kv, h_q / h_kv, s_kv, d])
+        .reshape(&[b, h_q, s_kv, d]);
+    let out_ref = scaled_dot_product_attention(&q, &k_rep, &v_rep, Some(&mask));
+    assert_eq!(out_sage.shape(), vec![b, h_q, 1, d]);
+    assert_close(&out_sage.to_vec_f32()?, &out_ref.to_vec_f32()?, 1e-4);
+
+    let mut cache = RolloutKvCache::new_sliding_window(2, b, h_kv, 4, d, Dtype::F32);
+    for step in 0..6 {
+        let p = Tensor::scalar_i32(step);
+        let l0 = Tensor::scalar_i32(0);
+        let kt = randn(&[b, h_kv, 1, d]);
+        let vt = randn(&[b, h_kv, 1, d]);
+        let (next_c, kc, vc) = cache.update_layer(&l0, &kt, &vt, &p);
+        let attn = nn::kv_cache_attention_with_options(
+            &q,
+            &kc,
+            &vc,
+            &p,
+            next_c.sliding_window,
+            true,
+            None,
+        );
+        assert_eq!(attn.shape(), vec![b, h_q, 1, d]);
+        assert!(attn.to_vec_f32()?.iter().all(|x| x.is_finite()));
+        cache = next_c;
+    }
+    Ok(())
+}

@@ -737,6 +737,7 @@ pub(super) const PJRT_CLIENT_PROCESS_INDEX_ARGS_STRUCT_SIZE: usize =
 
 pub(super) static KV_ALLOCS: OnceLock<Mutex<HashMap<usize, Vec<u8>>>> = OnceLock::new();
 
+// SAFETY: PJRT invokes this callback at most once with a pointer returned by `alloc_kv_output`.
 pub(super) unsafe extern "C" fn kv_value_deleter(ptr: *mut c_char) {
     if !ptr.is_null() {
         if let Some(map) = KV_ALLOCS.get() {
@@ -760,6 +761,7 @@ pub(super) fn alloc_kv_output(mut val: Vec<u8>) -> (*mut c_char, usize) {
     (ptr, real_len)
 }
 
+// SAFETY: Caller must pass either null or a valid PJRT `PJRT_CallbackError` function pointer.
 unsafe fn make_cb_error(
     cb_err: *const PJRT_CallbackError,
     code: c_uint,
@@ -773,6 +775,8 @@ unsafe fn make_cb_error(
     unsafe { (*cb_err)(code, msg.as_ptr() as *const c_char, msg.len()) }
 }
 
+// SAFETY: PJRT invokes this C callback with a valid `PJRT_KeyValueGetCallback_Args` pointer and
+// the `KvStoreClient` pointer registered during client creation.
 pub(super) unsafe extern "C" fn pjrt_kv_get_cb(
     args: *mut PJRT_KeyValueGetCallback_Args,
 ) -> *mut PJRT_Error {
@@ -818,6 +822,8 @@ pub(super) unsafe extern "C" fn pjrt_kv_get_cb(
     }
 }
 
+// SAFETY: PJRT invokes this C callback with a valid `PJRT_KeyValueTryGetCallback_Args` pointer and
+// the `KvStoreClient` pointer registered during client creation.
 pub(super) unsafe extern "C" fn pjrt_kv_try_get_cb(
     args: *mut PJRT_KeyValueTryGetCallback_Args,
 ) -> *mut PJRT_Error {
@@ -863,6 +869,8 @@ pub(super) unsafe extern "C" fn pjrt_kv_try_get_cb(
     }
 }
 
+// SAFETY: PJRT invokes this C callback with a valid `PJRT_KeyValuePutCallback_Args` pointer and
+// the `KvStoreClient` pointer registered during client creation.
 pub(super) unsafe extern "C" fn pjrt_kv_put_cb(
     args: *mut PJRT_KeyValuePutCallback_Args,
 ) -> *mut PJRT_Error {

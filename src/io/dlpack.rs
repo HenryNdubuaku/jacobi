@@ -126,6 +126,7 @@ struct DlPackOwner {
     _strides: Box<[i64]>,
 }
 
+// SAFETY: DLPack deleter callback invoked at most once with a `DLManagedTensor` allocated by `to_dlpack`.
 unsafe extern "C" fn jacobi_dlpack_deleter(managed: *mut DLManagedTensor) {
     if managed.is_null() {
         return;

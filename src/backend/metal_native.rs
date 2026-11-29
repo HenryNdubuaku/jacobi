@@ -42,6 +42,8 @@ mod imp {
         }
     }
 
+    // SAFETY: Links the crate-compiled Objective-C++ Metal 4 bridge (`jacobi_metal_*`) when
+    // `jacobi_apple_metal4` is enabled; C signatures match `build.rs` / native bridge definitions.
     unsafe extern "C" {
         fn jacobi_metal4_available() -> c_int;
         fn jacobi_metal_compile(

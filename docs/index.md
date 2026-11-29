@@ -76,23 +76,27 @@ let step = jit(move |(mut m, mut o): (Mlp, AdamW<Mlp>)| {
 | --- | --- | --- | --- | --- | --- | --- |
 | **Jacobi 0.1.0 (jit + for_loop)** | **0.0139s** | **2.98s** | **0.0171s** | **2.66s** | **0.14s** | **1.13s** |
 | **JAX 0.12.1 (jax.jit + fori_loop)** | 0.0147s | 3.31s | 0.0175s | 2.67s | N/A | 1.22s |
-| **PyTorch 2.15.0 (eager)** | 0.0856s | 24.29s | 0.1042s | 2.73s | 0.31s | 2.23s |
+| **PyTorch (eager)** | 0.0856s | 24.29s | 0.1042s | 2.73s | 0.31s | 2.23s |
+| **PyTorch (`torch.compile`)** | N/A | N/A | N/A | N/A | 0.31s | 2.30s |
 | **Burn 0.22.1** | 0.3168s | 46.68s | 0.3480s | 51.34s | 0.63s | 26.63s |
 | **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
 | **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
 
-Random-weight architecture throughput benchmarks at 4,096 token context in FP8 across single-GPU, 8x H200 Expert Parallel, and 16x H200 Data + Expert Parallel clusters.
+Random-weight architecture replicas benchmarked on live [`PleIAs/SYNTH`](https://huggingface.co/datasets/PleIAs/SYNTH) next-token cross-entropy at 4,096 token context in FP8 across single-GPU, 8x H200 Expert Parallel, and 16x H200 Data + Expert Parallel clusters, plus batched RL Rollout (`128`-token prompt + `256` generated tokens) with SageAttention, sliding-window ring-buffer KV caching (`window=512`), and FP8 KV storage.
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM (dev0 x N) | Throughput | BF16 MFU (Causal / PaLM) | Est. Cost / 1T |
+| Model | Hardware | Parallelism | Mode | Precision | Batch | Peak RAM (dev0 x N) | Throughput | 15-Step CE Loss | Est. Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s | N/A | N/A |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW) | FP8 | 8 | 174 GB | 36,674 tok/s | 48.5% / 52.0% | $37.9k |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 319,291 tok/s | N/A | N/A |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW) | FP8 | 192 | 1,004 GB | 100,217 tok/s | 38.4% / 43.0% | $77.6k |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080 GB | 215,072 tok/s | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (rank-32 EfficientAdamW) | FP8 | 96 | 2,241 GB | 54,673 tok/s | 36.0% / 47.9% | $284.5k |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward (4k) | FP8 | 16 | 22 GB | 154,127 tok/s | N/A | N/A |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW, 4k) | FP8 | 8 | 155 GB | 35,021 tok/s | 12.83 -> 8.85 | $40k |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout (Sage + SW-512) | FP8 | 512 | 25 GB | 29,440 tok/s | N/A | N/A |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward (4k) | FP8 | 192 | 210 GB | 356,044 tok/s | N/A | N/A |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW, 4k) | FP8 | 192 | 1,015 GB | 105,420 tok/s | 12.66 -> 8.32 | $74k |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout (Sage + SW-512) | FP8 | 2,048 | 168 GB | 60,160 tok/s | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward (4k) | FP8 | 64 | 744 GB | 217,234 tok/s | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (rank-32 EfficientAdamW, 4k) | FP8 | 80 | 2,115 GB | 52,966 tok/s | 12.57 -> 10.62 | $294k |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout (Sage + SW-512) | FP8 | 4,096 | 875 GB | 73,088 tok/s | N/A | N/A |
 
-*`Peak RAM` is `device-0 peak HBM x GPU count` for symmetric SPMD shards. `DeepSeek-V4-Flash` training uses rank-32 low-rank gradients (`EfficientAdamW`). `Est. Cost / 1T` uses `$5.00/GPU-hr` (B200) and `$3.50/GPU-hr` (H200).*
+*`Peak RAM` is `device-0 peak HBM x GPU count` for symmetric SPMD shards. `DeepSeek-V4-Flash` 283B training uses rank-32 `EfficientAdamW` (`1.59 GB/GPU` state vs `160.97 GB/GPU` for full `AdamW`). `Est. Cost / 1T` uses `$5.00/GPU-hr` (B200) and `$3.50/GPU-hr` (H200).*
 
 [Full hardware benchmarks and MFU analysis &rarr;](examples/benchmark.md)
 

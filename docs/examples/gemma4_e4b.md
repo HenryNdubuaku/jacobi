@@ -5,11 +5,11 @@ Full source in [`examples/gemma4_e4b.rs`](https://github.com/HenryNdubuaku/jacob
 ## What This Shows
 
 - Training the 42-layer, 262,144-vocabulary `Gemma-4-E4B` dense architecture (`7.43B` total parameters, `4.61B` effective) in native FP8 (`F8E4M3FN` weights and dynamic `F8E5M2` backward GEMMs)
+- Live next-token language modeling on Hugging Face [`PleIAs/SYNTH`](https://huggingface.co/datasets/PleIAs/SYNTH) via `hub::load_dataset` (or `--tokens-file` for up to 1B+ pre-tokenized tokens)
 - Per-Layer Embeddings (PLE) with fused QKV projections, TN-native `nn::quantized_linear`, and `nn::fused_geglu_linear`
 - `D=256` grouped-query attention (`8` query heads, `2` KV heads) via `nn::flash_attention` with `RoPE` and QK RMSNorm
-- Constant-HBM 262k-vocab projection using `nn::chunked_lm_head_loss_tn` with logit softcapping (`30.0`)
-- Selective activation checkpointing via `for_loop_selective` (`JACOBI_CKPT_LAYERS`) and zero-HBM AOT compilation with `compile_for`
-- Side-by-side support for SGD (`--train`), full `AdamW` (`--adamw`), and low-rank `EfficientAdamW` (`--efficient-train`)
+- Constant-HBM 262k-vocab next-token cross-entropy using `nn::chunked_cross_entropy_tn` with logit softcapping (`30.0`)
+- Selective activation checkpointing (`for_loop_selective`), zero-HBM AOT compilation (`compile_for`), configurable `Fp8UpdateMode` (`--fp8-mode master-f32|master-bf16|sr`), and batched Rollout (`--rollout`) with SageAttention + sliding-window FP8 KV cache
 
 ## Architecture and Core Layer
 
@@ -30,18 +30,16 @@ let mlp = nn::fused_geglu_linear(&gu, &wd).reshape(&[b, t, h]);
 let x = &x + &nn::rms_norm(&mlp, &post_f_g, cfg.rms_norm_eps);
 ```
 
-At the output head, `chunked_lm_head_loss_tn` projects directly against the `[vocab_size, hidden_size]` embedding table without transposing or materializing full `[B * T, 262144]` logits.
+At the output head, `chunked_cross_entropy_tn` projects directly against the `[vocab_size, hidden_size]` embedding table without transposing or materializing full `[B * T, 262144]` logits.
 
 ```rust
-let h_final = for_loop_selective(l, ckpt_layers, h0, |layer_idx, st| {
-    self.run_layer(cfg, &rope, &ple_all, &layer_idx, &st)
-});
-let h_norm = nn::rms_norm(&h_final, &self.final_norm_g, cfg.rms_norm_eps);
-
-chunked_lm_head_loss_tn(&h_norm, &self.embed_w, lm_chunk, |logits| {
-    let l = nn::softcap(&logits.to_f32(), cap);
-    if squared { (&l * &l).mean() } else { l.mean() }
-})
+let h_norm = self.forward_hidden(cfg, token_ids);
+let (h_pred, targets) = (
+    h_norm.slice_axis(1, 0, t - 1),
+    token_ids.slice_axis(1, 1, t),
+);
+let cap = (cfg.final_logit_softcapping > 0.0).then_some(cfg.final_logit_softcapping);
+chunked_cross_entropy_tn(&h_pred, &self.embed_w, &targets, lm_chunk, cap)
 ```
 
 ## Running and Tuning
@@ -50,24 +48,26 @@ chunked_lm_head_loss_tn(&h_norm, &self.embed_w, lm_chunk, |logits| {
 # Fast local CPU smoke test (4 layers, 4096 vocab, FP8 + full AdamW)
 JACOBI_BACKEND=cpu cargo run --release --example gemma4_e4b -- --small --fp8 --adamw
 
-# Full 7.43B FP8 training on 1x B200 180GB (4K context, no layer checkpointing)
-JACOBI_CKPT_LAYERS=0 JACOBI_FMHA_Q_TILE=1024 JACOBI_LM_CHUNK=8192 \
-  cargo run --release --example gemma4_e4b -- --fp8 --skip-fwd --adamw --batch 8 --seq 4096
+# Full 7.43B FP8 training on 1x B200 180GB (4K context, PleIAs/SYNTH cross-entropy)
+JACOBI_CKPT_LAYERS=10 JACOBI_FMHA_Q_TILE=1024 JACOBI_LM_CHUNK=8192 \
+  cargo run --release --example gemma4_e4b -- --fp8 --skip-fwd --adamw --fp8-mode sr --batch 8 --seq 4096 --runs 15 --lr 3e-4 --warmup 3
 
-# Full checkpointing for larger microbatches (75.5 GB peak HBM)
-JACOBI_CKPT_LAYERS=42 JACOBI_FMHA_Q_TILE=1024 JACOBI_LM_CHUNK=8192 \
-  cargo run --release --example gemma4_e4b -- --fp8 --skip-fwd --adamw --batch 16 --seq 4096
+# 1B-token training run from a pre-tokenized PleIAs/SYNTH shard
+JACOBI_CKPT_LAYERS=10 JACOBI_FMHA_Q_TILE=1024 JACOBI_LM_CHUNK=8192 \
+  cargo run --release --example gemma4_e4b -- --fp8 --skip-fwd --adamw --fp8-mode sr --batch 8 --seq 4096 --tokens-file synth_1b.bin --max-tokens 1000000000
 
-# Low-rank EfficientAdamW (cuts optimizer state from 16.20 GB to 0.18 GB)
-JACOBI_CKPT_LAYERS=0 JACOBI_FMHA_Q_TILE=1024 JACOBI_LM_CHUNK=8192 \
-  cargo run --release --example gemma4_e4b -- --fp8 --skip-fwd --efficient-train --rank 32 --batch 8 --seq 4096
+# Batched RL Rollout (512 sequences x 256 rollout tokens, SageAttention + window=512 + FP8 KV cache)
+cargo run --release --example gemma4_e4b -- --fp8 --skip-fwd --rollout --batch 512 --prompt-len 128 --rollout-len 256 --window 512 --runs 5
 ```
 
-## Verified 1x B200 180GB Results (4K Context, FP8)
+## 1x B200 180GB Benchmark Results (4K Context, FP8, `PleIAs/SYNTH`)
 
-| Mode | Batch | Checkpointed Layers | Peak HBM | Throughput | BF16 MFU (Causal / PaLM) |
-| --- | --- | --- | --- | --- | --- |
-| Forward | 16 | N/A | 75.51 GB | 161,131.0 tok/s | N/A |
-| Train (Full AdamW) | 8 | 0 of 42 | 173.96 GB | 36,673.7 tok/s | 48.5% / 52.0% |
-| Train (Full AdamW) | 16 | 42 of 42 | 75.51 GB | 34,625.5 tok/s | 45.8% / 49.1% |
-| Train (EfficientAdamW rank 32) | 8 | 0 of 42 | 148.18 GB | 35,052.3 tok/s | 46.4% / 49.7% |
+Measured on random-weight architecture replicas (no HuggingFace weight-parity check).
+
+| Mode | Batch | Checkpointed Layers | Peak HBM | Throughput | 15-Step CE Loss | Est. Cost / 1T |
+| --- | --- | --- | --- | --- | --- | --- |
+| Forward (4k) | 16 | N/A | 21.59 GB | 154,127.0 tok/s | N/A | N/A |
+| Train (Full AdamW, SR, 4k) | 8 | 10 of 42 | 155.07 GB | 35,020.9 tok/s | 12.83 -> 8.85 | $39.7k |
+| Train (Full AdamW, SR, 4k) | 16 | 42 of 42 | 84.31 GB | 33,666.2 tok/s | 12.84 -> 9.01 | $41.3k |
+| Train (rank-32 EfficientAdamW, SR, 4k) | 8 | 0 of 42 | 154.46 GB | 32,915.7 tok/s | 12.83 -> 10.48 | $42.2k |
+| Rollout (Sage + SW-512, 128->256) | 512 | N/A | 24.56 GB | 29,439.6 tok/s | N/A | N/A |

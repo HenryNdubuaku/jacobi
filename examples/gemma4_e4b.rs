@@ -242,6 +242,128 @@ impl Gemma4Model {
         &x + &rms_norm(&ple_out, &ple_n, cfg.rms_norm_eps)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_layer_cached(
+        &self,
+        cfg: &Gemma4Config,
+        rope: &RoPE,
+        ple_all: &Tensor,
+        layer_idx: &Tensor,
+        x: &Tensor,
+        pos: &Tensor,
+        cache: nn::RolloutKvCache,
+        use_sage: bool,
+    ) -> (Tensor, nn::RolloutKvCache) {
+        let shape = x.shape();
+        let (b, t, h) = (shape[0], shape[1], shape[2]);
+
+        let qd = cfg.num_attention_heads * cfg.head_dim;
+        let kvd = cfg.num_key_value_heads * cfg.head_dim;
+        let in_g = self.input_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
+        let qn_g = self.q_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
+        let kn_g = self.k_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wqkv = self.wqkv.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wo = self.wo.dynamic_slice(layer_idx, 1).squeeze(0);
+        let post_a_g = self.post_attn_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
+
+        let h_in = rms_norm(x, &in_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
+        let qkv = self.lin(cfg, &h_in, &wqkv);
+        let q = qkv
+            .slice_axis(1, 0, qd)
+            .reshape(&[b, t, cfg.num_attention_heads, cfg.head_dim])
+            .permute(&[0, 2, 1, 3]);
+        let k = qkv
+            .slice_axis(1, qd, qd + kvd)
+            .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
+            .permute(&[0, 2, 1, 3]);
+        let v = qkv
+            .slice_axis(1, qd + kvd, qd + 2 * kvd)
+            .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
+            .permute(&[0, 2, 1, 3]);
+
+        let q = rope.apply_dynamic(&rms_norm(&q, &qn_g, cfg.rms_norm_eps), pos);
+        let k = rope.apply_dynamic(&rms_norm(&k, &kn_g, cfg.rms_norm_eps), pos);
+        let (next_cache, k_full, v_full) = cache.update_layer(layer_idx, &k, &v, pos);
+        let scale = 1.0 / (cfg.head_dim as f64).sqrt();
+        let ctx = nn::kv_cache_attention_with_options(
+            &q,
+            &k_full,
+            &v_full,
+            pos,
+            next_cache.sliding_window,
+            use_sage,
+            Some(scale),
+        )
+        .permute(&[0, 2, 1, 3])
+        .reshape(&[b * t, cfg.num_attention_heads * cfg.head_dim]);
+        let attn = self.lin(cfg, &ctx, &wo).reshape(&[b, t, h]);
+        let x = x + &rms_norm(&attn, &post_a_g, cfg.rms_norm_eps);
+
+        let pre_f_g = self.pre_ff_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
+        let w_gu = self.w_gate_up.dynamic_slice(layer_idx, 1).squeeze(0);
+        let wd = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0);
+        let post_f_g = self.post_ff_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
+
+        let f_in = rms_norm(&x, &pre_f_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
+        let gu = self.lin(cfg, &f_in, &w_gu);
+        let mlp = nn::fused_geglu_linear(&gu, &wd).reshape(&[b, t, h]);
+        let x = &x + &rms_norm(&mlp, &post_f_g, cfg.rms_norm_eps);
+
+        let ple_g = self.ple_gate_w.dynamic_slice(layer_idx, 1).squeeze(0);
+        let ple_p = self.ple_proj_w.dynamic_slice(layer_idx, 1).squeeze(0);
+        let ple_n = self.ple_post_norm_g.dynamic_slice(layer_idx, 1).squeeze(0);
+
+        let ple_l = ple_all.dynamic_slice(layer_idx, 1).squeeze(0);
+        let x_flat = x.reshape(&[b * t, h]);
+        let ple_gate = self.lin(cfg, &x_flat, &ple_g).gelu();
+        let ple_out = self
+            .lin(cfg, &(ple_gate * ple_l), &ple_p)
+            .reshape(&[b, t, h]);
+        (
+            &x + &rms_norm(&ple_out, &ple_n, cfg.rms_norm_eps),
+            next_cache,
+        )
+    }
+
+    fn forward_step_cached(
+        &self,
+        cfg: &Gemma4Config,
+        rope: &RoPE,
+        token_ids: &Tensor,
+        pos: &Tensor,
+        cache: nn::RolloutKvCache,
+        use_sage: bool,
+    ) -> (Tensor, nn::RolloutKvCache) {
+        let shape = token_ids.shape();
+        let (b, t) = (shape[0], shape[1]);
+        let h = cfg.hidden_size;
+        let l = cfg.num_hidden_layers;
+
+        let h0 = &self.embed_w.take(&token_ids.to_dtype(Dtype::I32)) * (h as f64).sqrt();
+        let ple_tok = self
+            .ple_embed_w
+            .take(&token_ids.to_dtype(Dtype::I32))
+            .to_bf16()
+            .reshape(&[b * t, l, cfg.ple_dim])
+            * (cfg.ple_dim as f64).sqrt();
+        let ple_proj = self
+            .lin(cfg, &h0.reshape(&[b * t, h]), &self.ple_model_proj)
+            .reshape(&[b * t, l, cfg.ple_dim]);
+        let ple_proj_norm = rms_norm(&ple_proj, &self.ple_proj_norm_g, cfg.rms_norm_eps);
+        let ple_all = (&ple_tok + &ple_proj_norm).permute(&[1, 0, 2]) * (0.5f64).sqrt();
+
+        let (h_final, next_cache) = for_loop(l, (h0, cache), |layer_idx, (st, c)| {
+            self.run_layer_cached(cfg, rope, &ple_all, &layer_idx, &st, pos, c, use_sage)
+        });
+        let last_h = rms_norm(
+            &h_final.slice_axis(1, t - 1, t).squeeze(1),
+            &self.final_norm_g,
+            cfg.rms_norm_eps,
+        );
+        let logits = nn::quantized_linear(&last_h, &self.embed_w);
+        (logits, next_cache)
+    }
+
     fn forward_hidden(&self, cfg: &Gemma4Config, token_ids: &Tensor) -> Tensor {
         let shape = token_ids.shape();
         let (b, t) = (shape[0], shape[1]);
@@ -304,12 +426,63 @@ fn main() -> Result<()> {
     let do_train = args.iter().any(|a| a == "--train");
     let do_adamw = args.iter().any(|a| a == "--adamw");
     let do_efficient_train = args.iter().any(|a| a == "--efficient-train");
+    let do_rollout = args.iter().any(|a| a == "--rollout");
     let skip_fwd = args.iter().any(|a| a == "--skip-fwd");
+    let use_sage = !args.iter().any(|a| a == "--no-sage");
+    let prompt_len: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--prompt-len")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(if small { 8 } else { 128 });
+    let rollout_len: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--rollout-len")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(if small { 8 } else { 256 });
+    let sliding_window: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--window")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(if small { 16 } else { 512 });
+    let fp8_mode = match args
+        .windows(2)
+        .find(|w| w[0] == "--fp8-mode")
+        .map(|w| w[1].as_str())
+    {
+        Some("sr") => Fp8UpdateMode::StochasticRounding,
+        Some("master-bf16") => Fp8UpdateMode::MasterBf16,
+        _ => Fp8UpdateMode::MasterF32,
+    };
     let eff_rank: usize = args
         .windows(2)
         .find(|w| w[0] == "--rank")
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(32);
+    let update_gap: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--update-gap")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(50);
+    let power_iters: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--power-iters")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(1);
+    let eff_scale: f64 = args
+        .windows(2)
+        .find(|w| w[0] == "--scale")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(1.0);
+    let lr: f64 = args
+        .windows(2)
+        .find(|w| w[0] == "--lr")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(3e-4);
+    let warmup: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--warmup")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(0);
     let seq_len: usize = args
         .windows(2)
         .find(|w| w[0] == "--seq")
@@ -320,11 +493,38 @@ fn main() -> Result<()> {
         .find(|w| w[0] == "--batch")
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(if small { 2 } else { 16 });
+    let max_tokens: Option<usize> = args
+        .windows(2)
+        .find(|w| w[0] == "--max-tokens")
+        .and_then(|w| w[1].parse().ok());
     let runs: usize = args
         .windows(2)
         .find(|w| w[0] == "--runs")
         .and_then(|w| w[1].parse().ok())
-        .unwrap_or(5);
+        .unwrap_or_else(|| {
+            max_tokens
+                .map(|mt| (mt / (batch * seq_len).max(1)).max(1))
+                .unwrap_or(5)
+        });
+    let tokens_file: Option<String> = args
+        .windows(2)
+        .find(|w| w[0] == "--tokens-file")
+        .map(|w| w[1].clone());
+    let dataset_repo: Option<String> = if args.iter().any(|a| a == "--synthetic") || small {
+        None
+    } else {
+        Some(
+            args.windows(2)
+                .find(|w| w[0] == "--dataset")
+                .map(|w| w[1].clone())
+                .unwrap_or_else(|| "PleIAs/SYNTH".to_string()),
+        )
+    };
+    let tokenizer_repo: String = args
+        .windows(2)
+        .find(|w| w[0] == "--tokenizer")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "gpt2".to_string());
 
     let bname = backend_name()?;
     let cfg = if small {
@@ -383,14 +583,8 @@ fn main() -> Result<()> {
         let f = jit(move |(m, ids): (Gemma4Model, Tensor)| {
             let (loss, grads) = value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids), &m);
             let next = jacobi::module_zip_map(&m, &grads, |p, g| {
-                let p_dt = p.dtype();
                 let u = p.to_f32() - g.to_f32() * 1e-4;
-                if p_dt.is_fp8_or_fp4() {
-                    let lim = p_dt.max_finite();
-                    u.clamp(-lim, lim).cast(p_dt)
-                } else {
-                    u.cast(p_dt)
-                }
+                stochastic_round(&u, p.dtype())
             })
             .expect("gemma4 sgd update");
             (next, loss)
@@ -417,10 +611,11 @@ fn main() -> Result<()> {
             },
         );
         let t0 = Instant::now();
-        let opt_spec = AdamW::spec_for(&spec_model);
+        let opt_spec = AdamW::spec_for_with_fp8_mode(&spec_model, fp8_mode).betas(0.9, 0.95);
         let _ = f.compile_for(&(spec_model.clone(), opt_spec, spec_ids.clone()))?;
         println!(
-            "  AOT compiled full AdamW train step in {:.2}s (zero HBM used)",
+            "  AOT compiled full AdamW ({:?}) train step in {:.2}s (zero HBM used)",
+            fp8_mode,
             t0.elapsed().as_secs_f64()
         );
         Some(f)
@@ -439,11 +634,17 @@ fn main() -> Result<()> {
             },
         );
         let t0 = Instant::now();
-        let opt_spec = EfficientAdamW::spec_for(&spec_model, 1e-4, eff_rank);
+        let opt_spec = EfficientAdamW::spec_for_with_fp8_mode(&spec_model, lr, eff_rank, fp8_mode)
+            .update_proj_gap(update_gap)
+            .power_iters(power_iters)
+            .scale(eff_scale)
+            .betas(0.9, 0.95);
         let _ = f.compile_for(&(spec_model.clone(), opt_spec, spec_ids.clone()))?;
         println!(
-            "  AOT compiled efficient train step (rank={}) in {:.2}s (zero HBM used)",
+            "  AOT compiled efficient train step (rank={}, gap={}, {:?}) in {:.2}s (zero HBM used)",
             eff_rank,
+            update_gap,
+            fp8_mode,
             t0.elapsed().as_secs_f64()
         );
         Some(f)
@@ -461,10 +662,56 @@ fn main() -> Result<()> {
         t_init.elapsed().as_secs_f64()
     );
 
-    let tokens_host: Vec<i32> = (0..(batch * seq_len))
-        .map(|i| ((i * 131 + 7) % cfg.vocab_size) as i32)
-        .collect();
-    let ids = Tensor::from_i32(&tokens_host, &[batch, seq_len]);
+    let tokens_per_step = batch * seq_len;
+    let needed_tokens = tokens_per_step * (runs + 1);
+    #[cfg(feature = "hf")]
+    let token_stream: Vec<i32> = if let Some(ref path) = tokens_file {
+        let v = jacobi::hub::load_token_bin(path, 0, needed_tokens, cfg.vocab_size)?;
+        println!("  loaded {} real tokens from {}", v.len(), path);
+        v
+    } else if let Some(ref repo) = dataset_repo {
+        let ds = jacobi::hub::load_dataset(repo, "default", "train");
+        let tok = jacobi::hub::load_tokenizer(&tokenizer_repo).ok();
+        match ds.collect_tokens(
+            &["query", "synthetic_reasoning", "synthetic_answer"],
+            tok.as_ref(),
+            0,
+            needed_tokens.min(4_000_000),
+            cfg.vocab_size,
+        ) {
+            Ok(v) if v.len() >= tokens_per_step => {
+                println!(
+                    "  streamed {} real tokens from Hugging Face dataset {}",
+                    v.len(),
+                    repo
+                );
+                v
+            }
+            _ => (0..tokens_per_step)
+                .map(|i| ((i * 131 + 7) % cfg.vocab_size) as i32)
+                .collect(),
+        }
+    } else {
+        (0..tokens_per_step)
+            .map(|i| ((i * 131 + 7) % cfg.vocab_size) as i32)
+            .collect()
+    };
+    #[cfg(not(feature = "hf"))]
+    let token_stream: Vec<i32> = {
+        let _ = (&tokens_file, &dataset_repo, &tokenizer_repo, needed_tokens);
+        (0..tokens_per_step)
+            .map(|i| ((i * 131 + 7) % cfg.vocab_size) as i32)
+            .collect()
+    };
+    let batch_at = |step: usize| -> Tensor {
+        let start = (step * tokens_per_step) % token_stream.len();
+        let mut buf = Vec::with_capacity(tokens_per_step);
+        for i in 0..tokens_per_step {
+            buf.push(token_stream[(start + i) % token_stream.len()]);
+        }
+        Tensor::from_i32(&buf, &[batch, seq_len])
+    };
+    let ids = batch_at(0);
 
     if let Some(ref fwd_fn) = fwd_fn {
         let mref = model.as_ref().unwrap();
@@ -539,10 +786,11 @@ fn main() -> Result<()> {
         } else {
             model.as_ref().unwrap().clone()
         };
-        let opt_init = jit(|m: Gemma4Model| AdamW::new(&m, 1e-4));
+        let opt_init =
+            jit(move |m: Gemma4Model| AdamW::with_fp8_mode(&m, lr, fp8_mode).betas(0.9, 0.95));
         let mut cur_opt = opt_init.call(cur_m.clone())?;
         let t_warm = Instant::now();
-        let (nm, no, lt) = adamw_fn.call((cur_m, cur_opt, ids.clone()))?;
+        let (nm, no, lt) = adamw_fn.call((cur_m, cur_opt, batch_at(0)))?;
         let loss0 = lt.item_f32()?;
         assert!(loss0.is_finite(), "non-finite AdamW loss: {loss0}");
         cur_m = nm;
@@ -555,9 +803,14 @@ fn main() -> Result<()> {
 
         let mut times = Vec::with_capacity(runs);
         let mut last_loss = loss0;
-        for _ in 0..runs {
+        for step in 0..runs {
+            if warmup > 0 {
+                let cur_lr = jacobi::optim::warmup_cosine(lr, step + 1, warmup, runs + 1);
+                cur_opt.set_lr(cur_lr);
+            }
+            let b_ids = batch_at(step + 1);
             let t0 = Instant::now();
-            let (nm, no, lt) = adamw_fn.call((cur_m, cur_opt, ids.clone()))?;
+            let (nm, no, lt) = adamw_fn.call((cur_m, cur_opt, b_ids))?;
             last_loss = lt.item_f32()?;
             times.push(t0.elapsed().as_secs_f64());
             cur_m = nm;
@@ -568,28 +821,46 @@ fn main() -> Result<()> {
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med = times[times.len() / 2];
         println!(
-            "  full AdamW train median ({} runs): {:.4}s ({:.1} tok/s, loss={:.6})",
+            "  full AdamW train median ({} runs): {:.4}s ({:.1} tok/s, loss={:.6} -> {:.6})",
             runs,
             med,
             (batch * seq_len) as f64 / med,
+            loss0,
             last_loss
         );
     }
 
     if let Some(eff_fn) = eff_fn {
         let mut cur_m = model.take().unwrap();
-        let opt_init = jit(move |m: Gemma4Model| EfficientAdamW::new(&m, 1e-4, eff_rank));
+        let opt_init = jit(move |m: Gemma4Model| {
+            EfficientAdamW::with_fp8_mode(&m, lr, eff_rank, fp8_mode)
+                .update_proj_gap(update_gap)
+                .power_iters(power_iters)
+                .scale(eff_scale)
+                .betas(0.9, 0.95)
+        });
         let mut cur_opt = opt_init.call(cur_m.clone())?;
         let eff_gb = cur_opt.state_bytes() as f64 / 1e9;
-        let full_gb = EfficientAdamW::dense_adamw_bytes(&cur_m) as f64 / 1e9;
+        let full_gb = EfficientAdamW::dense_adamw_bytes_for_mode(&cur_m, fp8_mode) as f64 / 1e9;
+        let eff_mom_gb = cur_opt.moment_state_bytes() as f64 / 1e9;
+        let full_mom_gb = EfficientAdamW::dense_adamw_bytes(&cur_m) as f64 / 1e9;
         let saved_pct = (1.0 - eff_gb / full_gb.max(1e-9)) * 100.0;
+        let mom_saved_pct = (1.0 - eff_mom_gb / full_mom_gb.max(1e-9)) * 100.0;
         println!(
-            "  EfficientAdamW (rank={}) state: {:.2} GB vs {:.2} GB full AdamW ({:.1}% saved)",
-            eff_rank, eff_gb, full_gb, saved_pct
+            "  EfficientAdamW (rank={}, gap={}, {:?}) total state: {:.2} GB vs {:.2} GB ({:.1}% saved); moments only: {:.2} GB vs {:.2} GB ({:.1}% saved)",
+            eff_rank,
+            update_gap,
+            fp8_mode,
+            eff_gb,
+            full_gb,
+            saved_pct,
+            eff_mom_gb,
+            full_mom_gb,
+            mom_saved_pct
         );
 
         let t_warm = Instant::now();
-        let (nm, no, lt) = eff_fn.call((cur_m, cur_opt, ids.clone()))?;
+        let (nm, no, lt) = eff_fn.call((cur_m, cur_opt, batch_at(0)))?;
         let loss0 = lt.item_f32()?;
         assert!(
             loss0.is_finite(),
@@ -605,9 +876,14 @@ fn main() -> Result<()> {
 
         let mut times = Vec::with_capacity(runs);
         let mut last_loss = loss0;
-        for _ in 0..runs {
+        for step in 0..runs {
+            if warmup > 0 {
+                let cur_lr = jacobi::optim::warmup_cosine(lr, step + 1, warmup, runs + 1);
+                cur_opt.set_lr(cur_lr);
+            }
+            let b_ids = batch_at(step + 1);
             let t0 = Instant::now();
-            let (nm, no, lt) = eff_fn.call((cur_m, cur_opt, ids.clone()))?;
+            let (nm, no, lt) = eff_fn.call((cur_m, cur_opt, b_ids))?;
             last_loss = lt.item_f32()?;
             times.push(t0.elapsed().as_secs_f64());
             cur_m = nm;
@@ -618,12 +894,92 @@ fn main() -> Result<()> {
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med = times[times.len() / 2];
         println!(
-            "  efficient train (rank={}) median ({} runs): {:.4}s ({:.1} tok/s, loss={:.6})",
+            "  efficient train (rank={}, gap={}) median ({} runs): {:.4}s ({:.1} tok/s, loss={:.6} -> {:.6})",
             eff_rank,
+            update_gap,
             runs,
             med,
             (batch * seq_len) as f64 / med,
+            loss0,
             last_loss
+        );
+    }
+
+    if do_rollout {
+        let mref = model.as_ref().unwrap();
+        let kv_dt = if cfg.use_fp8 {
+            Dtype::F8E4M3FN
+        } else {
+            Dtype::BF16
+        };
+        let rope_r = RoPE::new(cfg.head_dim, (prompt_len + rollout_len + 16).max(64));
+        let cfg_r = cfg.clone();
+        let rollout_fn = jit(move |(m, prompt_ids): (Gemma4Model, Tensor)| {
+            let init_cache = nn::RolloutKvCache::new_sliding_window(
+                cfg_r.num_hidden_layers,
+                batch,
+                cfg_r.num_key_value_heads,
+                sliding_window,
+                cfg_r.head_dim,
+                kv_dt,
+            );
+            let zero = Tensor::scalar_i32(0);
+            let (prefill_logits, prefill_cache) =
+                m.forward_step_cached(&cfg_r, &rope_r, &prompt_ids, &zero, init_cache, use_sage);
+            let first_tok = prefill_logits.argmax_axis(1).unsqueeze(1);
+            let start_pos = Tensor::scalar_i32(prompt_len as i32);
+            let (gen_toks, _gen_lps, _final_cache) = nn::batched_rollout_loop(
+                rollout_len,
+                first_tok,
+                prefill_cache,
+                start_pos,
+                |tok, pos, c| {
+                    let (step_logits, next_c) =
+                        m.forward_step_cached(&cfg_r, &rope_r, tok, pos, c, use_sage);
+                    let next_tok = step_logits.argmax_axis(1);
+                    let lp = Tensor::zeros(&[batch, 1]);
+                    (next_tok.unsqueeze(1), lp, next_c)
+                },
+            );
+            gen_toks
+        });
+        let prompt_ids = Tensor::from_i32(
+            &token_stream[..(batch * prompt_len).min(token_stream.len())]
+                .iter()
+                .cycle()
+                .take(batch * prompt_len)
+                .copied()
+                .collect::<Vec<_>>(),
+            &[batch, prompt_len],
+        );
+        let t_warm = Instant::now();
+        let w_toks = rollout_fn.call((mref.clone(), prompt_ids.clone()))?;
+        let _ = w_toks.to_f32().mean().item()?;
+        println!(
+            "  rollout warmup (Sage={}, window={}, kv={:?}): {:.4}s",
+            use_sage,
+            sliding_window,
+            kv_dt,
+            t_warm.elapsed().as_secs_f64()
+        );
+        let mut r_times = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            let out = rollout_fn.call((mref.clone(), prompt_ids.clone()))?;
+            let _ = out.to_f32().mean().item()?;
+            r_times.push(t0.elapsed().as_secs_f64());
+        }
+        r_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = r_times[r_times.len() / 2];
+        println!(
+            "  rollout median ({} runs): {:.4}s ({:.1} tok/s across {} sequences x {} tokens, Sage={}, window={})",
+            runs,
+            med,
+            (batch * rollout_len) as f64 / med,
+            batch,
+            rollout_len,
+            use_sage,
+            sliding_window
         );
     }
 

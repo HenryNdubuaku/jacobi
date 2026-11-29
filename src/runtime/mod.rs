@@ -1,3 +1,9 @@
+//! Execution runtime, backend selection, device/memory inspection, and data loading.
+//!
+//! Provides the [`Engine`] abstraction over PJRT and native accelerator backends, host tensor
+//! staging via [`HostTensor`], and batched dataset iteration with [`DataLoader`] and
+//! [`Prefetcher`].
+
 mod data;
 mod engine;
 mod host;

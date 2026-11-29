@@ -1,19 +1,28 @@
+//! Mixture-of-Experts (MoE) SwiGLU token dispatch for single-device and expert-parallel meshes.
+
 use crate::ir::graph::Dtype;
 use crate::tensor::{Tensor, einsum, einsum_in};
 use crate::transform::{all_to_all_axis, axis_index, custom_vjp, pmax_axis, psum_axis};
 
+/// Tuning knobs for MoE SwiGLU token dispatch and numerical shaping.
 #[derive(Debug, Clone, Copy)]
 pub struct MoeDispatchConfig {
+    /// Multiplier over average tokens-per-expert controlling per-expert buffer capacity (default `1.25`).
     pub capacity_factor: f64,
 
+    /// Optional tanh softcap applied to the SwiGLU gate projection.
     pub gate_softcap: Option<f64>,
 
+    /// Optional tanh softcap applied to the SwiGLU up projection.
     pub up_softcap: Option<f64>,
 
+    /// Optional symmetric hard clamp `[-limit, limit]` applied when softcaps are unset.
     pub swiglu_clamp: Option<f64>,
 
+    /// Whether to execute FP8/FP4 expert matmuls directly as low-precision dots on CUDA/TPU.
     pub native_fp8_dot: bool,
 
+    /// Whether to rematerialize expert MLP activations during backward passes.
     pub remat_mlp: bool,
 }
 
@@ -41,27 +50,32 @@ impl Default for MoeDispatchConfig {
 }
 
 impl MoeDispatchConfig {
+    /// Sets the expert capacity factor (clamped to `>= 1.0`).
     pub fn capacity_factor(mut self, cf: f64) -> Self {
         self.capacity_factor = cf.max(1.0);
         self
     }
 
+    /// Enables tanh softcapping on both the `gate` and `up` SwiGLU projections.
     pub fn softcap(mut self, gate: f64, up: f64) -> Self {
         self.gate_softcap = Some(gate);
         self.up_softcap = Some(up);
         self
     }
 
+    /// Sets a symmetric hard clamp `[-limit, limit]` on SwiGLU pre-activations.
     pub fn swiglu_clamp(mut self, limit: f64) -> Self {
         self.swiglu_clamp = Some(limit);
         self
     }
 
+    /// Enables or disables native FP8/FP4 dot-product execution for quantized expert weights.
     pub fn native_fp8_dot(mut self, enabled: bool) -> Self {
         self.native_fp8_dot = enabled;
         self
     }
 
+    /// Enables or disables gradient checkpointing (rematerialization) of the expert MLP.
     pub fn remat_mlp(mut self, enabled: bool) -> Self {
         self.remat_mlp = enabled;
         self
@@ -250,6 +264,8 @@ fn flatten_moe_inputs(
     })
 }
 
+/// Evaluates the local shard of SwiGLU MoE experts for tokens `x` (`[..., H]`) without reducing
+/// across the expert-parallel axis.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_swiglu_dispatch_local(
     x: &Tensor,
@@ -339,6 +355,8 @@ pub fn moe_swiglu_dispatch_local(
     }
 }
 
+/// Evaluates SwiGLU MoE experts and sums partial outputs across the expert-parallel axis when
+/// `ep_size > 1`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_swiglu_dispatch(
     x: &Tensor,
@@ -371,6 +389,8 @@ pub fn moe_swiglu_dispatch(
     }
 }
 
+/// Routes tokens across expert-parallel devices via `all_to_all`, evaluates SwiGLU experts
+/// (`w_gate`, `w_up`, `w_down`), and combines weighted expert outputs back to token positions.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_swiglu_dispatch_all_to_all(
     x: &Tensor,
@@ -456,6 +476,8 @@ pub fn moe_swiglu_dispatch_all_to_all(
     }
 }
 
+/// Expert-parallel `all_to_all` SwiGLU dispatch using fused transposed weights
+/// `w_gate_up_tn` (`[E_local, 2*I, H]`) and `w_down_tn` (`[E_local, H, I]`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_swiglu_dispatch_all_to_all_fused_tn(
     x: &Tensor,

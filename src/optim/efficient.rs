@@ -2,6 +2,7 @@ use std::marker::PhantomData;
 
 use jacobi_macros::module;
 
+use super::{Fp8UpdateMode, finalize_param_update, init_master_leaf, spec_master_leaf};
 use crate::module::{Module, leaves, named_leaves, unflatten};
 use crate::tensor::Tensor;
 use crate::transform::{EfficientGrad, EfficientGradConfig};
@@ -21,6 +22,15 @@ pub struct EfficientAdamLeaf {
 
 impl EfficientAdamLeaf {
     pub fn byte_size(&self) -> usize {
+        self.moment_byte_size()
+            + self
+                .master
+                .as_ref()
+                .map_or(0, |t| t.numel() * t.dtype().byte_size())
+    }
+
+    /// Bytes occupied by optimizer moments and subspace basis (excluding FP8/FP4 master weights).
+    pub fn moment_byte_size(&self) -> usize {
         let b = self
             .basis
             .as_ref()
@@ -31,16 +41,13 @@ impl EfficientAdamLeaf {
             .v_col
             .as_ref()
             .map_or(0, |t| t.numel() * t.dtype().byte_size());
-        let mw = self
-            .master
-            .as_ref()
-            .map_or(0, |t| t.numel() * t.dtype().byte_size());
-        b + m + v + vc + mw
+        b + m + v + vc
     }
 }
 
 /// Memory-efficient low-rank AdamW optimizer that projects matrix gradients and optimizer states
-/// into a periodically refreshed rank-`r` subspace with optional Adafactor-style factorized variance.
+/// into a periodically refreshed rank-`r` subspace with optional Adafactor-style factorized variance
+/// and configurable FP8/FP4 master weights or unbiased stochastic rounding.
 #[module]
 #[derive(Debug)]
 pub struct EfficientAdamW<M> {
@@ -50,18 +57,25 @@ pub struct EfficientAdamW<M> {
     pub rank: usize,
     pub min_dim: usize,
     pub update_proj_gap: usize,
+    pub power_iters: usize,
     pub beta1: f64,
     pub beta2: f64,
     pub eps: f64,
     pub weight_decay: f64,
     pub scale: f64,
     pub factorized_var: bool,
+    pub fp8_mode: Fp8UpdateMode,
     _marker: PhantomData<M>,
 }
 
 impl<M: Module> EfficientAdamW<M> {
     pub fn new(model: &M, lr: f64, rank: usize) -> Self {
         Self::with_options(model, lr, rank, rank.saturating_mul(2), true)
+    }
+
+    /// Construct `EfficientAdamW` with an explicit FP8/FP4 weight-update strategy.
+    pub fn with_fp8_mode(model: &M, lr: f64, rank: usize, fp8_mode: Fp8UpdateMode) -> Self {
+        Self::with_options_and_fp8_mode(model, lr, rank, rank.saturating_mul(2), true, fp8_mode)
     }
 
     pub fn subspace_variance(model: &M, lr: f64, rank: usize) -> Self {
@@ -72,12 +86,47 @@ impl<M: Module> EfficientAdamW<M> {
         Self::spec_with_options(model_spec, lr, rank, rank.saturating_mul(2), true)
     }
 
+    /// Construct an abstract `EfficientAdamW` spec with an explicit FP8/FP4 weight-update strategy.
+    pub fn spec_for_with_fp8_mode(
+        model_spec: &M,
+        lr: f64,
+        rank: usize,
+        fp8_mode: Fp8UpdateMode,
+    ) -> Self {
+        Self::spec_with_options_and_fp8_mode(
+            model_spec,
+            lr,
+            rank,
+            rank.saturating_mul(2),
+            true,
+            fp8_mode,
+        )
+    }
+
     pub fn spec_with_options(
+        model_spec: &M,
+        lr: f64,
+        rank: usize,
+        min_dim: usize,
+        factorized_var: bool,
+    ) -> Self {
+        Self::spec_with_options_and_fp8_mode(
+            model_spec,
+            lr,
+            rank,
+            min_dim,
+            factorized_var,
+            Fp8UpdateMode::default(),
+        )
+    }
+
+    pub fn spec_with_options_and_fp8_mode(
         model_spec: &M,
         _lr: f64,
         rank: usize,
         min_dim: usize,
         factorized_var: bool,
+        fp8_mode: Fp8UpdateMode,
     ) -> Self {
         let cfg = EfficientGradConfig::new(rank).min_dim(min_dim);
         let states = leaves(model_spec)
@@ -85,10 +134,7 @@ impl<M: Module> EfficientAdamW<M> {
             .map(|p| {
                 let shape = p.shape();
                 let dt = crate::transform::state_dtype(p.dtype());
-                let master = p
-                    .dtype()
-                    .is_fp8_or_fp4()
-                    .then(|| Tensor::spec(&shape, crate::ir::graph::Dtype::F32));
+                let master = spec_master_leaf(&p, fp8_mode);
                 if crate::transform::should_factorize(&shape, p.dtype(), cfg) {
                     let nd = shape.len();
                     let batch = &shape[..nd - 2];
@@ -143,12 +189,14 @@ impl<M: Module> EfficientAdamW<M> {
             rank,
             min_dim,
             update_proj_gap: 10,
+            power_iters: 1,
             beta1: 0.9,
             beta2: 0.999,
             eps: 1e-8,
             weight_decay: 0.01,
             scale: 1.0,
             factorized_var,
+            fp8_mode,
             _marker: PhantomData,
         }
     }
@@ -160,13 +208,31 @@ impl<M: Module> EfficientAdamW<M> {
         min_dim: usize,
         factorized_var: bool,
     ) -> Self {
+        Self::with_options_and_fp8_mode(
+            model,
+            lr,
+            rank,
+            min_dim,
+            factorized_var,
+            Fp8UpdateMode::default(),
+        )
+    }
+
+    pub fn with_options_and_fp8_mode(
+        model: &M,
+        lr: f64,
+        rank: usize,
+        min_dim: usize,
+        factorized_var: bool,
+        fp8_mode: Fp8UpdateMode,
+    ) -> Self {
         let cfg = EfficientGradConfig::new(rank).min_dim(min_dim);
         let states = leaves(model)
             .into_iter()
             .map(|p| {
                 let shape = p.shape();
                 let dt = crate::transform::state_dtype(p.dtype());
-                let master = p.dtype().is_fp8_or_fp4().then(|| p.to_f32());
+                let master = init_master_leaf(&p, fp8_mode);
                 if crate::transform::should_factorize(&shape, p.dtype(), cfg) {
                     let nd = shape.len();
                     let batch = &shape[..nd - 2];
@@ -225,18 +291,26 @@ impl<M: Module> EfficientAdamW<M> {
             rank,
             min_dim,
             update_proj_gap: 10,
+            power_iters: 1,
             beta1: 0.9,
             beta2: 0.999,
             eps: 1e-8,
             weight_decay: 0.01,
             scale: 1.0,
             factorized_var,
+            fp8_mode,
             _marker: PhantomData,
         }
     }
 
     pub fn update_proj_gap(mut self, gap: usize) -> Self {
         self.update_proj_gap = gap.max(1);
+        self
+    }
+
+    /// Number of randomized subspace power iterations during each basis refresh (default `1`).
+    pub fn power_iters(mut self, iters: usize) -> Self {
+        self.power_iters = iters.max(1);
         self
     }
 
@@ -263,6 +337,11 @@ impl<M: Module> EfficientAdamW<M> {
 
     pub fn set_lr(&mut self, lr: f64) {
         self.lr = Tensor::scalar(lr);
+    }
+
+    /// Replace the learning-rate scalar tensor directly (for sharded per-device optimizers).
+    pub fn set_lr_tensor(&mut self, lr: Tensor) {
+        self.lr = lr;
     }
 
     pub fn bases(&self) -> Vec<Option<Tensor>> {
@@ -306,7 +385,9 @@ impl<M: Module> EfficientAdamW<M> {
         leaf_axes: &[Vec<&str>],
     ) -> (Tensor, EfficientGrad<M>) {
         let bases = self.bases();
-        let cfg = EfficientGradConfig::new(self.rank).min_dim(self.min_dim);
+        let cfg = EfficientGradConfig::new(self.rank)
+            .min_dim(self.min_dim)
+            .power_iters(self.power_iters);
         if self.update_proj_gap <= 1 {
             return crate::transform::value_and_efficient_grad_warm_axes(
                 f, model, &bases, cfg, loss_axes, leaf_axes,
@@ -327,19 +408,50 @@ impl<M: Module> EfficientAdamW<M> {
         )
     }
 
+    /// Total optimizer state bytes (moments, subspace bases, and any FP8/FP4 master weights).
     pub fn state_bytes(&self) -> usize {
         self.states.iter().map(EfficientAdamLeaf::byte_size).sum()
     }
 
-    pub fn dense_adamw_bytes(model: &M) -> usize {
-        leaves(model)
+    /// Optimizer moment and subspace basis bytes only (excluding any FP8/FP4 master weights).
+    pub fn moment_state_bytes(&self) -> usize {
+        self.states
             .iter()
-            .map(|t| 2 * t.numel() * t.dtype().byte_size())
+            .map(EfficientAdamLeaf::moment_byte_size)
             .sum()
     }
 
+    /// Equivalent dense `AdamW` total state bytes (moments + matching FP8/FP4 master weights).
+    pub fn dense_adamw_bytes_for_mode(model: &M, fp8_mode: Fp8UpdateMode) -> usize {
+        leaves(model)
+            .iter()
+            .map(|t| {
+                let st_dt = crate::transform::state_dtype(t.dtype());
+                let moments = 2 * t.numel() * st_dt.byte_size();
+                let master = if t.dtype().is_fp8_or_fp4() {
+                    t.numel() * fp8_mode.master_bytes_per_param()
+                } else {
+                    0
+                };
+                moments + master
+            })
+            .sum()
+    }
+
+    /// Equivalent dense `AdamW` moment-only bytes (using `state_dtype` per leaf).
+    pub fn dense_adamw_bytes(model: &M) -> usize {
+        Self::dense_adamw_bytes_for_mode(model, Fp8UpdateMode::StochasticRounding)
+    }
+
+    /// Apples-to-apples total state compression ratio against dense `AdamW` using the same `fp8_mode`.
     pub fn compression_ratio(&self, model: &M) -> f64 {
-        Self::dense_adamw_bytes(model) as f64 / self.state_bytes().max(1) as f64
+        Self::dense_adamw_bytes_for_mode(model, self.fp8_mode) as f64
+            / self.state_bytes().max(1) as f64
+    }
+
+    /// Moment-only compression ratio against dense `AdamW` moments (excluding master weights).
+    pub fn moment_compression_ratio(&self, model: &M) -> f64 {
+        Self::dense_adamw_bytes(model) as f64 / self.moment_state_bytes().max(1) as f64
     }
 
     pub fn step(&mut self, model: &mut M, grads: &EfficientGrad<M>) {
@@ -348,6 +460,14 @@ impl<M: Module> EfficientAdamW<M> {
         let b2 = self.beta2;
         let bc1 = 1.0 - Tensor::constant(b1, self.step.dtype()).pow(&next_step);
         let bc2 = 1.0 - Tensor::constant(b2, self.step.dtype()).pow(&next_step);
+        let periodic_refresh = if self.update_proj_gap > 1 {
+            let gap = self.update_proj_gap as f64;
+            let q_step = (&self.step / gap).floor();
+            let rem = &self.step - q_step * gap;
+            Some(rem.lt(&Tensor::scalar(0.5)))
+        } else {
+            None
+        };
 
         let p_leaves = leaves(model);
         let mut new_params = Vec::with_capacity(p_leaves.len());
@@ -385,9 +505,48 @@ impl<M: Module> EfficientAdamW<M> {
                     let r_axis = nd - 2;
                     let l_axis = nd - 1;
 
-                    let rot = crate::transform::transpose_last2(&q_new).matmul(&q_old_canon);
-                    let m_rot = rot.matmul(&st.m);
-                    let next_m_f = &m_rot.to_f32() * b1 + &r_grad.to_f32() * (1.0 - b1);
+                    let (m_rot_f, v_rot_f) = match &periodic_refresh {
+                        Some(should_refresh) => {
+                            let batch_v = batch.to_vec();
+                            crate::transform::cond(
+                                should_refresh,
+                                &(
+                                    q_new.clone(),
+                                    q_old_canon.clone(),
+                                    st.m.clone(),
+                                    st.v.clone(),
+                                ),
+                                move |(qn, qo, m_in, v_in)| {
+                                    let rot = crate::transform::transpose_last2(&qn).matmul(&qo);
+                                    let m_r = rot.matmul(&m_in).to_f32();
+                                    let rot32 = rot.to_f32();
+                                    let rot2 = &rot32 * &rot32;
+                                    let row_norm = rot2.sum_axes(&[l_axis]).reshape(
+                                        &crate::transform::append_dims(&batch_v, r_dim, 1),
+                                    ) + 1e-6;
+                                    let w_rot = &rot2 / &row_norm;
+                                    let v_r = w_rot.matmul(&v_in.to_f32());
+                                    (m_r, v_r)
+                                },
+                                |(_, _, m_in, v_in)| (m_in.to_f32(), v_in.to_f32()),
+                            )
+                        }
+                        None => {
+                            let rot =
+                                crate::transform::transpose_last2(&q_new).matmul(&q_old_canon);
+                            let m_r = rot.matmul(&st.m).to_f32();
+                            let rot32 = rot.to_f32();
+                            let rot2 = &rot32 * &rot32;
+                            let row_norm = rot2
+                                .sum_axes(&[l_axis])
+                                .reshape(&crate::transform::append_dims(batch, r_dim, 1))
+                                + 1e-6;
+                            let w_rot = &rot2 / &row_norm;
+                            let v_r = w_rot.matmul(&st.v.to_f32());
+                            (m_r, v_r)
+                        }
+                    };
+                    let next_m_f = &m_rot_f * b1 + &r_grad.to_f32() * (1.0 - b1);
 
                     let (next_v_f, next_v_col_f, upd_sub_f) = if let Some(ref v_col_old) = st.v_col
                     {
@@ -399,15 +558,7 @@ impl<M: Module> EfficientAdamW<M> {
                         let c_mean = g2
                             .mean_axes(&[r_axis])
                             .reshape(&crate::transform::append_dims(batch, 1, l_dim));
-                        let rot32 = rot.to_f32();
-                        let rot2 = &rot32 * &rot32;
-                        let row_norm = rot2
-                            .sum_axes(&[l_axis])
-                            .reshape(&crate::transform::append_dims(batch, r_dim, 1))
-                            + 1e-6;
-                        let w_rot = &rot2 / &row_norm;
-                        let v_row_rot = w_rot.matmul(&st.v.to_f32());
-                        let next_vr = &v_row_rot * b2 + &r_mean * (1.0 - b2);
+                        let next_vr = &v_rot_f * b2 + &r_mean * (1.0 - b2);
                         let next_vc = v_col_old.to_f32() * b2 + &c_mean * (1.0 - b2);
                         let vr_hat = &next_vr / &bc2;
                         let vc_hat = &next_vc / &bc2;
@@ -424,16 +575,8 @@ impl<M: Module> EfficientAdamW<M> {
                         let upd = mh / (v_est.sqrt() + self.eps);
                         (next_vr, Some(next_vc), upd)
                     } else {
-                        let rot32 = rot.to_f32();
-                        let rot2 = &rot32 * &rot32;
-                        let row_norm = rot2
-                            .sum_axes(&[l_axis])
-                            .reshape(&crate::transform::append_dims(batch, r_dim, 1))
-                            + 1e-6;
-                        let w_rot = &rot2 / &row_norm;
-                        let v_rot = w_rot.matmul(&st.v.to_f32());
                         let rg32 = r_grad.to_f32();
-                        let next_v = &v_rot * b2 + (&rg32 * &rg32) * (1.0 - b2);
+                        let next_v = &v_rot_f * b2 + (&rg32 * &rg32) * (1.0 - b2);
                         let mh = &next_m_f / &bc1;
                         let vh = &next_v / &bc2;
                         let upd = mh / (vh.sqrt() + self.eps);
@@ -452,12 +595,14 @@ impl<M: Module> EfficientAdamW<M> {
                         } else {
                             q_new.clone()
                         };
+                        let fp8_mode = self.fp8_mode;
                         if let Some(ref mw) = st.master {
+                            let mw_dt = mw.dtype();
                             let (p_out, m_out) = crate::transform::for_loop(
                                 l_dim0,
                                 (p.clone(), mw.clone()),
                                 move |idx, (p_acc, m_acc)| {
-                                    let m_l = m_acc.dynamic_slice(&idx, 1);
+                                    let m_l = m_acc.dynamic_slice(&idx, 1).to_f32();
                                     let u_l = upd_sub.dynamic_slice(&idx, 1);
                                     let q_l = q_src.dynamic_slice(&idx, 1);
                                     let full_upd_l = if basis_on_right {
@@ -480,7 +625,11 @@ impl<M: Module> EfficientAdamW<M> {
                                     let next_p_l = clamped.cast(p_dt);
                                     (
                                         p_acc.dynamic_update_slice_axis(&next_p_l, 0, &idx),
-                                        m_acc.dynamic_update_slice_axis(&clamped, 0, &idx),
+                                        m_acc.dynamic_update_slice_axis(
+                                            &clamped.cast(mw_dt),
+                                            0,
+                                            &idx,
+                                        ),
                                     )
                                 },
                             );
@@ -507,12 +656,8 @@ impl<M: Module> EfficientAdamW<M> {
                                     } else {
                                         &p32 - &scaled_l * &lr
                                     };
-                                    let next_p_l = if p_dt.is_fp8_or_fp4() {
-                                        let lim = p_dt.max_finite();
-                                        next_p32.clamp(-lim, lim).cast(p_dt)
-                                    } else {
-                                        next_p32.cast(p_dt)
-                                    };
+                                    let (next_p_l, _) =
+                                        finalize_param_update(next_p32, p_dt, fp8_mode, false);
                                     p_acc.dynamic_update_slice_axis(&next_p_l, 0, &idx)
                                 });
                             (p_out, None)
@@ -529,7 +674,7 @@ impl<M: Module> EfficientAdamW<M> {
                             full_upd.to_f32()
                         };
                         let p32 = match st.master {
-                            Some(ref mw) => mw.clone(),
+                            Some(ref mw) => mw.to_f32(),
                             None => p.to_f32(),
                         };
                         let next_p32 = if self.weight_decay != 0.0 {
@@ -537,14 +682,7 @@ impl<M: Module> EfficientAdamW<M> {
                         } else {
                             &p32 - &scaled_upd * &self.lr
                         };
-                        if p_dt.is_fp8_or_fp4() {
-                            let lim = p_dt.max_finite();
-                            let clamped = next_p32.clamp(-lim, lim);
-                            let nm = st.master.as_ref().map(|_| clamped.clone());
-                            (clamped.cast(p_dt), nm)
-                        } else {
-                            (next_p32.cast(p_dt), None)
-                        }
+                        finalize_param_update(next_p32, p_dt, self.fp8_mode, st.master.is_some())
                     };
                     let stored_basis = if g.basis_on_right {
                         g_right.cast(st_dt)
@@ -570,7 +708,7 @@ impl<M: Module> EfficientAdamW<M> {
                     let upd = mh / (vh.sqrt() + self.eps);
                     let apply_wd = self.weight_decay != 0.0 && p.ndim() >= 2;
                     let p32 = match st.master {
-                        Some(ref mw) => mw.clone(),
+                        Some(ref mw) => mw.to_f32(),
                         None => p.to_f32(),
                     };
                     let next_p32 = if apply_wd {
@@ -578,14 +716,8 @@ impl<M: Module> EfficientAdamW<M> {
                     } else {
                         &p32 - upd * &self.lr
                     };
-                    let (next_p, next_master) = if p_dt.is_fp8_or_fp4() {
-                        let lim = p_dt.max_finite();
-                        let clamped = next_p32.clamp(-lim, lim);
-                        let nm = st.master.as_ref().map(|_| clamped.clone());
-                        (clamped.cast(p_dt), nm)
-                    } else {
-                        (next_p32.cast(p_dt), None)
-                    };
+                    let (next_p, next_master) =
+                        finalize_param_update(next_p32, p_dt, self.fp8_mode, st.master.is_some());
                     new_params.push(next_p);
                     new_states.push(EfficientAdamLeaf {
                         basis: None,

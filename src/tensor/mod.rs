@@ -1,3 +1,8 @@
+//! Core N-dimensional [`Tensor`] type, constructors, host/device transfers, and [`einsum`].
+//!
+//! Additional operations (elementwise math, reductions, shape/indexing transforms, linear algebra,
+//! and vision helpers) are implemented as inherent methods on [`Tensor`].
+
 mod einsum;
 mod indexing;
 mod linalg;
@@ -100,6 +105,7 @@ impl fmt::Debug for Tensor {
 }
 
 impl Tensor {
+    /// Creates an abstract shape/dtype placeholder for AOT compilation or [`crate::eval_shape`].
     pub fn spec(shape: &[usize], dtype: Dtype) -> Self {
         Self {
             inner: TensorInner::Abstract {
@@ -152,6 +158,7 @@ impl Tensor {
         }
     }
 
+    /// Forces execution of any pending lazy computation backing this tensor.
     pub fn eval(&self) -> Result<()> {
         match &self.inner {
             TensorInner::Lazy(_) => {
@@ -171,11 +178,13 @@ impl Tensor {
         Ok(Rc::clone(&c.buffer))
     }
 
+    /// Returns the addressable device index holding this tensor's buffer.
     pub fn device_index(&self) -> Result<usize> {
         let c = self.materialize()?;
         c.buffer.device_index()
     }
 
+    /// Copies this tensor to device `device_idx` on the same [`Engine`].
     pub fn to_device(&self, device_idx: usize) -> Result<Tensor> {
         let c = self.materialize()?;
         let buf = c.engine.copy_to_device(&c.buffer, device_idx)?;
@@ -249,6 +258,7 @@ impl Tensor {
         }
     }
 
+    /// Uploads a [`HostTensor`] to the default engine (or embeds it as a constant while tracing).
     pub fn from_host(host: &HostTensor) -> Self {
         if is_tracing() {
             let vals = host.to_vec_f64();
@@ -272,6 +282,7 @@ impl Tensor {
         }
     }
 
+    /// Uploads raw little-endian `bytes` with explicit `shape` and `dtype` to the default engine.
     pub fn from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Self> {
         let engine = crate::runtime::default_engine()?;
         let buffer = engine.upload_raw(bytes, shape, dtype)?;
@@ -283,6 +294,7 @@ impl Tensor {
         ))
     }
 
+    /// Creates an `f32` tensor from row-major `data` and `shape`.
     pub fn from_f32(data: &[f32], shape: &[usize]) -> Self {
         match HostTensor::from_f32(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -290,6 +302,7 @@ impl Tensor {
         }
     }
 
+    /// Creates an `f64` tensor from row-major `data` and `shape`.
     pub fn from_f64(data: &[f64], shape: &[usize]) -> Self {
         match HostTensor::from_f64(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -297,6 +310,7 @@ impl Tensor {
         }
     }
 
+    /// Creates an `i8` tensor from row-major `data` and `shape`.
     pub fn from_i8(data: &[i8], shape: &[usize]) -> Self {
         match HostTensor::from_i8(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -304,6 +318,7 @@ impl Tensor {
         }
     }
 
+    /// Creates an `i16` tensor from row-major `data` and `shape`.
     pub fn from_i16(data: &[i16], shape: &[usize]) -> Self {
         match HostTensor::from_i16(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -311,6 +326,7 @@ impl Tensor {
         }
     }
 
+    /// Creates an `i32` tensor from row-major `data` and `shape`.
     pub fn from_i32(data: &[i32], shape: &[usize]) -> Self {
         match HostTensor::from_i32(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -318,6 +334,7 @@ impl Tensor {
         }
     }
 
+    /// Creates an `i64` tensor from row-major `data` and `shape`.
     pub fn from_i64(data: &[i64], shape: &[usize]) -> Self {
         match HostTensor::from_i64(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -325,6 +342,7 @@ impl Tensor {
         }
     }
 
+    /// Creates a `u8` tensor from row-major `data` and `shape`.
     pub fn from_u8(data: &[u8], shape: &[usize]) -> Self {
         match HostTensor::from_u8(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -332,6 +350,7 @@ impl Tensor {
         }
     }
 
+    /// Creates a `u32` tensor from row-major `data` and `shape`.
     pub fn from_u32(data: &[u32], shape: &[usize]) -> Self {
         match HostTensor::from_u32(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -339,6 +358,7 @@ impl Tensor {
         }
     }
 
+    /// Creates a boolean (`I1`) tensor from row-major `data` and `shape`.
     pub fn from_bool(data: &[bool], shape: &[usize]) -> Self {
         match HostTensor::from_bool(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
@@ -346,26 +366,32 @@ impl Tensor {
         }
     }
 
+    /// Creates a 0D `f32` scalar tensor from `value`.
     pub fn scalar(value: f64) -> Self {
         Self::from_host(&HostTensor::scalar_f32(value as f32))
     }
 
+    /// Creates a 0D `f32` scalar tensor.
     pub fn scalar_f32(value: f32) -> Self {
         Self::from_host(&HostTensor::scalar_f32(value))
     }
 
+    /// Creates a 0D `f64` scalar tensor.
     pub fn scalar_f64(value: f64) -> Self {
         Self::from_host(&HostTensor::scalar_f64(value))
     }
 
+    /// Creates a 0D `i32` scalar tensor.
     pub fn scalar_i32(value: i32) -> Self {
         Self::from_host(&HostTensor::scalar_i32(value))
     }
 
+    /// Creates a 0D `i64` scalar tensor.
     pub fn scalar_i64(value: i64) -> Self {
         Self::from_host(&HostTensor::scalar_i64(value))
     }
 
+    /// Emits a 0D constant tensor of `dtype` without a host upload.
     pub fn constant(value: f64, dtype: Dtype) -> Self {
         trace_or_eager(None, |tr| {
             let val = tr.graph.constant(value, dtype);
@@ -373,38 +399,47 @@ impl Tensor {
         })
     }
 
+    /// Creates an `f32` tensor of `shape` filled with `0.0`.
     pub fn zeros(shape: &[usize]) -> Self {
         Self::full(shape, 0.0, Dtype::F32)
     }
 
+    /// Creates an `f32` tensor of `shape` filled with `1.0`.
     pub fn ones(shape: &[usize]) -> Self {
         Self::full(shape, 1.0, Dtype::F32)
     }
 
+    /// Creates an `f32` tensor of `shape` sampled uniformly from `[0, 1)`.
     pub fn rand(shape: &[usize]) -> Self {
         crate::rng::rand(shape)
     }
 
+    /// Creates an `f32` tensor of `shape` sampled uniformly from `[lo, hi)`.
     pub fn rand_uniform(shape: &[usize], lo: f32, hi: f32) -> Self {
         crate::rng::rand_uniform(shape, lo, hi)
     }
 
+    /// Creates an `f32` tensor of `shape` sampled from standard normal `N(0, 1)`.
     pub fn randn(shape: &[usize]) -> Self {
         crate::rng::randn(shape)
     }
 
+    /// Creates an `i32` tensor of `shape` sampled uniformly from `[low, high)`.
     pub fn randint(low: i64, high: i64, shape: &[usize]) -> Self {
         crate::rng::randint(low, high, shape)
     }
 
+    /// Creates a random permutation of `0..n` as a 1D `i32` tensor.
     pub fn randperm(n: usize) -> Self {
         crate::rng::randperm(n)
     }
 
+    /// Creates a `{0.0, 1.0}` `f32` tensor of `shape` drawn from `Bernoulli(p)`.
     pub fn bernoulli(p: f64, shape: &[usize]) -> Self {
         crate::rng::bernoulli(p, shape)
     }
 
+    /// Creates a tensor of `shape` and `dtype` filled with `value`.
     pub fn full(shape: &[usize], value: f64, dtype: Dtype) -> Self {
         let shape = shape.to_vec();
         trace_or_eager(None, |tr| {
@@ -418,6 +453,7 @@ impl Tensor {
         })
     }
 
+    /// Creates a 1D `f32` sequence starting at `start`, stepping by `step`, up to (excluding) `stop`.
     pub fn arange(start: f64, stop: f64, step: f64) -> Self {
         trace_or_eager(None, |tr| {
             if step == 0.0 {
@@ -441,6 +477,7 @@ impl Tensor {
         })
     }
 
+    /// Creates a 1D `f32` tensor of `count` evenly spaced points from `start` to `stop` inclusive.
     pub fn linspace(start: f64, stop: f64, count: usize) -> Self {
         trace_or_eager(None, |tr| {
             if count == 0 {
@@ -460,6 +497,7 @@ impl Tensor {
         })
     }
 
+    /// Returns a zero-filled tensor matching `self`'s shape and dtype.
     pub fn zeros_like(&self) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -475,10 +513,12 @@ impl Tensor {
         })
     }
 
+    /// Returns a ones-filled tensor matching `self`'s shape and dtype.
     pub fn ones_like(&self) -> Self {
         self.full_like(1.0)
     }
 
+    /// Returns a tensor filled with `value` matching `self`'s shape and dtype.
     pub fn full_like(&self, value: f64) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -499,6 +539,7 @@ impl Tensor {
         })
     }
 
+    /// Builds 2D coordinate grids `(xx, yy)` of shape `[y.len(), x.len()]` from 1D axes `x` and `y`.
     pub fn meshgrid(x: &Tensor, y: &Tensor) -> (Self, Self) {
         let xs = x.shape();
         let ys = y.shape();
@@ -516,6 +557,7 @@ impl Tensor {
         (xx, yy)
     }
 
+    /// Returns the logical shape (excluding any active `vmap` batch prefix).
     pub fn shape(&self) -> Vec<usize> {
         match &self.inner {
             TensorInner::Concrete(c) => c.shape.clone(),
@@ -526,6 +568,7 @@ impl Tensor {
         }
     }
 
+    /// Returns the underlying buffer or IR shape, including any `vmap` batch dimensions.
     pub fn raw_shape(&self) -> &[usize] {
         match &self.inner {
             TensorInner::Concrete(c) => &c.shape,
@@ -536,6 +579,7 @@ impl Tensor {
         }
     }
 
+    /// Returns the number of active `vmap` batch dimensions on a traced tensor (`0` otherwise).
     pub fn bdims(&self) -> usize {
         match &self.inner {
             TensorInner::Traced(t) => t.bval.bdims,
@@ -543,18 +587,22 @@ impl Tensor {
         }
     }
 
+    /// Returns the rank (number of dimensions) of this tensor.
     pub fn ndim(&self) -> usize {
         self.shape().len()
     }
 
+    /// Returns the size of axis 0, or `0` for scalars.
     pub fn len(&self) -> usize {
         self.shape().first().copied().unwrap_or(0)
     }
 
+    /// Returns `true` if any dimension has length `0`.
     pub fn is_empty(&self) -> bool {
         self.shape().contains(&0)
     }
 
+    /// Returns the element [`Dtype`] of this tensor.
     pub fn dtype(&self) -> Dtype {
         match &self.inner {
             TensorInner::Concrete(c) => c.dtype,
@@ -565,6 +613,7 @@ impl Tensor {
         }
     }
 
+    /// Returns the [`Engine`] owning this tensor if materialized or lazy, or `None` if traced/abstract.
     pub fn engine(&self) -> Option<Engine> {
         match &self.inner {
             TensorInner::Concrete(c) => Some(c.engine.clone()),
@@ -573,6 +622,7 @@ impl Tensor {
         }
     }
 
+    /// Returns `Err` if this tensor carries a deferred tracing or execution error.
     pub fn check(&self) -> Result<()> {
         match &self.inner {
             TensorInner::Error(e) => Err(e.clone()),
@@ -584,20 +634,24 @@ impl Tensor {
         }
     }
 
+    /// Materializes and downloads this tensor to a [`HostTensor`].
     pub fn to_host(&self) -> Result<HostTensor> {
         let c = self.materialize()?;
         c.engine.download(&c.buffer)
     }
 
+    /// Materializes and downloads the raw little-endian bytes of this tensor.
     pub fn to_raw_bytes(&self) -> Result<Vec<u8>> {
         let c = self.materialize()?;
         Ok(c.engine.download_raw(&c.buffer)?.2)
     }
 
+    /// Exports this tensor as an owned DLPack capsule for zero-copy/interoperable exchange.
     pub fn to_dlpack(&self) -> Result<crate::io::dlpack::DlPackCapsule> {
         crate::io::dlpack::to_dlpack(self)
     }
 
+    /// Imports a tensor from an owned [`crate::io::dlpack::DlPackCapsule`].
     pub fn from_dlpack(capsule: crate::io::dlpack::DlPackCapsule) -> Result<Self> {
         crate::io::dlpack::from_dlpack(capsule)
     }
@@ -615,14 +669,17 @@ impl Tensor {
         unsafe { crate::io::dlpack::from_dlpack_ptr(ptr) }
     }
 
+    /// Downloads elements to a flat host `Vec<f32>`.
     pub fn to_vec_f32(&self) -> Result<Vec<f32>> {
         Ok(self.to_host()?.to_vec_f32())
     }
 
+    /// Downloads elements to a flat host `Vec<f64>`.
     pub fn to_vec_f64(&self) -> Result<Vec<f64>> {
         Ok(self.to_host()?.to_vec_f64())
     }
 
+    /// Downloads elements to a flat host `Vec<i32>`.
     pub fn to_vec_i32(&self) -> Result<Vec<i32>> {
         Ok(self
             .to_host()?
@@ -632,6 +689,7 @@ impl Tensor {
             .collect())
     }
 
+    /// Downloads elements to a flat host `Vec<i64>`.
     pub fn to_vec_i64(&self) -> Result<Vec<i64>> {
         Ok(self
             .to_host()?
@@ -641,23 +699,28 @@ impl Tensor {
             .collect())
     }
 
+    /// Extracts a single scalar element as `i32`.
     pub fn item_i32(&self) -> Result<i32> {
         Ok(self.item_f64()? as i32)
     }
 
+    /// Extracts a single scalar element as `i64`.
     pub fn item_i64(&self) -> Result<i64> {
         Ok(self.item_f64()? as i64)
     }
 
+    /// Extracts a single scalar element as `bool`.
     pub fn item_bool(&self) -> Result<bool> {
         Ok(self.item_f64()? != 0.0)
     }
 
+    /// Logs this tensor's value with `label` (including from inside JIT traces) and returns a clone.
     pub fn debug_print(&self, label: &str) -> Self {
         crate::ir::trace::debug_print(label, self);
         self.clone()
     }
 
+    /// Inserts a stop-gradient barrier so reverse-mode autodiff treats this value as constant.
     pub fn detach(&self) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -678,14 +741,17 @@ impl Tensor {
         })
     }
 
+    /// Applies inverted dropout with drop probability `p`.
     pub fn dropout(&self, p: f64) -> Self {
         crate::rng::dropout(self, p)
     }
 
+    /// Samples categorical indices along the last axis of logits via Gumbel-max.
     pub fn sample(&self) -> Self {
         crate::rng::sample(self)
     }
 
+    /// Samples categorical indices with `temperature` scaling (greedy `argmax` when `<= 0.0`).
     pub fn sample_temperature(&self, temperature: f64) -> Self {
         if temperature <= 0.0 {
             return self.argmax();
@@ -693,14 +759,17 @@ impl Tensor {
         (self / temperature).sample()
     }
 
+    /// Top-k categorical sampling along the last axis with `temperature` scaling.
     pub fn sample_top_k(&self, k: usize, temperature: f64) -> Self {
         crate::rng::sample_top_k(self, k, temperature)
     }
 
+    /// Nucleus (top-p) categorical sampling along the last axis with `temperature` scaling.
     pub fn sample_top_p(&self, p: f64, temperature: f64) -> Self {
         crate::rng::sample_top_p(self, p, temperature)
     }
 
+    /// Extracts `count` random contiguous windows of length `size` along axis 0.
     pub fn random_windows(&self, count: usize, size: usize) -> Self {
         let n = self.len();
         if size == 0 || size > n {
@@ -713,22 +782,27 @@ impl Tensor {
         self.dynamic_slice(&starts, size)
     }
 
+    /// Returns the total number of elements (`1` for 0D scalars).
     pub fn numel(&self) -> usize {
         self.shape().iter().product::<usize>().max(1)
     }
 
+    /// Extracts a single scalar element as `f32`.
     pub fn item(&self) -> Result<f32> {
         self.item_f32()
     }
 
+    /// Extracts a single scalar element as `f32`.
     pub fn item_f32(&self) -> Result<f32> {
         self.to_host()?.item_f32()
     }
 
+    /// Extracts a single scalar element as `f64`.
     pub fn item_f64(&self) -> Result<f64> {
         self.to_host()?.item_f64()
     }
 
+    /// Casts elements to `dtype`.
     pub fn cast(&self, dtype: Dtype) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
@@ -744,45 +818,59 @@ impl Tensor {
         })
     }
 
+    /// Alias for [`Tensor::cast`].
     pub fn to_dtype(&self, dtype: Dtype) -> Self {
         self.cast(dtype)
     }
+    /// Casts elements to `F32`.
     pub fn to_f32(&self) -> Self {
         self.cast(Dtype::F32)
     }
+    /// Casts elements to `F64`.
     pub fn to_f64(&self) -> Self {
         self.cast(Dtype::F64)
     }
+    /// Casts elements to `BF16`.
     pub fn to_bf16(&self) -> Self {
         self.cast(Dtype::BF16)
     }
+    /// Casts elements to `F16`.
     pub fn to_f16(&self) -> Self {
         self.cast(Dtype::F16)
     }
+    /// Casts elements to FP8 E4M3FN (`F8E4M3FN`).
     pub fn to_fp8_e4m3(&self) -> Self {
         self.cast(Dtype::F8E4M3FN)
     }
+    /// Casts elements to FP8 E5M2 (`F8E5M2`).
     pub fn to_fp8_e5m2(&self) -> Self {
         self.cast(Dtype::F8E5M2)
     }
+    /// Casts elements to FP4 E2M1FN (`F4E2M1FN`).
     pub fn to_fp4(&self) -> Self {
         self.cast(Dtype::F4E2M1FN)
     }
+    /// Casts elements to `I8`.
     pub fn to_i8(&self) -> Self {
         self.cast(Dtype::I8)
     }
+    /// Casts elements to `I16`.
     pub fn to_i16(&self) -> Self {
         self.cast(Dtype::I16)
     }
+    /// Casts elements to `I32`.
     pub fn to_i32(&self) -> Self {
         self.cast(Dtype::I32)
     }
+    /// Casts elements to `I64`.
     pub fn to_i64(&self) -> Self {
         self.cast(Dtype::I64)
     }
+    /// Casts elements to `U8`.
     pub fn to_u8(&self) -> Self {
         self.cast(Dtype::U8)
     }
+    /// Casts elements to `U32`.
     pub fn to_u32(&self) -> Self {
         self.cast(Dtype::U32)
     }
@@ -879,6 +967,7 @@ impl Neg for Tensor {
 }
 
 impl Tensor {
+    /// Emits rich HTML display output for Evcxr Jupyter notebooks.
     pub fn evcxr_display(&self) {
         match self.to_host() {
             Ok(host) => {

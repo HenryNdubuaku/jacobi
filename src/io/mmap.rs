@@ -20,6 +20,7 @@ mod sys {
     pub const PROT_READ: c_int = 1;
     pub const MAP_PRIVATE: c_int = 2;
 
+    // SAFETY: Standard POSIX `mmap`/`munmap` libc symbols.
     unsafe extern "C" {
         pub fn mmap(
             addr: *mut c_void,

@@ -1,6 +1,9 @@
 use jacobi_macros::module;
 
-use super::{flash_attention_masked, kv_cache_mask, log_sigmoid, log_softmax_axis};
+use super::{
+    flash_attention_masked, kv_cache_mask, kv_cache_sliding_window_mask, log_sigmoid,
+    log_softmax_axis, sage_attention,
+};
 use crate::error::Error;
 use crate::ir::graph::Dtype;
 use crate::tensor::Tensor;
@@ -9,9 +12,9 @@ use crate::transform::{for_loop, scan};
 /// Stacked static-shape multi-layer KV cache for JIT-compiled batched RL rollouts.
 ///
 /// Stores keys and values with shape `[num_layers, batch, num_kv_heads, max_seq_len, head_dim]`
-/// (or separate `qk_dim` / `v_dim` when using asymmetric heads such as MLA). Because shapes
-/// stay static across decoding steps, updating via [`RolloutKvCache::update_layer`] lowers to
-/// in-place XLA `dynamic_update_slice` without recompiling between rollout tokens.
+/// (or separate `qk_dim` / `v_dim` when using asymmetric heads such as MLA). Supports optional
+/// ring-buffer sliding-window caching (`sliding_window`) and single-op 5D in-place
+/// `dynamic_update_slice` updates without copying full layer slabs.
 #[module]
 #[derive(Debug, Clone)]
 pub struct RolloutKvCache {
@@ -19,6 +22,7 @@ pub struct RolloutKvCache {
     pub v: Tensor,
     pub num_layers: usize,
     pub max_seq_len: usize,
+    pub sliding_window: Option<usize>,
 }
 
 impl RolloutKvCache {
@@ -36,6 +40,26 @@ impl RolloutKvCache {
             batch,
             num_kv_heads,
             max_seq_len,
+            head_dim,
+            head_dim,
+            dtype,
+        )
+    }
+
+    /// Allocate a compact ring-buffer sliding-window KV cache of length `window_size`.
+    pub fn new_sliding_window(
+        num_layers: usize,
+        batch: usize,
+        num_kv_heads: usize,
+        window_size: usize,
+        head_dim: usize,
+        dtype: Dtype,
+    ) -> Self {
+        Self::new_asymmetric_sliding_window(
+            num_layers,
+            batch,
+            num_kv_heads,
+            window_size,
             head_dim,
             head_dim,
             dtype,
@@ -65,7 +89,37 @@ impl RolloutKvCache {
             ),
             num_layers,
             max_seq_len,
+            sliding_window: None,
         }
+    }
+
+    /// Allocate a ring-buffer sliding-window KV cache with distinct key (`qk_dim`) and value (`v_dim`) widths.
+    pub fn new_asymmetric_sliding_window(
+        num_layers: usize,
+        batch: usize,
+        num_kv_heads: usize,
+        window_size: usize,
+        qk_dim: usize,
+        v_dim: usize,
+        dtype: Dtype,
+    ) -> Self {
+        let mut c = Self::new_asymmetric(
+            num_layers,
+            batch,
+            num_kv_heads,
+            window_size,
+            qk_dim,
+            v_dim,
+            dtype,
+        );
+        c.sliding_window = Some(window_size);
+        c
+    }
+
+    /// Attach a sliding attention window to an existing cache.
+    pub fn with_sliding_window(mut self, window_size: usize) -> Self {
+        self.sliding_window = Some(window_size);
+        self
     }
 
     /// Extract `[batch, num_kv_heads, max_seq_len, dim]` slices for `layer_idx` (scalar `I32`).
@@ -75,7 +129,8 @@ impl RolloutKvCache {
         (k_l, v_l)
     }
 
-    /// Write new keys/values `[batch, num_kv_heads, step_len, dim]` at `(layer_idx, pos)` and return updated cache.
+    /// Write new keys/values `[batch, num_kv_heads, step_len, dim]` at `(layer_idx, pos)` in-place
+    /// via a single 5D `dynamic_update_slice` and return the updated cache plus active layer K/V.
     pub fn update_layer(
         &self,
         layer_idx: &Tensor,
@@ -86,29 +141,52 @@ impl RolloutKvCache {
         let k_dt = self.k.dtype();
         let v_dt = self.v.dtype();
         let kn = if k_new.dtype() != k_dt {
-            k_new.to_dtype(k_dt)
+            if k_dt.is_fp8_or_fp4() {
+                let lim = k_dt.max_finite();
+                k_new.to_f32().clamp(-lim, lim).cast(k_dt)
+            } else {
+                k_new.to_dtype(k_dt)
+            }
         } else {
             k_new.clone()
         };
         let vn = if v_new.dtype() != v_dt {
-            v_new.to_dtype(v_dt)
+            if v_dt.is_fp8_or_fp4() {
+                let lim = v_dt.max_finite();
+                v_new.to_f32().clamp(-lim, lim).cast(v_dt)
+            } else {
+                v_new.to_dtype(v_dt)
+            }
         } else {
             v_new.clone()
         };
-        let (k_cur, v_cur) = self.layer_kv(layer_idx);
-        let k_upd = k_cur.dynamic_update_slice_axis(&kn, 2, pos);
-        let v_upd = v_cur.dynamic_update_slice_axis(&vn, 2, pos);
+
+        let write_pos = match self.sliding_window {
+            Some(w) if self.max_seq_len <= w && kn.shape().get(2).copied().unwrap_or(1) == 1 => {
+                let wf = w as f64;
+                let pf = pos.to_f32();
+                let q = (&pf / wf).floor();
+                (&pf - q * wf).to_dtype(Dtype::I32)
+            }
+            _ => pos.to_dtype(Dtype::I32),
+        };
+        let l_i32 = layer_idx.to_dtype(Dtype::I32);
+        let zero = Tensor::scalar_i32(0);
+
         let next_k = self
             .k
-            .dynamic_update_slice_axis(&k_upd.unsqueeze(0), 0, layer_idx);
+            .dynamic_update_slice(&kn.unsqueeze(0), &[&l_i32, &zero, &zero, &write_pos, &zero]);
         let next_v = self
             .v
-            .dynamic_update_slice_axis(&v_upd.unsqueeze(0), 0, layer_idx);
+            .dynamic_update_slice(&vn.unsqueeze(0), &[&l_i32, &zero, &zero, &write_pos, &zero]);
+        let k_upd = next_k.dynamic_slice(&l_i32, 1).squeeze(0);
+        let v_upd = next_v.dynamic_slice(&l_i32, 1).squeeze(0);
         let next = Self {
             k: next_k,
             v: next_v,
             num_layers: self.num_layers,
             max_seq_len: self.max_seq_len,
+            sliding_window: self.sliding_window,
         };
         (next, k_upd, v_upd)
     }
@@ -133,6 +211,7 @@ impl RolloutKvCache {
                 v: self.v.clone(),
                 num_layers: self.num_layers,
                 max_seq_len: self.max_seq_len,
+                sliding_window: self.sliding_window,
             };
         }
         let (l, b, h, s, dk) = (ks[0], ks[1], ks[2], ks[3], ks[4]);
@@ -152,6 +231,7 @@ impl RolloutKvCache {
             v: v_rep,
             num_layers: self.num_layers,
             max_seq_len: self.max_seq_len,
+            sliding_window: self.sliding_window,
         }
     }
 
@@ -173,28 +253,40 @@ impl RolloutKvCache {
             v,
             num_layers: self.num_layers,
             max_seq_len: self.max_seq_len,
+            sliding_window: self.sliding_window,
         }
     }
 
-    /// Return a zeroed cache with identical shape and dtype.
+    /// Return a zeroed cache with identical shape, dtype, and sliding-window config.
     pub fn reset(&self) -> Self {
         Self {
             k: self.k.zeros_like(),
             v: self.v.zeros_like(),
             num_layers: self.num_layers,
             max_seq_len: self.max_seq_len,
+            sliding_window: self.sliding_window,
         }
     }
 }
 
 /// Scaled dot-product attention against a static-shape KV cache up to dynamic position `pos`.
 ///
-/// Supports MHA, GQA, MQA, and asymmetric `qk_dim != v_dim`.
-/// - `q`: `[B, H_q, T_q, D_qk]`
-/// - `k_cache`: `[B, H_kv, S_max, D_qk]`
-/// - `v_cache`: `[B, H_kv, S_max, D_v]`
-/// - `pos`: scalar `I32` index of the first query token in the cache.
+/// Uses GQA/MQA-collapsed attention automatically for single-token decode steps (`T_q == 1`)
+/// and tiled `flash_attention_masked` for multi-token prompt prefill.
 pub fn kv_cache_attention(q: &Tensor, k_cache: &Tensor, v_cache: &Tensor, pos: &Tensor) -> Tensor {
+    kv_cache_attention_with_options(q, k_cache, v_cache, pos, None, false, None)
+}
+
+/// KV-cache attention with optional sliding window (`sliding_window`) and SageAttention FP8 `Q @ K^T` (`use_sage`).
+pub fn kv_cache_attention_with_options(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    pos: &Tensor,
+    sliding_window: Option<usize>,
+    use_sage: bool,
+    scale: Option<f64>,
+) -> Tensor {
     let qs = q.shape();
     let ks = k_cache.shape();
     if qs.len() != 4 || ks.len() != 4 {
@@ -203,10 +295,40 @@ pub fn kv_cache_attention(q: &Tensor, k_cache: &Tensor, v_cache: &Tensor, pos: &
             qs, ks
         )));
     }
-    let t_q = qs[2];
-    let s_max = ks[2];
-    let mask = kv_cache_mask(s_max, t_q, pos);
-    flash_attention_masked(q, k_cache, v_cache, Some(&mask), None, None, None)
+    let (b, h_q, t_q, d_qk) = (qs[0], qs[1], qs[2], qs[3]);
+    let (h_kv, s_max) = (ks[1], ks[2]);
+    let d_v = v_cache.shape()[3];
+    let mask = match sliding_window {
+        Some(w) => kv_cache_sliding_window_mask(s_max, t_q, pos, w),
+        None => kv_cache_mask(s_max, t_q, pos),
+    };
+    if use_sage || k_cache.dtype().is_fp8_or_fp4() {
+        return sage_attention(q, k_cache, v_cache, Some(&mask), scale);
+    }
+    if t_q == 1 && h_kv > 0 && h_q % h_kv == 0 {
+        let n_rep = h_q / h_kv;
+        let sc = scale.unwrap_or_else(|| 1.0 / (d_qk as f64).sqrt());
+        let out_dt = q.dtype();
+        let q_g = q.reshape(&[b, h_kv, n_rep, d_qk]);
+        let k_c = if k_cache.dtype() != out_dt {
+            k_cache.to_dtype(out_dt)
+        } else {
+            k_cache.clone()
+        };
+        let v_c = if v_cache.dtype() != out_dt {
+            v_cache.to_dtype(out_dt)
+        } else {
+            v_cache.clone()
+        };
+        let mut scores =
+            crate::tensor::einsum_in("bhgd,bhsd->bhgs", &[&q_g, &k_c], Dtype::F32) * sc;
+        let m_adj = mask.reshape(&[1, 1, 1, s_max]);
+        scores = scores + m_adj;
+        let probs = scores.softmax().to_dtype(out_dt);
+        let out = crate::tensor::einsum_in("bhgs,bhsd->bhgd", &[&probs, &v_c], out_dt);
+        return out.reshape(&[b, h_q, 1, d_v]);
+    }
+    flash_attention_masked(q, k_cache, v_cache, Some(&mask), None, None, scale)
 }
 
 /// Extract per-token log-probabilities `log_softmax(logits)[..., token]` in `f32`.

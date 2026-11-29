@@ -1,3 +1,6 @@
+//! Rotary Position Embeddings ([`RoPE`]), key-value caching ([`KvCache`]), and
+//! [`MultiheadAttention`] with Grouped-Query Attention (GQA) support.
+
 use jacobi_macros::module;
 
 use super::{Linear, kv_cache_mask, scaled_dot_product_attention};
@@ -6,20 +9,27 @@ use crate::ir::graph::Dtype;
 use crate::rng::{InitRng, with_default_rng};
 use crate::tensor::{Tensor, einsum_in};
 
+/// Precomputed Rotary Position Embedding (RoPE) cosine and sine tables.
 #[module]
 #[derive(Debug)]
 pub struct RoPE {
+    /// Precomputed cosine table `[max_seq_len, head_dim / 2]`.
     pub cos: Tensor,
+    /// Precomputed sine table `[max_seq_len, head_dim / 2]`.
     pub sin: Tensor,
+    /// Per-head feature dimension (must be even).
     pub head_dim: usize,
+    /// Maximum supported sequence position.
     pub max_seq_len: usize,
 }
 
 impl RoPE {
+    /// Creates RoPE tables with the standard base frequency `10000.0`.
     pub fn new(head_dim: usize, max_seq_len: usize) -> Self {
         Self::with_base(head_dim, max_seq_len, 10000.0)
     }
 
+    /// Creates RoPE tables with a custom rotary frequency `base`.
     pub fn with_base(head_dim: usize, max_seq_len: usize, base: f64) -> Self {
         assert!(
             head_dim > 0 && head_dim % 2 == 0,
@@ -39,6 +49,7 @@ impl RoPE {
         }
     }
 
+    /// Applies rotary embeddings to `x` (`[..., seq_len, head_dim]`) starting at static position `offset`.
     pub fn apply(&self, x: &Tensor, offset: usize) -> Tensor {
         let shape = x.shape();
         if shape.len() < 2 {
@@ -68,6 +79,7 @@ impl RoPE {
         apply_rotary(x, &cos, &sin, self.head_dim)
     }
 
+    /// Applies rotary embeddings starting at a dynamic scalar tensor position `offset` (JIT-friendly).
     pub fn apply_dynamic(&self, x: &Tensor, offset: &Tensor) -> Tensor {
         let shape = x.shape();
         if shape.len() < 2 {
@@ -111,20 +123,27 @@ fn apply_rotary(x: &Tensor, cos: &Tensor, sin: &Tensor, head_dim: usize) -> Tens
     Tensor::concat(&[&out1, &out2], last)
 }
 
+/// Fixed-capacity key-value cache `[batch, num_kv_heads, max_seq_len, head_dim]` for autoregressive decoding.
 #[module]
 #[derive(Debug)]
 pub struct KvCache {
+    /// Cached key tensor `[batch, num_kv_heads, max_seq_len, head_dim]`.
     pub k: Tensor,
+    /// Cached value tensor `[batch, num_kv_heads, max_seq_len, head_dim]`.
     pub v: Tensor,
+    /// Number of valid cached sequence positions (for static [`KvCache::append`]).
     pub len: usize,
+    /// Maximum sequence capacity along axis 2.
     pub max_seq_len: usize,
 }
 
 impl KvCache {
+    /// Allocates a zero-initialized `f32` KV cache.
     pub fn new(batch: usize, num_kv_heads: usize, max_seq_len: usize, head_dim: usize) -> Self {
         Self::with_dtype(batch, num_kv_heads, max_seq_len, head_dim, Dtype::F32)
     }
 
+    /// Allocates a zero-initialized KV cache with explicit element `dtype`.
     pub fn with_dtype(
         batch: usize,
         num_kv_heads: usize,
@@ -141,6 +160,7 @@ impl KvCache {
         }
     }
 
+    /// Appends `k_new` and `v_new` (`[B, H_kv, T, D]`) at `self.len` and returns the active prefix.
     pub fn append(&mut self, k_new: &Tensor, v_new: &Tensor) -> (Tensor, Tensor) {
         let kshape = k_new.shape();
         if kshape.len() != 4 {
@@ -170,6 +190,8 @@ impl KvCache {
         )
     }
 
+    /// Writes `k_new` and `v_new` at dynamic tensor offset `pos` via `dynamic_update_slice` and
+    /// returns the full static-shape cache buffers (for static-shape JIT decoding).
     pub fn update_dynamic(
         &mut self,
         k_new: &Tensor,
@@ -189,6 +211,7 @@ impl KvCache {
         (self.k.clone(), self.v.clone())
     }
 
+    /// Zeroes both cache buffers and resets `len` to `0`.
     pub fn reset(&mut self) {
         self.k = self.k.zeros_like();
         self.v = self.v.zeros_like();
@@ -218,27 +241,38 @@ fn write_cache_slice(buf: &Tensor, new_slice: &Tensor, start: usize, max_len: us
     }
 }
 
+/// Multi-head and Grouped-Query Attention (GQA) projection block operating on `[B, T, D]`.
 #[module]
 #[derive(Debug)]
 pub struct MultiheadAttention {
+    /// Query projection `[embed_dim, embed_dim]`.
     pub q_proj: Linear,
+    /// Key projection `[embed_dim, num_kv_heads * head_dim]`.
     pub k_proj: Linear,
+    /// Value projection `[embed_dim, num_kv_heads * head_dim]`.
     pub v_proj: Linear,
+    /// Output projection `[embed_dim, embed_dim]`.
     pub out_proj: Linear,
+    /// Number of query attention heads.
     pub num_heads: usize,
+    /// Number of key/value heads (`num_heads` for MHA, divisor of `num_heads` for GQA/MQA).
     pub num_kv_heads: usize,
+    /// Dimension per attention head (`embed_dim / num_heads`).
     pub head_dim: usize,
 }
 
 impl MultiheadAttention {
+    /// Creates a standard multi-head attention layer (`num_kv_heads == num_heads`).
     pub fn new(embed_dim: usize, num_heads: usize) -> Self {
         Self::gqa(embed_dim, num_heads, num_heads)
     }
 
+    /// Creates a Grouped-Query Attention layer with `num_kv_heads` shared across query head groups.
     pub fn gqa(embed_dim: usize, num_heads: usize, num_kv_heads: usize) -> Self {
         with_default_rng(|rng| Self::with_rng(rng, embed_dim, num_heads, num_kv_heads))
     }
 
+    /// Creates a multi-head or GQA layer initialized from an explicit [`InitRng`].
     pub fn with_rng(
         rng: &mut InitRng,
         embed_dim: usize,
@@ -270,10 +304,12 @@ impl MultiheadAttention {
         }
     }
 
+    /// Computes self-attention over `x` (`[batch, seq_len, embed_dim]`) with an optional additive `mask`.
     pub fn forward(&self, x: &Tensor, mask: Option<&Tensor>) -> Tensor {
         self.attend(x, None, 0, None, mask)
     }
 
+    /// Computes self-attention with [`RoPE`] applied at static position `offset`.
     pub fn forward_with_rope(
         &self,
         x: &Tensor,
@@ -284,6 +320,7 @@ impl MultiheadAttention {
         self.attend(x, Some(rope), offset, None, mask)
     }
 
+    /// Computes cached attention, appending new keys/values to `cache` at `cache.len`.
     pub fn forward_with_cache(
         &self,
         x: &Tensor,
@@ -295,6 +332,7 @@ impl MultiheadAttention {
         self.attend(x, rope, offset, Some(cache), mask)
     }
 
+    /// Computes static-shape JIT-friendly cached attention at dynamic position `pos`.
     pub fn forward_with_dynamic_cache(
         &self,
         x: &Tensor,

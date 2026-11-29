@@ -38,6 +38,7 @@ impl NativeLogSilencer {
     pub(super) fn new(silence_stdout: bool) -> Self {
         use std::os::unix::io::AsRawFd;
 
+        // SAFETY: Standard POSIX libc fd-duplication and stdio flush symbols.
         unsafe extern "C" {
             fn dup(oldfd: c_int) -> c_int;
             fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
@@ -118,6 +119,7 @@ impl NativeLogSilencer {
 #[cfg(unix)]
 impl Drop for NativeLogSilencer {
     fn drop(&mut self) {
+        // SAFETY: Standard POSIX libc fd restoration and stdio flush symbols.
         unsafe extern "C" {
             fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
             fn close(fd: c_int) -> c_int;
@@ -161,6 +163,7 @@ pub(super) mod dl {
     #[cfg(not(target_os = "macos"))]
     const RTLD_FLAGS: c_int = 0x2;
 
+    // SAFETY: Standard POSIX dynamic linker (`libdl`) symbols.
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -223,6 +226,7 @@ pub(super) mod dl {
 pub(super) mod dl {
     use super::*;
 
+    // SAFETY: Standard Win32 `kernel32` dynamic library loading symbols.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LoadLibraryA(lpLibFileName: *const c_char) -> *mut c_void;

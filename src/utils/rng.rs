@@ -1,3 +1,9 @@
+//! Deterministic Threefry PRNG, stateless [`crate::rng::Key`] splitting, sampling, and weight initializers.
+//!
+//! Top-level functions ([`crate::rng::rand`], [`crate::rng::randn`], [`crate::rng::randint`], etc.)
+//! advance a thread-local device RNG seeded via [`crate::rng::manual_seed`] (or `JACOBI_SEED`).
+//! For pure functional randomness inside traced graphs, use [`crate::rng::Key`].
+
 use std::cell::RefCell;
 
 use jacobi_macros::module;
@@ -31,6 +37,7 @@ thread_local! {
     static DEFAULT_INIT_RNG: RefCell<InitRng> = RefCell::new(InitRng::new(default_initial_seed()));
 }
 
+/// Resets the thread-local device and host initializer RNGs to `seed`.
 pub fn manual_seed(seed: u64) {
     crate::ir::trace::flush_lazy_graph();
     DEFAULT_RNG.with(|cell| {
@@ -41,6 +48,7 @@ pub fn manual_seed(seed: u64) {
     });
 }
 
+/// Alias for [`manual_seed`].
 pub fn set_seed(seed: u64) {
     manual_seed(seed);
 }
@@ -81,6 +89,7 @@ pub(crate) fn with_default_rng<R>(f: impl FnOnce(&mut InitRng) -> R) -> R {
     DEFAULT_INIT_RNG.with(|cell| f(&mut cell.borrow_mut()))
 }
 
+/// Generates an `f32` tensor of `shape` with values drawn uniformly from `[0, 1)`.
 pub fn rand(shape: &[usize]) -> Tensor {
     let shape = shape.to_vec();
     trace_or_eager(None, |tr| {
@@ -93,10 +102,12 @@ pub fn rand(shape: &[usize]) -> Tensor {
     })
 }
 
+/// Generates an `f32` tensor of `shape` with values drawn uniformly from `[lo, hi)`.
 pub fn rand_uniform(shape: &[usize], lo: f32, hi: f32) -> Tensor {
     rand(shape) * ((hi - lo) as f64) + (lo as f64)
 }
 
+/// Generates an `f32` tensor of `shape` with standard normal `N(0, 1)` entries (Box-Muller).
 pub fn randn(shape: &[usize]) -> Tensor {
     let shape = shape.to_vec();
     trace_or_eager(None, |tr| {
@@ -121,6 +132,7 @@ pub fn randn(shape: &[usize]) -> Tensor {
     })
 }
 
+/// Generates an `i32` tensor of `shape` with integers drawn uniformly from `[low, high)`.
 pub fn randint(low: i64, high: i64, shape: &[usize]) -> Tensor {
     if high <= low {
         return Tensor::from_error(Error::msg(format!(
@@ -133,10 +145,12 @@ pub fn randint(low: i64, high: i64, shape: &[usize]) -> Tensor {
     ((u * span).floor() + (low as f64)).to_i32()
 }
 
+/// Returns a random permutation of `0..n` as a 1D `i32` tensor.
 pub fn randperm(n: usize) -> Tensor {
     rand(&[n]).argsort()
 }
 
+/// Applies inverted dropout with drop probability `p` in `[0, 1)`.
 pub fn dropout(x: &Tensor, p: f64) -> Tensor {
     if !(0.0..1.0).contains(&p) {
         return Tensor::from_error(Error::msg(format!(
@@ -173,6 +187,7 @@ pub fn sample(logits: &Tensor) -> Tensor {
     }
 }
 
+/// Samples Bernoulli `{0.0, 1.0}` values with success probability `p` in `[0, 1]`.
 pub fn bernoulli(p: f64, shape: &[usize]) -> Tensor {
     if !(0.0..=1.0).contains(&p) {
         return Tensor::from_error(Error::msg(format!(
@@ -183,6 +198,7 @@ pub fn bernoulli(p: f64, shape: &[usize]) -> Tensor {
     rand(shape).lt_scalar(p).where_scalars(1.0, 0.0)
 }
 
+/// Samples from a standard normal distribution truncated to `[lo, hi]`.
 pub fn truncated_normal(shape: &[usize], lo: f64, hi: f64) -> Tensor {
     if lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
         return Tensor::from_error(Error::msg(format!(
@@ -196,18 +212,21 @@ pub fn truncated_normal(shape: &[usize], lo: f64, hi: f64) -> Tensor {
     ndtri_tensor(&u).clamp(lo, hi)
 }
 
+/// Kaiming (He) normal initialization with `std = sqrt(2 / fan_in)`.
 pub fn kaiming_normal(shape: &[usize]) -> Tensor {
     let fan_in = infer_fan_in(shape);
     let std = (2.0 / fan_in as f64).sqrt();
     randn(shape) * std
 }
 
+/// Kaiming (He) uniform initialization on `[-sqrt(6 / fan_in), sqrt(6 / fan_in)]`.
 pub fn kaiming_uniform(shape: &[usize]) -> Tensor {
     let fan_in = infer_fan_in(shape);
     let limit = (6.0 / fan_in as f64).sqrt() as f32;
     rand_uniform(shape, -limit, limit)
 }
 
+/// Top-k categorical sampling along the last axis of `logits` with temperature scaling.
 pub fn sample_top_k(logits: &Tensor, k: usize, temperature: f64) -> Tensor {
     let shape = logits.shape();
     if shape.is_empty() || shape.contains(&0) {
@@ -238,6 +257,7 @@ pub fn sample_top_k(logits: &Tensor, k: usize, temperature: f64) -> Tensor {
     top_idx.take(&picked)
 }
 
+/// Nucleus (top-p) categorical sampling along the last axis of `logits` with temperature scaling.
 pub fn sample_top_p(logits: &Tensor, p: f64, temperature: f64) -> Tensor {
     let shape = logits.shape();
     if shape.is_empty() || shape.contains(&0) {
@@ -345,17 +365,22 @@ fn ndtri_tensor(p: &Tensor) -> Tensor {
     Tensor::where_select(&is_low, &lower_tail, &mid_or_high)
 }
 
+/// Stateless 64-bit Threefry PRNG key stored as a `[2]` `u32` device tensor.
+///
+/// Use [`Key::split`] or [`Key::fold_in`] to derive independent subkeys inside JIT-compiled graphs.
 #[module]
 #[derive(Debug)]
 pub struct Key(pub Tensor);
 
 impl Key {
+    /// Creates a deterministic PRNG key from a 64-bit `seed`.
     pub fn new(seed: u64) -> Self {
         let lo = seed as u32;
         let hi = (seed >> 32) as u32;
         Self(Tensor::from_u32(&[lo, hi], &[2]))
     }
 
+    /// Creates a PRNG key from `JACOBI_SEED` (if set) or system clock / PID entropy.
     pub fn from_entropy() -> Self {
         let env_seed = std::env::var("JACOBI_SEED").or_else(|_| std::env::var("VECTOR_SEED"));
         let seed = match env_seed {
@@ -379,6 +404,7 @@ impl Key {
         Self::new(seed)
     }
 
+    /// Splits this key into two statistically independent child keys.
     pub fn split(&self) -> (Key, Key) {
         let eng = match find_engine(&[&self.0]) {
             Ok(e) => e,
@@ -402,6 +428,7 @@ impl Key {
         (Key(k1), Key(k2))
     }
 
+    /// Splits this key into `n` independent child keys.
     pub fn split_n(&self, n: usize) -> Vec<Key> {
         let eng = match find_engine(&[&self.0]) {
             Ok(e) => e,
@@ -420,6 +447,7 @@ impl Key {
             .collect()
     }
 
+    /// Mixes a scalar integer tensor `data` into this key to produce a fresh derived key.
     pub fn fold_in(&self, data: &Tensor) -> Key {
         let eng = match find_engine(&[&self.0, data]) {
             Ok(e) => e,
@@ -442,6 +470,7 @@ impl Key {
         Key(out)
     }
 
+    /// Samples uniform `f32` values in `[0, 1)` of `shape`.
     pub fn uniform(&self, shape: &[usize]) -> Tensor {
         let eng = match find_engine(&[&self.0]) {
             Ok(e) => e,
@@ -455,6 +484,7 @@ impl Key {
         })
     }
 
+    /// Samples standard normal `N(0, 1)` `f32` values of `shape`.
     pub fn normal(&self, shape: &[usize]) -> Tensor {
         let (k1, k2) = self.split();
         let u1 = k1.uniform(shape).max_scalar(1e-7);
@@ -464,10 +494,12 @@ impl Key {
         r * angle.cos()
     }
 
+    /// Generates a random permutation of `0..n` as a 1D `i32` tensor.
     pub fn permutation(&self, n: usize) -> Tensor {
         self.uniform(&[n]).argsort()
     }
 
+    /// Applies inverted dropout with drop probability `rate` in `[0, 1)`.
     pub fn dropout(&self, x: &Tensor, rate: f64) -> Tensor {
         if !(0.0..1.0).contains(&rate) {
             return Tensor::from_error(Error::msg(format!(
@@ -485,6 +517,7 @@ impl Key {
         Tensor::where_select(&keep, &scaled, &zeros)
     }
 
+    /// Samples categorical indices along the last axis of `logits` via Gumbel-max.
     pub fn sample(&self, logits: &Tensor) -> Tensor {
         let shape = logits.shape();
         if shape.is_empty() {
@@ -503,6 +536,7 @@ impl Key {
         }
     }
 
+    /// Extracts `count` contiguous windows of length `size` at random start positions in `data`.
     pub fn random_windows(&self, data: &Tensor, count: usize, size: usize) -> Tensor {
         let n = data.len();
         if size == 0 || size > n {
@@ -600,6 +634,7 @@ fn splitmix64(mut x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Host-side SplitMix64 PRNG used for deterministic parameter initialization.
 #[derive(Debug, Clone)]
 pub struct InitRng {
     state: u64,
@@ -612,10 +647,12 @@ impl Default for InitRng {
 }
 
 impl InitRng {
+    /// Creates a new `InitRng` initialized with `seed`.
     pub fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
+    /// Advances the SplitMix64 generator and returns the next `u64`.
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
         let mut z = self.state;
@@ -624,16 +661,19 @@ impl InitRng {
         z ^ (z >> 31)
     }
 
+    /// Returns a uniform `f64` in `[0, 1)`.
     pub fn next_f64(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 
+    /// Returns a standard normal `N(0, 1)` `f64` sample.
     pub fn next_normal(&mut self) -> f64 {
         let u1 = self.next_f64().max(1e-12);
         let u2 = self.next_f64();
         (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
     }
 
+    /// Creates an `f32` tensor of `shape` with host-generated uniform values in `[lo, hi)`.
     pub fn uniform(&mut self, shape: &[usize], lo: f32, hi: f32) -> Tensor {
         let n: usize = shape.iter().product();
         let span = (hi - lo) as f64;
@@ -643,6 +683,7 @@ impl InitRng {
         traced_or_concrete_from_f32(data, shape.to_vec())
     }
 
+    /// Creates an `f32` tensor of `shape` with host-generated `N(0, std^2)` entries.
     pub fn normal(&mut self, shape: &[usize], std: f32) -> Tensor {
         let n: usize = shape.iter().product();
         let data: Vec<f32> = (0..n)
@@ -651,39 +692,47 @@ impl InitRng {
         traced_or_concrete_from_f32(data, shape.to_vec())
     }
 
+    /// Glorot (Xavier) uniform `[fan_in, fan_out]` weight matrix.
     pub fn glorot_uniform(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
         let limit = (6.0 / (fan_in + fan_out) as f64).sqrt() as f32;
         self.uniform(&[fan_in, fan_out], -limit, limit)
     }
 
+    /// Glorot (Xavier) normal `[fan_in, fan_out]` weight matrix.
     pub fn glorot_normal(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
         let std = (2.0 / (fan_in + fan_out) as f64).sqrt() as f32;
         self.normal(&[fan_in, fan_out], std)
     }
 
+    /// He (Kaiming) uniform `[fan_in, fan_out]` weight matrix.
     pub fn he_uniform(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
         let limit = (6.0 / fan_in as f64).sqrt() as f32;
         self.uniform(&[fan_in, fan_out], -limit, limit)
     }
 
+    /// He (Kaiming) normal `[fan_in, fan_out]` weight matrix.
     pub fn he_normal(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
         let std = (2.0 / fan_in as f64).sqrt() as f32;
         self.normal(&[fan_in, fan_out], std)
     }
 
+    /// Alias for [`InitRng::he_uniform`].
     pub fn kaiming_uniform(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
         self.he_uniform(fan_in, fan_out)
     }
 
+    /// Alias for [`InitRng::he_normal`].
     pub fn kaiming_normal(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
         self.he_normal(fan_in, fan_out)
     }
 
+    /// LeCun uniform `[fan_in, fan_out]` weight matrix.
     pub fn lecun_uniform(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
         let limit = (3.0 / fan_in as f64).sqrt() as f32;
         self.uniform(&[fan_in, fan_out], -limit, limit)
     }
 
+    /// LeCun normal `[fan_in, fan_out]` weight matrix.
     pub fn lecun_normal(&mut self, fan_in: usize, fan_out: usize) -> Tensor {
         let std = (1.0 / fan_in as f64).sqrt() as f32;
         self.normal(&[fan_in, fan_out], std)

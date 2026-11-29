@@ -1,10 +1,21 @@
 //! A machine learning framework for Rust compiled via XLA/PJRT to CPUs, GPUs (CUDA, ROCm),
 //! and TPUs, with native AMX/SME2 and Metal acceleration on Apple Silicon.
 //!
-//! Jacobi provides an N-dimensional [`Tensor`] type with lazy/traced execution, functional
-//! program transformations ([`jit`], [`grad`], [`value_and_grad`], [`vmap`], [`pmap`],
-//! [`shard_map`]), neural network layers in [`nn`], optimizers in [`optim`], and checkpoint/token
-//! I/O in [`io`].
+//! # Architecture
+//!
+//! - [`tensor`]: Core N-dimensional [`Tensor`] type with lazy/traced execution, linear algebra,
+//!   reductions, and [`einsum`].
+//! - [`transform`]: Composable program transformations including [`jit`], [`grad`],
+//!   [`value_and_grad`], [`vmap`], [`pmap`], [`shard_map`], [`scan`], and [`efficient_grad`].
+//! - [`nn`]: Neural network layers, RoPE/KV-cache attention, FlashAttention, Mixture-of-Experts,
+//!   quantized linear ops, and domain modules ([`nn::audio`], [`nn::diffusion`], [`nn::rl`]).
+//! - [`optim`]: Stateful optimizers ([`optim::AdamW`], [`optim::Muon`], [`optim::Sgd`], etc.),
+//!   gradient clipping, EMA, and learning-rate schedules.
+//! - [`runtime`]: Backend selection, [`Engine`] lifecycle, device/memory queries, and data loading.
+//! - [`io`]: Safetensors checkpoints, DLPack zero-copy interop, memory-mapped files, and tokenizers.
+//! - [`utils`]: [`Module`] pytree traversal, PRNG utilities, XLA FFI registration, and Hub downloads.
+//!
+//! Import [`prelude`] for quick access to the most frequently used items.
 
 extern crate self as jacobi;
 
@@ -105,7 +116,9 @@ pub mod prelude {
         moe_swiglu_dispatch, moe_swiglu_dispatch_all_to_all,
         moe_swiglu_dispatch_all_to_all_fused_tn, moe_swiglu_dispatch_local,
     };
-    pub use crate::optim::{self, Adam, AdamW, EfficientAdamW, Ema, Muon, RMSprop, Sgd};
+    pub use crate::optim::{
+        self, Adam, AdamW, EfficientAdamW, Ema, Fp8UpdateMode, Muon, RMSprop, Sgd, stochastic_round,
+    };
     pub use crate::rng::{
         bernoulli, kaiming_normal, kaiming_uniform, manual_seed, rand, rand_uniform, randint,
         randn, randperm, sample_top_k, sample_top_p, set_seed, truncated_normal,

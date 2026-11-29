@@ -133,12 +133,15 @@ impl Api {
         }
     }
 
+    // SAFETY: Caller must ensure `self` was constructed via `Api::load` with a valid static vtable.
     #[inline]
     pub(super) unsafe fn raw(&self) -> &PJRT_Api {
         // SAFETY: `self.ptr` was verified non-null in `Api::load` and points to a static `PJRT_Api`.
         unsafe { &*self.ptr }
     }
 
+    // SAFETY: `err` must be null or an owned `PJRT_Error` returned by this plugin; it is consumed
+    // and destroyed before returning.
     pub(super) unsafe fn check_err(&self, err: *mut PJRT_Error) -> Result<()> {
         if err.is_null() {
             return Ok(());
@@ -180,6 +183,8 @@ impl Api {
         Err(Error::msg(msg))
     }
 
+    // SAFETY: `event` must be null or an owned `PJRT_Event` returned by this plugin; it is awaited
+    // and destroyed before returning.
     pub(super) unsafe fn await_event(&self, event: *mut PJRT_Event) -> Result<()> {
         if event.is_null() {
             return Ok(());

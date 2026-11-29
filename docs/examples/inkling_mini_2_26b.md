@@ -5,11 +5,11 @@ Full source in [`examples/inkling_mini_2_26b.rs`](https://github.com/HenryNdubua
 ## What This Shows
 
 - Distributed Expert Parallelism (`EP=8`) across 8x H200 GPUs using `Mesh::new(&["ep"], &[ep_size])` and `shard_map`
+- Live next-token cross-entropy training on Hugging Face [`PleIAs/SYNTH`](https://huggingface.co/datasets/PleIAs/SYNTH) via `hub::load_dataset` (or `--tokens-file` for up to 1B+ pre-tokenized tokens)
 - Token-sharded FP8 `all_to_all_axis` routing across 128 fine-grained experts (16 local experts per GPU, top-8 routing) via `nn::moe_swiglu_dispatch_all_to_all_fused_tn`
 - Looped-core weight-sharing Transformer (`24` physical layers executing `48` logical visits across 3 core passes with low-rank pass gates)
 - Causal depthwise short convolution, L2-clipped `RoPE` QK heads, gamma-free V RMSNorm, and cuDNN FlashAttention-3 (`D=128`, `24/8` GQA)
-- Replicated dense parameter gradient synchronization with `psum_axis(&grad, "ep")` and sharded expert gradients with zero cross-GPU expert AllReduce
-- Selective checkpointing across logical visits (`JACOBI_CKPT_LAYERS`) and tunable MoE capacity factor (`JACOBI_MOE_CF`)
+- Batched distributed Rollout (`--rollout`) with SageAttention, sliding-window ring-buffer KV caching (`window=512`), and FP8 KV storage
 
 ## Expert Parallel Mesh and Routing
 
@@ -45,11 +45,12 @@ let adamw_step = shard_map(
     vec![PartitionSpec::replicated()],
     vec![PartitionSpec::replicated()],
     move |(mut shard, mut opt, ids): (InklingShard, AdamW<InklingShard>, Tensor)| {
-        let (loss, mut grads) = value_and_grad(
-            |p: InklingShard| p.forward_loss(&cfg_t, ep_size, &ids, true),
+        let (mut loss, grads) = value_and_grad(
+            |p: InklingShard| p.forward_loss(&cfg_t, ep_size, &ids) * (1.0 / ep_size as f64),
             &shard,
         );
-        grads = sync_replicated_inkling_grads(grads, ep_size);
+        loss = psum_axis(&loss, "ep");
+        let grads = sync_replicated_inkling_grads(grads, ep_size);
         opt.step(&mut shard, &grads);
         (shard, opt, loss)
     },
@@ -62,24 +63,22 @@ let adamw_step = shard_map(
 # Local 4-device CPU smoke test (6 physical layers / 10 visits, 16 experts, FP8 + AdamW)
 JACOBI_BACKEND=cpu cargo run --release --example inkling_mini_2_26b -- --small --fp8 --adamw
 
-# Full 25.85B FP8 training on 8x H200 (global batch 192, 4K context, full AdamW)
+# Full 25.85B FP8 training on 8x H200 (global batch 192, 4K context, PleIAs/SYNTH cross-entropy)
 JACOBI_MOE_CF=1.00 JACOBI_CKPT_LAYERS=42 JACOBI_LM_CHUNK=8192 \
-  cargo run --release --example inkling_mini_2_26b -- --fp8 --skip-fwd --adamw --batch 24 --seq 4096
+  cargo run --release --example inkling_mini_2_26b -- --fp8 --skip-fwd --adamw --fp8-mode sr --batch 24 --seq 4096 --runs 15 --lr 3e-4 --warmup 3
 
-# Low-HBM full checkpointing (70 GB/GPU peak at cf=1.00, 73.6 GB/GPU at cf=1.25)
-JACOBI_MOE_CF=1.25 JACOBI_CKPT_LAYERS=48 JACOBI_LM_CHUNK=8192 \
-  cargo run --release --example inkling_mini_2_26b -- --fp8 --skip-fwd --adamw --batch 24 --seq 4096
-
-# Low-rank EfficientAdamW (cuts optimizer state from 10.79 GB/GPU to 0.32 GB/GPU)
-JACOBI_MOE_CF=1.00 JACOBI_CKPT_LAYERS=48 JACOBI_LM_CHUNK=8192 \
-  cargo run --release --example inkling_mini_2_26b -- --fp8 --skip-fwd --efficient-train --rank 32 --batch 24 --seq 4096
+# Batched distributed Rollout across 8x H200 (2,048 global sequences x 256 rollout tokens)
+JACOBI_MOE_CF=1.00 cargo run --release --example inkling_mini_2_26b -- \
+  --fp8 --skip-fwd --rollout --batch 256 --prompt-len 128 --rollout-len 256 --window 512 --runs 5
 ```
 
-## Verified 8x H200 141GB Results (4K Context, FP8, `EP=8`)
+## 8x H200 141GB Benchmark Results (4K Context, FP8, `EP=8`, `PleIAs/SYNTH`)
 
-| Mode | Global Batch | Capacity Factor / Ckpt | Peak HBM (Per GPU / Cluster) | Throughput | BF16 MFU (Causal / PaLM) |
-| --- | --- | --- | --- | --- | --- |
-| Forward | 192 | 1.25 / N/A | 26.25 GB / 210.00 GB | 319,290.8 tok/s | N/A |
-| Train (Full AdamW) | 192 | 1.00 / 42 of 48 | 125.48 GB / 1,003.84 GB | 100,217.3 tok/s | 38.4% / 43.0% |
-| Train (Full AdamW) | 192 | 1.00 / 48 of 48 | 70.00 GB / 560.00 GB | 98,432.5 tok/s | 37.7% / 42.3% |
-| Train (Full AdamW) | 192 | 1.25 / 48 of 48 | 73.62 GB / 588.96 GB | 87,023.7 tok/s | 33.4% / 37.4% |
+Measured on random-weight architecture replicas (no HuggingFace weight-parity check). Cluster Peak HBM is reported as `device-0 peak HBM x 8`.
+
+| Mode | Global Batch | Capacity Factor / Ckpt | Peak HBM (Per GPU / Cluster) | Throughput | 15-Step CE Loss | Est. Cost / 1T |
+| --- | --- | --- | --- | --- | --- | --- |
+| Forward (4k) | 192 | 1.00 / N/A | 26.25 GB / 210.00 GB | 356,043.9 tok/s | N/A | N/A |
+| Train (Full AdamW, SR, 4k) | 192 | 1.00 / 42 of 48 | 126.93 GB / 1,015.44 GB | 105,419.8 tok/s | 12.66 -> 8.32 | $73.8k |
+| Train (rank-32 EfficientAdamW, SR, 4k) | 192 | 1.00 / 42 of 48 | 122.89 GB / 983.12 GB | 102,142.6 tok/s | 12.66 -> 10.92 | $76.1k |
+| Rollout (Sage + SW-512, 128->256) | 2,048 | 1.00 / N/A | 20.99 GB / 167.92 GB | 60,159.7 tok/s | N/A | N/A |

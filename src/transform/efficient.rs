@@ -1,3 +1,8 @@
+//! Memory-efficient low-rank gradient factorization ([`EfficientGrad`], [`FactoredTensor`]).
+//!
+//! Projects 2D+ parameter gradients into a low-rank orthonormal subspace via randomized/warm-started
+//! power iteration, dramatically shrinking gradient and optimizer-state memory.
+
 use std::marker::PhantomData;
 
 use jacobi_macros::module;
@@ -8,16 +13,21 @@ use crate::ir::trace::is_tracing;
 use crate::module::{Module, leaves, unflatten};
 use crate::tensor::Tensor;
 
+/// Configuration controlling low-rank gradient factorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EfficientGradConfig {
+    /// Target low-rank projection dimension `r`.
     pub rank: usize,
 
+    /// Number of subspace power iterations per factorization step (default `1`).
     pub power_iters: usize,
 
+    /// Minimum trailing matrix side length required before a leaf is factorized.
     pub min_dim: usize,
 }
 
 impl EfficientGradConfig {
+    /// Creates a config with target `rank`, `power_iters = 1`, and `min_dim = 2 * rank`.
     pub fn new(rank: usize) -> Self {
         Self {
             rank,
@@ -26,28 +36,35 @@ impl EfficientGradConfig {
         }
     }
 
+    /// Sets the number of power iterations used to refine the projection basis.
     pub fn power_iters(mut self, iters: usize) -> Self {
         self.power_iters = iters;
         self
     }
 
+    /// Sets the minimum matrix dimension threshold for low-rank factorization.
     pub fn min_dim(mut self, min_dim: usize) -> Self {
         self.min_dim = min_dim;
         self
     }
 }
 
+/// Either a dense gradient tensor (`right == None`) or a low-rank product `left @ right`.
 #[module]
 #[derive(Debug, Clone)]
 pub struct FactoredTensor {
+    /// Dense tensor when unfactored, or left factor `[..., M, r]` when factored.
     pub left: Tensor,
 
+    /// Optional right factor `[..., r, N]` when stored in low-rank form.
     pub right: Option<Tensor>,
 
+    /// Indicates whether the orthonormal basis sits in `right` (`true`) or `left` (`false`).
     pub basis_on_right: bool,
 }
 
 impl FactoredTensor {
+    /// Wraps a full-rank dense tensor without factorization.
     pub fn dense(t: Tensor) -> Self {
         Self {
             left: t,
@@ -56,10 +73,12 @@ impl FactoredTensor {
         }
     }
 
+    /// Returns `true` if this tensor is stored as a low-rank pair `(left, right)`.
     pub fn is_low_rank(&self) -> bool {
         self.right.is_some()
     }
 
+    /// Returns the logical dense shape represented by this tensor.
     pub fn shape(&self) -> Vec<usize> {
         match &self.right {
             None => self.left.shape(),
@@ -72,10 +91,12 @@ impl FactoredTensor {
         }
     }
 
+    /// Returns the factorization rank `r`, or `None` if stored densely.
     pub fn rank(&self) -> Option<usize> {
         self.right.as_ref().map(|r| r.shape()[r.ndim() - 2])
     }
 
+    /// Materializes the dense tensor (`left @ right` when factored).
     pub fn to_dense(&self) -> Tensor {
         match &self.right {
             None => self.left.clone(),
@@ -83,6 +104,7 @@ impl FactoredTensor {
         }
     }
 
+    /// Returns the current storage footprint in bytes.
     pub fn byte_size(&self) -> usize {
         let l = self.left.numel() * self.left.dtype().byte_size();
         let r = self
@@ -92,11 +114,13 @@ impl FactoredTensor {
         l + r
     }
 
+    /// Returns the byte size of the equivalent unfactored dense tensor.
     pub fn dense_byte_size(&self) -> usize {
         let numel: usize = self.shape().iter().product::<usize>().max(1);
         numel * self.left.dtype().byte_size()
     }
 
+    /// Scales the represented tensor by `factor` without materializing the dense product.
     pub fn scale(&self, factor: f64) -> Self {
         match &self.right {
             None => Self::dense(&self.left * factor),
@@ -119,15 +143,19 @@ impl FactoredTensor {
     }
 }
 
+/// Low-rank factored gradients corresponding leaf-for-leaf to a [`Module`] `M`.
 #[module]
 #[derive(Debug, Clone)]
 pub struct EfficientGrad<M> {
+    /// Factored or dense gradient leaves matching `M`'s traversal order.
     pub leaves: Vec<FactoredTensor>,
+    /// Configured target factorization rank.
     pub rank: usize,
     _marker: PhantomData<M>,
 }
 
 impl<M: Module> EfficientGrad<M> {
+    /// Constructs an `EfficientGrad` from precomputed factored `leaves` and target `rank`.
     pub fn from_leaves(leaves: Vec<FactoredTensor>, rank: usize) -> Self {
         Self {
             leaves,
@@ -136,15 +164,18 @@ impl<M: Module> EfficientGrad<M> {
         }
     }
 
+    /// Expands all leaves to dense tensors and unflattens them into `M`'s structure.
     pub fn to_dense(&self, template: &M) -> M {
         let dense: Vec<Tensor> = self.leaves.iter().map(FactoredTensor::to_dense).collect();
         unflatten(template, &dense).expect("efficient_grad template structure match")
     }
 
+    /// Returns total factored storage size in bytes across all leaves.
     pub fn memory_bytes(&self) -> usize {
         self.leaves.iter().map(FactoredTensor::byte_size).sum()
     }
 
+    /// Returns the equivalent unfactored dense gradient size in bytes.
     pub fn dense_memory_bytes(&self) -> usize {
         self.leaves
             .iter()
@@ -152,11 +183,13 @@ impl<M: Module> EfficientGrad<M> {
             .sum()
     }
 
+    /// Returns `dense_memory_bytes / memory_bytes`.
     pub fn compression_ratio(&self) -> f64 {
         let eff = self.memory_bytes().max(1) as f64;
         self.dense_memory_bytes() as f64 / eff
     }
 
+    /// Scales every factored leaf by `factor`.
     pub fn scale(&self, factor: f64) -> Self {
         Self {
             leaves: self.leaves.iter().map(|l| l.scale(factor)).collect(),
@@ -165,6 +198,8 @@ impl<M: Module> EfficientGrad<M> {
         }
     }
 
+    /// Accumulates `other` into `self` by projecting `other` onto `self`'s orthonormal basis
+    /// (for low-rank gradient accumulation without expanding to dense).
     pub fn add_in_subspace(&self, other: &Self) -> Self {
         let leaves = self
             .leaves
@@ -515,6 +550,7 @@ pub(crate) fn factorize_grad_tensor_axes(
     }
 }
 
+/// Evaluates `f(params)` and returns `(loss, factored_grads)` using rank-`rank` factorization.
 pub fn value_and_efficient_grad<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -523,6 +559,7 @@ pub fn value_and_efficient_grad<P: Module>(
     value_and_efficient_grad_with(f, params, EfficientGradConfig::new(rank))
 }
 
+/// Computes only the rank-`rank` factored gradients of `f` at `params`.
 pub fn efficient_grad<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -531,6 +568,7 @@ pub fn efficient_grad<P: Module>(
     value_and_efficient_grad(f, params, rank).1
 }
 
+/// Evaluates `f(params)` and returns `(loss, factored_grads)` configured by `cfg`.
 pub fn value_and_efficient_grad_with<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -564,6 +602,7 @@ pub fn value_and_efficient_grad_with<P: Module>(
     }
 }
 
+/// Computes only the factored gradients of `f` at `params` configured by `cfg`.
 pub fn efficient_grad_with<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,
@@ -572,6 +611,7 @@ pub fn efficient_grad_with<P: Module>(
     value_and_efficient_grad_with(f, params, cfg).1
 }
 
+/// Evaluates `f(params)` and factorizes gradients warm-started from previous orthonormal `bases`.
 pub fn value_and_efficient_grad_warm<P: Module>(
     f: impl Fn(P) -> Tensor,
     params: &P,

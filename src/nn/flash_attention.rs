@@ -1,5 +1,9 @@
+//! Scaled dot-product attention, causal/KV-cache masks, cuDNN fused FMHA, and FlashAttention.
+
+use crate::ir::graph::Dtype;
 use crate::tensor::Tensor;
 
+/// Computes standard scaled dot-product attention `softmax((q @ k^T) / sqrt(d) + mask) @ v`.
 pub fn scaled_dot_product_attention(
     q: &Tensor,
     k: &Tensor,
@@ -35,12 +39,15 @@ pub fn scaled_dot_product_attention(
     }
 }
 
+/// Builds a lower-triangular additive causal mask `[seq_len, seq_len]` (`0.0` allowed, `-1e9` masked).
 pub fn causal_mask(seq_len: usize) -> Tensor {
     let rows = Tensor::arange(0.0, seq_len as f64, 1.0).reshape(&[seq_len, 1]);
     let cols = Tensor::arange(0.0, seq_len as f64, 1.0).reshape(&[1, seq_len]);
     rows.ge(&cols).where_scalars(0.0, -1e9)
 }
 
+/// Builds an additive causal mask `[1, 1, step_len, max_seq_len]` for decoding `step_len` tokens
+/// starting at dynamic scalar position `pos`.
 pub fn kv_cache_mask(max_seq_len: usize, step_len: usize, pos: &Tensor) -> Tensor {
     let q_pos =
         Tensor::arange(0.0, step_len as f64, 1.0).reshape(&[1, 1, step_len, 1]) + &pos.to_f32();
@@ -48,6 +55,189 @@ pub fn kv_cache_mask(max_seq_len: usize, step_len: usize, pos: &Tensor) -> Tenso
     k_pos.le(&q_pos).where_scalars(0.0, -1e9)
 }
 
+/// Builds an additive sliding-window KV-cache mask (`0.0` valid, `-1e9` masked) restricting each
+/// query at `q_pos` to attend only to `[q_pos - window + 1, q_pos]`.
+///
+/// When `max_seq_len <= window` (ring-buffer mode), valid slots before the first wrap are
+/// `slot <= q_pos`; once `q_pos >= window - 1`, all `max_seq_len` ring-buffer slots are active.
+pub fn kv_cache_sliding_window_mask(
+    max_seq_len: usize,
+    step_len: usize,
+    pos: &Tensor,
+    window: usize,
+) -> Tensor {
+    let q_pos =
+        Tensor::arange(0.0, step_len as f64, 1.0).reshape(&[1, 1, step_len, 1]) + &pos.to_f32();
+    let k_pos = Tensor::arange(0.0, max_seq_len as f64, 1.0).reshape(&[1, 1, 1, max_seq_len]);
+    if max_seq_len <= window {
+        return k_pos.le(&q_pos).where_scalars(0.0, -1e9);
+    }
+    let min_k = &q_pos - (window.saturating_sub(1) as f64);
+    let valid = k_pos.le(&q_pos).logical_and(&k_pos.ge(&min_k));
+    valid.where_scalars(0.0, -1e9)
+}
+
+/// SageAttention with per-head K-smoothing, GQA/MQA head collapse, and native FP8 `Q @ K^T` on CUDA/TPU.
+///
+/// Supports MHA, GQA, MQA, asymmetric head widths (`D_qk != D_v`, e.g. MLA), and pre-quantized
+/// `F8E4M3FN` KV caches (`k.dtype() == Dtype::F8E4M3FN`) for 2x lower KV memory bandwidth during
+/// batched rollouts and decoding.
+pub fn sage_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: Option<f64>,
+) -> Tensor {
+    let qs = q.shape();
+    let ks = k.shape();
+    let vs = v.shape();
+    if qs.len() != 4 || ks.len() != 4 || vs.len() != 4 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "sage_attention expects 4D [B, H, S, D], got q={:?} k={:?} v={:?}",
+            qs, ks, vs
+        )));
+    }
+    let (b, h_q, t_q, d_qk) = (qs[0], qs[1], qs[2], qs[3]);
+    let (h_kv, _s_kv, d_v) = (ks[1], ks[2], vs[3]);
+    if h_kv == 0 || h_q % h_kv != 0 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "sage_attention: h_q={} must be divisible by h_kv={}",
+            h_q, h_kv
+        )));
+    }
+    let n_rep = h_q / h_kv;
+    let sc = scale.unwrap_or_else(|| 1.0 / (d_qk as f64).sqrt());
+    let out_dt = if q.dtype().is_fp8_or_fp4() {
+        Dtype::BF16
+    } else {
+        q.dtype()
+    };
+    let use_fp8_dot = q
+        .engine()
+        .or_else(|| crate::runtime::default_engine().ok())
+        .map(|e| matches!(e.backend_name(), "cuda" | "tpu"))
+        .unwrap_or(false);
+
+    let v_comp = if v.dtype() != out_dt {
+        v.to_dtype(out_dt)
+    } else {
+        v.clone()
+    };
+
+    if t_q == 1 {
+        let q_g = q.reshape(&[b, h_kv, n_rep, d_qk]);
+        let mut scores = if use_fp8_dot {
+            let q32 = q_g.to_f32();
+            let q_max = q32.abs().max_axis(3).unsqueeze(3).max_scalar(1e-6);
+            let s_q = &q_max * (1.0 / 448.0);
+            let q_fp8 = (&q32 / &s_q).clamp(-448.0, 448.0).cast(Dtype::F8E4M3FN);
+
+            let (k_fp8, s_k) = if k.dtype() == Dtype::F8E4M3FN {
+                (k.clone(), Tensor::scalar(1.0))
+            } else {
+                let k32 = k.to_f32();
+                let k_smooth = &k32 - k32.mean_axis(2).unsqueeze(2);
+                let k_max = k_smooth
+                    .abs()
+                    .max_axis(3)
+                    .max_axis(2)
+                    .reshape(&[b, h_kv, 1, 1])
+                    .max_scalar(1e-6);
+                let sk = &k_max * (1.0 / 448.0);
+                let kq = (&k_smooth / &sk).clamp(-448.0, 448.0).cast(Dtype::F8E4M3FN);
+                (kq, sk)
+            };
+            let raw = crate::tensor::einsum_in("bhgd,bhsd->bhgs", &[&q_fp8, &k_fp8], Dtype::F32);
+            raw * (s_q * s_k * sc)
+        } else {
+            let k_comp = if k.dtype() != out_dt {
+                k.to_dtype(out_dt)
+            } else {
+                k.clone()
+            };
+            let k_smooth = &k_comp - k_comp.mean_axis(2).unsqueeze(2);
+            crate::tensor::einsum_in(
+                "bhgd,bhsd->bhgs",
+                &[&q_g.to_dtype(out_dt), &k_smooth],
+                Dtype::F32,
+            ) * sc
+        };
+
+        if let Some(m) = mask {
+            let m_adj = if m.ndim() == 4 {
+                let ms = m.shape();
+                m.reshape(&[ms[0], ms[1], 1, ms[3]])
+            } else {
+                m.clone()
+            };
+            scores = scores + m_adj.to_f32();
+        }
+        let probs = scores.softmax().to_dtype(out_dt);
+        let out = crate::tensor::einsum_in("bhgs,bhsd->bhgd", &[&probs, &v_comp], out_dt);
+        return out.reshape(&[b, h_q, 1, d_v]);
+    }
+
+    let q5 = q.reshape(&[b, h_kv, n_rep, t_q, d_qk]);
+    let mut scores = if use_fp8_dot {
+        let q32 = q5.to_f32();
+        let q_max = q32.abs().max_axis(4).unsqueeze(4).max_scalar(1e-6);
+        let s_q = &q_max * (1.0 / 448.0);
+        let q_fp8 = (&q32 / &s_q).clamp(-448.0, 448.0).cast(Dtype::F8E4M3FN);
+
+        let (k_fp8, s_k) = if k.dtype() == Dtype::F8E4M3FN {
+            (k.clone(), Tensor::scalar(1.0))
+        } else {
+            let k32 = k.to_f32();
+            let k_smooth = &k32 - k32.mean_axis(2).unsqueeze(2);
+            let k_max = k_smooth
+                .abs()
+                .max_axis(3)
+                .max_axis(2)
+                .reshape(&[b, h_kv, 1, 1, 1])
+                .max_scalar(1e-6);
+            let sk = &k_max * (1.0 / 448.0);
+            let kq = (&k_smooth / &sk.reshape(&[b, h_kv, 1, 1]))
+                .clamp(-448.0, 448.0)
+                .cast(Dtype::F8E4M3FN);
+            (kq, sk)
+        };
+        let raw = crate::tensor::einsum_in("bhgqd,bhsd->bhgqs", &[&q_fp8, &k_fp8], Dtype::F32);
+        raw * (s_q * s_k * sc)
+    } else {
+        let k_comp = if k.dtype() != out_dt {
+            k.to_dtype(out_dt)
+        } else {
+            k.clone()
+        };
+        let k_smooth = &k_comp - k_comp.mean_axis(2).unsqueeze(2);
+        crate::tensor::einsum_in(
+            "bhgqd,bhsd->bhgqs",
+            &[&q5.to_dtype(out_dt), &k_smooth],
+            Dtype::F32,
+        ) * sc
+    };
+
+    if let Some(m) = mask {
+        let m_adj = if m.ndim() == 4 {
+            let ms = m.shape();
+            if ms[1] == h_q {
+                m.reshape(&[ms[0], h_kv, n_rep, ms[2], ms[3]])
+            } else {
+                m.unsqueeze(2)
+            }
+        } else {
+            m.clone()
+        };
+        scores = scores + m_adj.to_f32();
+    }
+    let probs = scores.softmax().to_dtype(out_dt);
+    let out5 = crate::tensor::einsum_in("bhgqs,bhsd->bhgqd", &[&probs, &v_comp], out_dt);
+    out5.reshape(&[b, h_q, t_q, d_v])
+}
+
+/// Invokes XLA's cuDNN fused FlashAttention custom call (`__cudnn$fmhaSoftmax`) with custom VJP
+/// over 4D `[B, H, S, D]` tensors.
 pub fn cudnn_fmha_custom_call(
     q: &Tensor,
     k: &Tensor,

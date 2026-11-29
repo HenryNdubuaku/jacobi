@@ -10,6 +10,7 @@ mod imp {
     const CBLAS_TRANS: c_int = 112;
     const QOS_CLASS_USER_INTERACTIVE: c_long = 0x21;
 
+    // SAFETY: Links Apple Accelerate's CBLAS `cblas_sgemm` (`$NEWLAPACK` ABI) on macOS arm64.
     #[link(name = "Accelerate", kind = "framework")]
     unsafe extern "C" {
         #[link_name = "cblas_sgemm$NEWLAPACK"]
@@ -31,6 +32,7 @@ mod imp {
         );
     }
 
+    // SAFETY: Standard libdispatch C entry points present in macOS libSystem.
     unsafe extern "C" {
         fn dispatch_get_global_queue(identifier: c_long, flags: usize) -> *mut c_void;
         fn dispatch_apply_f(
@@ -57,6 +59,8 @@ mod imp {
         chunks: usize,
     }
 
+    // SAFETY: Called by `dispatch_apply_f` or `run_sgemm` with `ctx` pointing to a live `GemmTask`
+    // and `idx < chunks`, each worker operating on a disjoint output slice.
     unsafe extern "C" fn gemm_worker(ctx: *mut c_void, idx: usize) {
         // SAFETY: `ctx` points to a live `GemmTask` stack-allocated in `run_sgemm` while
         // `dispatch_apply_f` synchronously joins all workers; each `idx < t.chunks` writes to
@@ -137,6 +141,7 @@ mod imp {
         }
     }
 
+    // SAFETY: Links the crate-compiled Apple SME2 SGEMM helper object built when `jacobi_apple_sme2` is enabled.
     #[cfg(jacobi_apple_sme2)]
     unsafe extern "C" {
         fn jacobi_sme2_sgemm(
@@ -154,6 +159,7 @@ mod imp {
         ) -> c_int;
     }
 
+    // SAFETY: Caller must pass a valid XLA FFI call frame for a 2D f32 GEMM (`a`, `b` -> `c`).
     unsafe fn run_sgemm(frame: *mut XlaFfiCallFrame, trans_a: bool, trans_b: bool) -> *mut c_void {
         // SAFETY: XLA invokes this registered FFI handler with a valid `XlaFfiCallFrame` containing
         // two 2D f32 input buffers (`a`, `b`) and one 2D f32 output buffer (`c`) with matching GEMM
@@ -233,18 +239,22 @@ mod imp {
         }
     }
 
+    // SAFETY: Registered XLA FFI Host handler; XLA passes a valid `XlaFfiCallFrame`.
     unsafe extern "C" fn sgemm_nn(frame: *mut XlaFfiCallFrame) -> *mut c_void {
         // SAFETY: XLA passes a valid `XlaFfiCallFrame` conforming to the registered handler signature.
         unsafe { run_sgemm(frame, false, false) }
     }
+    // SAFETY: Registered XLA FFI Host handler; XLA passes a valid `XlaFfiCallFrame`.
     unsafe extern "C" fn sgemm_nt(frame: *mut XlaFfiCallFrame) -> *mut c_void {
         // SAFETY: XLA passes a valid `XlaFfiCallFrame` conforming to the registered handler signature.
         unsafe { run_sgemm(frame, false, true) }
     }
+    // SAFETY: Registered XLA FFI Host handler; XLA passes a valid `XlaFfiCallFrame`.
     unsafe extern "C" fn sgemm_tn(frame: *mut XlaFfiCallFrame) -> *mut c_void {
         // SAFETY: XLA passes a valid `XlaFfiCallFrame` conforming to the registered handler signature.
         unsafe { run_sgemm(frame, true, false) }
     }
+    // SAFETY: Registered XLA FFI Host handler; XLA passes a valid `XlaFfiCallFrame`.
     unsafe extern "C" fn sgemm_tt(frame: *mut XlaFfiCallFrame) -> *mut c_void {
         // SAFETY: XLA passes a valid `XlaFfiCallFrame` conforming to the registered handler signature.
         unsafe { run_sgemm(frame, true, true) }

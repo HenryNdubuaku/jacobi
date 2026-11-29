@@ -17,8 +17,8 @@ Always start files with `use jacobi::prelude::*;`.
 
 `jacobi::prelude` exports:
 `Error`, `Result`, `Dtype`, `Precision`, `with_autocast`, `with_precision`, `set_default_precision`, `sync`, `debug_print`, `set_debug_nans`, `debug_nans_enabled`, `with_debug_nans`, `with_debug_print_capture`, `Module`, `#[module]`, `Unravel`, `ravel_module`, `Tensor`, `einsum`, `einsum_in`, `SentencePiece`, `WeightLoader`, `HfExporter`, `DlPackCapsule`, `to_dlpack`, `from_dlpack`, `custom_call`, `ffi_call`, `ffi_call_one`, `ffi_call_with_vjp`, `register_ffi_handler`,
-`nn` (`Linear`, `LoraLinear`, `Sequential`, `Layer`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`, `BatchNorm2d`, `BatchNormStats`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `RoPE`, `MultiheadAttention`, `KvCache`, `MoeDispatchConfig`, `moe_swiglu_dispatch`, `moe_swiglu_dispatch_local`, `moe_swiglu_dispatch_all_to_all`, `chunked_lm_head_loss`, `chunked_cross_entropy`),
-`optim` (`Sgd`, `Adam`, `AdamW`, `EfficientAdamW`, `RMSprop`, `Muon`, `Ema`),
+`nn` (`Linear`, `LoraLinear`, `Sequential`, `Layer`, `Conv1d`, `Conv2d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`, `BatchNorm2d`, `BatchNormStats`, `GroupNorm`, `LayerNorm`, `RmsNorm`, `Embedding`, `Dropout`, `RoPE`, `MultiheadAttention`, `KvCache`, `RolloutKvCache`, `MoeDispatchConfig`, `moe_swiglu_dispatch`, `moe_swiglu_dispatch_local`, `moe_swiglu_dispatch_all_to_all`, `moe_swiglu_dispatch_all_to_all_fused_tn`, `chunked_lm_head_loss`, `chunked_cross_entropy`, `chunked_cross_entropy_tn`, `sage_attention`, `kv_cache_sliding_window_mask`, `nn::rl`, `nn::diffusion`, `nn::audio`),
+`optim` (`Sgd`, `Adam`, `AdamW`, `EfficientAdamW`, `RMSprop`, `Muon`, `Ema`, `Fp8UpdateMode`, `stochastic_round`),
 `manual_seed`, `set_seed`, `rand`, `rand_uniform`, `randn`, `randint`, `randperm`, `bernoulli`, `truncated_normal`, `kaiming_normal`, `kaiming_uniform`, `sample_top_k`, `sample_top_p`,
 `Backend`, `DeviceInfo`, `HostTensor`, `MemoryStats`, `Prefetcher`, `Dataset`, `DataLoader`, `use_backend`, `backend_name`, `devices`, `num_devices`, `num_global_devices`, `num_processes`, `process_index`, `init_distributed`, `memory_stats`, `memory_stats_on`, `all_memory_stats`,
 `jit`, `jit_autocast`, `jit_on`, `eval`, `eval_shape`, `TensorSpec`, `JitFn`, `PendingCall`, `checkpoint`, `remat`, `custom_vjp`, `grad`, `value_and_grad`, `efficient_grad`, `efficient_grad_with`, `value_and_efficient_grad`, `value_and_efficient_grad_with`, `value_and_efficient_grad_warm`, `EfficientGrad`, `EfficientGradConfig`, `FactoredTensor`, `jvp`, `jacfwd`, `hvp`, `hessian`, `jacobian`, `vmap`, `for_loop`, `scan`, `while_loop`, `cond`, `switch`,
@@ -95,23 +95,27 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ### Functional `nn` Primitives
 - Activations and norms: `nn::relu`, `nn::gelu`, `nn::gelu_exact`, `nn::silu`, `nn::sigmoid`, `nn::log_sigmoid`, `nn::leaky_relu`, `nn::elu`, `nn::softplus`, `nn::mish`, `nn::swiglu`, `nn::softcap(&x, cap)`, `nn::softmax`, `nn::log_softmax`, `nn::log_softmax_axis`, `nn::layer_norm(&x, &g, &b, eps)`, `nn::rms_norm(&x, &g, eps)`, `nn::dropout`, `nn::sample`, `nn::sample_top_k`, `nn::sample_top_p`
-- Attention: `nn::flash_attention(&q, &k, &v, causal, scale)`, `nn::flash_attention_varlen`, `nn::cudnn_fmha_custom_call`, `nn::scaled_dot_product_attention`, `nn::causal_mask`, `nn::kv_cache_mask`
-- Sparse MoE: `MoeDispatchConfig::default()` (`.capacity_factor`, `.softcap`, `.swiglu_clamp`, `.native_fp8_dot`), `nn::moe_swiglu_dispatch`, `nn::moe_swiglu_dispatch_local`, `nn::moe_swiglu_dispatch_all_to_all` (accepts `[S, H]` or `[B, T, H]`)
-- Large-vocab losses: `nn::chunked_lm_head_loss(&hidden, &lm_head_w, chunk_tokens, loss_fn)`, `nn::chunked_cross_entropy(&hidden, &lm_head_w, &targets, chunk_tokens)`
+- Attention: `nn::flash_attention(&q, &k, &v, causal, scale)`, `nn::flash_attention_masked`, `nn::flash_attention_varlen`, `nn::sage_attention(&q, &k, &v, mask, scale)` (per-head K-smoothing + GQA/MQA collapse + native FP8 `Q @ K^T`), `nn::cudnn_fmha_custom_call`, `nn::scaled_dot_product_attention`, `nn::causal_mask`, `nn::kv_cache_mask`, `nn::kv_cache_sliding_window_mask`
+- RL & Rollout (`nn::rl`): `RolloutKvCache` (`new`, `new_sliding_window`, `new_asymmetric`, `new_asymmetric_sliding_window`, `update_layer`, `repeat_for_group`, `gather_batch`, `reset`), `kv_cache_attention`, `kv_cache_attention_with_options`, `batched_rollout_loop`, `gather_token_log_probs`, `grpo_advantages`, `grpo_loss`, `ppo_clipped_loss`, `gae_advantages`, `dpo_loss`
+- Diffusion & Flow Matching (`nn::diffusion`): `timestep_embedding`, `modulate`, `ada_ln_zero`, `patchify_2d`, `unpatchify_2d`, `rope_2d`, `logit_normal_timesteps`, `flow_matching_interpolate`, `flow_matching_loss`, `NoiseSchedule` (`linear`, `cosine`, `q_sample`, `v_target`)
+- Speech & Audio (`nn::audio`): `hann_window`, `mel_filterbank`, `stft_power`, `log_mel_spectrogram`, `spec_augment`, `CausalConv1d`, `ConformerConvModule`, `ctc_loss`
+- Sparse MoE: `MoeDispatchConfig::default()` (`.capacity_factor`, `.softcap`, `.swiglu_clamp`, `.native_fp8_dot`), `nn::moe_swiglu_dispatch`, `nn::moe_swiglu_dispatch_local`, `nn::moe_swiglu_dispatch_all_to_all`, `nn::moe_swiglu_dispatch_all_to_all_fused_tn` (accepts `[S, H]` or `[B, T, H]`)
+- Large-vocab losses: `nn::chunked_lm_head_loss(&hidden, &lm_head_w, chunk_tokens, loss_fn)`, `nn::chunked_cross_entropy(&hidden, &lm_head_w, &targets, chunk_tokens)`, `nn::chunked_cross_entropy_tn(&hidden, &embed_w, &targets, chunk_tokens, softcap)`
 - Losses: `nn::mse`, `nn::mse_loss`, `nn::l1_loss`, `nn::smooth_l1_loss`, `nn::huber_loss`, `nn::bce_with_logits`, `nn::kl_div`, `nn::cosine_similarity`, `nn::cross_entropy`, `nn::cross_entropy_with_options`
-- Quantized matmuls: `nn::quantized_matmul(&x, &w)` (native FP8/FP4 weights with automatic CUDA/TPU Tensor Cores and CPU/Metal fallback), `nn::fp8_matmul`, `nn::fp8_linear`, `nn::fp4_matmul`, `nn::fp4_linear`
+- Quantized matmuls: `nn::quantized_matmul(&x, &w)`, `nn::quantized_linear(&x, &w_tn)` (native FP8/FP4 weights with automatic CUDA/TPU Tensor Cores and CPU/Metal fallback), `nn::fp8_matmul`, `nn::fp8_linear`, `nn::fp4_matmul`, `nn::fp4_linear`
 
 ### Optimizers (`jacobi::optim`)
-- `Sgd`, `Adam` (`spec_for`, `no_decay_1d`, `weight_decay_filter`), `AdamW` (`spec_for`, `no_decay_1d`, `weight_decay_filter`), `RMSprop`, `Muon`, `Ema`
-- `EfficientAdamW::new(&model, lr, rank)` (`spec_for`, `.weight_decay`, `.update_proj_gap`, `.factorized_v`, `.value_and_grad`, `.value_and_grad_dp`, `.value_and_grad_hybrid`, `.state_bytes`, `.compression_ratio`, `.set_lr`, `.step`)
+- FP8 weight update modes: `Fp8UpdateMode::{MasterF32, MasterBf16, StochasticRounding}`, `optim::stochastic_round(&x_f32, dtype)`
+- `Sgd`, `Adam`, `AdamW`, `RMSprop`, `Muon`, `Ema` (all support `with_fp8_mode`, `spec_for_with_fp8_mode` where applicable, `set_lr`, `set_lr_tensor`)
+- `EfficientAdamW::new(&model, lr, rank)` (`with_fp8_mode`, `spec_for_with_fp8_mode`, `.weight_decay`, `.update_proj_gap`, `.power_iters`, `.scale`, `.value_and_grad`, `.value_and_grad_dp`, `.value_and_grad_hybrid`, `.state_bytes`, `.moment_state_bytes`, `.dense_adamw_bytes_for_mode`, `.compression_ratio`, `.moment_compression_ratio`, `.set_lr`, `.set_lr_tensor`, `.step`)
 - Utilities and schedules: `optim::global_norm`, `optim::clip_grad_norm`, `optim::clip_grad_value`, `optim::linear_warmup`, `optim::step_decay`, `optim::one_cycle`, `optim::cosine_decay`, `optim::warmup_cosine`, `optim::wsd_schedule`
 
 ## 7. Runtime, Hugging Face, I/O, and Environment Variables
 
 - Runtime and multi-node: `use_backend`, `backend_name`, `devices`, `num_devices`, `num_global_devices`, `num_processes`, `process_index`, `init_distributed(addr, num_procs, proc_id)`, `memory_stats`, `memory_stats_on`, `all_memory_stats`, `Engine::with_config`, `Dataset`, `DataLoader`, `Prefetcher`
-- Key env vars: `JACOBI_BACKEND`, `PJRT_PLUGIN_PATH`, `JACOBI_GPU_MEMORY_FRACTION`, `JACOBI_GPU_PREALLOCATE`, `JACOBI_CUDNN_FMHA=0`, `JACOBI_FP8_BWD=0|1`, `JACOBI_FP8_GRAD_ACC=0`, `JACOBI_COORDINATOR_ADDR`, `JACOBI_NUM_PROCESSES`, `JACOBI_PROCESS_ID`, `JACOBI_LOGS=1`, `JACOBI_DEBUG_NANS=1`, `HF_TOKEN`
+- Key env vars: `JACOBI_BACKEND`, `PJRT_PLUGIN_PATH`, `JACOBI_GPU_MEMORY_FRACTION`, `JACOBI_GPU_PREALLOCATE`, `JACOBI_CUDNN_FMHA=0`, `JACOBI_FP8_BWD=0|1`, `JACOBI_FP8_GRAD_ACC=0`, `JACOBI_COORDINATOR_ADDR`, `JACOBI_COORDINATOR_TOKEN` (required on non-loopback binds unless `JACOBI_COORDINATOR_ALLOW_UNAUTHENTICATED=1`), `JACOBI_NUM_PROCESSES`, `JACOBI_PROCESS_ID`, `JACOBI_LOGS=1`, `JACOBI_DEBUG_NANS=1`, `HF_TOKEN`
 - FFI: `register_ffi_handler`, `ffi_call`, `ffi_call_one`, `custom_call`, `custom_call_with_layouts`, `ffi_call_with_vjp`
-- Hugging Face (`hf` feature): `hub::weights`, `hub::weights_revision`, `WeightLoader`, `HfExporter`, `Tokenizer::from_pretrained`, `hub::load_config`, `hub::load_safetensors`, `hub::load_into`, `hub::load_dataset`
+- Hugging Face (`hf` feature): `hub::weights`, `hub::weights_revision`, `WeightLoader`, `HfExporter`, `Tokenizer::from_pretrained`, `hub::load_config`, `hub::load_safetensors`, `hub::load_into`, `hub::load_dataset` (`.rows`, `.column_strings`, `.tokenize_column`, `.collect_tokens`), `hub::load_token_bin`
 - I/O: `io::dlpack`, `io::safetensors`, `io::onnx`, `io::export`, `io::serve`, `io::npy`, `io::image`, `io::audio`, `io::table`, `io::text`, `io::plot`
 
 ## 8. Documentation Links
@@ -129,6 +133,10 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - [Export and Serving](https://henryndubuaku.github.io/jacobi/guide/export/)
 - [Data Formats and Plotting](https://henryndubuaku.github.io/jacobi/guide/io/)
 - [Examples](https://henryndubuaku.github.io/jacobi/examples/)
+- [Diffusion Transformer (Flow Matching) Example](https://henryndubuaku.github.io/jacobi/examples/diffusion/)
+- [Streaming Conformer Speech-to-Speech Example](https://henryndubuaku.github.io/jacobi/examples/speech_to_speech/)
+- [Batched Rollout and GRPO Example](https://henryndubuaku.github.io/jacobi/examples/grpo/)
+- [Actor-Critic PPO with GAE Example](https://henryndubuaku.github.io/jacobi/examples/ppo/)
 - [Gemma-4-E4B (7.4B FP8) Example](https://henryndubuaku.github.io/jacobi/examples/gemma4_e4b/)
 - [Distributed Inkling-2-Mini (26B MoE) Example](https://henryndubuaku.github.io/jacobi/examples/inkling_mini_2_26b/)
 - [Multi-Node DeepSeek-V4-Flash (283B MoE) Example](https://henryndubuaku.github.io/jacobi/examples/deepseek_v4_flash/)

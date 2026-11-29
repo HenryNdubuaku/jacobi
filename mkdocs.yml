@@ -101,6 +101,11 @@ nav:
           - Vision Transformer: examples/vit.md
           - Mini GPT: examples/gpt.md
           - Pretrained Qwen2.5 (HF): examples/qwen.md
+      - RL, Diffusion, and Speech:
+          - Diffusion Transformer (Flow Matching): examples/diffusion.md
+          - Streaming Speech-to-Speech: examples/speech_to_speech.md
+          - Batched Rollout and GRPO: examples/grpo.md
+          - Actor-Critic PPO with GAE: examples/ppo.md
       - Distributed and Scale:
           - Gemma-4-E4B (7.4B FP8): examples/gemma4_e4b.md
           - Distributed Inkling-2-Mini (26B MoE): examples/inkling_mini_2_26b.md

@@ -42,4 +42,4 @@ cargo run --release --example efficient_grad
 JACOBI_BACKEND=cpu cargo run --release --example efficient_grad
 ```
 
-At production scale, `EfficientAdamW` (rank 32) cuts optimizer state by `98.9%` on `Gemma-4-E4B` (`0.18 GB` vs `16.20 GB`), `97.0%` on `Inkling-2-Mini` (`0.32 GB/GPU` vs `10.79 GB/GPU`), and `98.1%` on `DeepSeek-V4-Flash` (`1.59 GB/GPU` vs `82.69 GB/GPU`), enabling 283B multi-node training on 16x H200 where full AdamW exceeds GPU memory even at batch 1.
+At production scale (apples-to-apples under `Fp8UpdateMode::StochasticRounding`), rank-32 `EfficientAdamW` cuts optimizer state by `99.4%` on `Gemma-4-E4B` (`0.18 GB` vs `29.71 GB`), `98.5%` on `Inkling-2-Mini` (`0.26 GB/GPU` vs `17.81 GB/GPU`), and `99.0%` on `DeepSeek-V4-Flash` (`1.59 GB/GPU` vs `160.97 GB/GPU`), enabling 283B multi-node training on 16x H200 where full `AdamW` exceeds GPU memory even at batch 1 and delivering a `2.42x` multi-node RDMA speedup on a 16-layer (`106B`) DeepSeek slice (`140,018` vs `57,865 tok/s`).

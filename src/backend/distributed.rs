@@ -396,11 +396,29 @@ fn resolve_bind_addr(coordinator_addr: &str) -> Result<String> {
     }
 }
 
+fn is_loopback_bind(addr: &str) -> bool {
+    let host = addr
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim().trim_start_matches('[').trim_end_matches(']'))
+        .unwrap_or("");
+    matches!(host, "127.0.0.1" | "::1" | "localhost")
+}
+
 pub(crate) fn spawn_coordinator_server_with_token(
     coordinator_addr: &str,
     auth_token: Option<Vec<u8>>,
 ) -> Result<std::net::SocketAddr> {
     let bind_addr = resolve_bind_addr(coordinator_addr)?;
+    let allow_unauth = std::env::var("JACOBI_COORDINATOR_ALLOW_UNAUTHENTICATED")
+        .ok()
+        .as_deref()
+        == Some("1");
+    if auth_token.is_none() && !is_loopback_bind(&bind_addr) && !allow_unauth {
+        return Err(Error::msg(format!(
+            "refusing to bind unauthenticated distributed coordinator on non-loopback address '{}'; set JACOBI_COORDINATOR_TOKEN (or JACOBI_COORDINATOR_ALLOW_UNAUTHENTICATED=1 on a trusted private network)",
+            bind_addr
+        )));
+    }
     let listener = TcpListener::bind(&bind_addr).map_err(|e| {
         Error::msg(format!(
             "failed to bind distributed coordinator on {}: {} (set JACOBI_COORDINATOR_BIND to override)",
@@ -683,5 +701,14 @@ mod tests {
         let mut status = [0u8; 1];
         raw.read_exact(&mut status).expect("oversized status");
         assert_eq!(status[0], STATUS_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn coordinator_rejects_unauthenticated_non_loopback_bind() {
+        let res = spawn_coordinator_server_with_token("0.0.0.0:0", None);
+        assert!(
+            res.is_err(),
+            "non-loopback coordinator bind without token should fail by default"
+        );
     }
 }

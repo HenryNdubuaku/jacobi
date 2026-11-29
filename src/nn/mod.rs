@@ -1,12 +1,20 @@
+//! Neural network layers, attention kernels, Mixture-of-Experts, losses, and domain modules.
+//!
+//! Layers implement [`crate::Module`] so parameters participate seamlessly in [`crate::jit`],
+//! [`crate::grad`], and [`crate::optim`] updates.
+
 mod attention;
+/// Audio frontends, convolutions, CTC loss, and SpecAugment utilities.
 pub mod audio;
 mod conv;
+/// Diffusion and flow-matching schedules, timestep embeddings, AdaLN-Zero, and 2D patching.
 pub mod diffusion;
 mod flash_attention;
 mod functional;
 mod layers;
 mod moe;
 mod quant;
+/// Reinforcement learning losses (PPO, GRPO, DPO), GAE, and batched KV-cache rollout helpers.
 pub mod rl;
 mod sequential;
 
@@ -22,7 +30,8 @@ pub use diffusion::{
 };
 pub use flash_attention::{
     causal_mask, cudnn_fmha_custom_call, flash_attention, flash_attention_masked,
-    flash_attention_varlen, kv_cache_mask, scaled_dot_product_attention,
+    flash_attention_varlen, kv_cache_mask, kv_cache_sliding_window_mask, sage_attention,
+    scaled_dot_product_attention,
 };
 pub use functional::{
     bce_with_logits, chunked_cross_entropy, chunked_cross_entropy_tn,
@@ -45,6 +54,7 @@ pub use quant::{
 };
 pub use rl::{
     RolloutKvCache, batched_rollout_loop, dpo_loss, gae_advantages, gather_token_log_probs,
-    grpo_advantages, grpo_loss, kv_cache_attention, ppo_clipped_loss,
+    grpo_advantages, grpo_loss, kv_cache_attention, kv_cache_attention_with_options,
+    ppo_clipped_loss,
 };
 pub use sequential::{Layer, Sequential};
