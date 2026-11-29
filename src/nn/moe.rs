@@ -103,6 +103,83 @@ fn shape_gate_up(gate: Tensor, up: Tensor, cfg: MoeDispatchConfig) -> (Tensor, T
     (g, u)
 }
 
+fn fused_shaped_swiglu_gu(
+    gu: &Tensor,
+    inter: usize,
+    cfg: MoeDispatchConfig,
+    out_dt: Dtype,
+) -> Tensor {
+    let orig_dt = gu.dtype();
+    let two_inter = 2 * inter;
+    let cast_fp8 = out_dt.is_fp8_or_fp4();
+    let out_lim = if cast_fp8 { out_dt.max_finite() } else { 0.0 };
+    custom_vjp(
+        gu,
+        move |gu_in| {
+            let gf0 = gu_in.slice_axis(2, 0, inter).to_f32();
+            let uf0 = gu_in.slice_axis(2, inter, two_inter).to_f32();
+            let g = if let Some(cap) = cfg.gate_softcap {
+                (&gf0 / cap).tanh() * cap
+            } else if let Some(lim) = cfg.swiglu_clamp {
+                gf0.clamp(-lim, lim)
+            } else {
+                gf0
+            };
+            let u = if let Some(cap) = cfg.up_softcap {
+                (&uf0 / cap).tanh() * cap
+            } else if let Some(lim) = cfg.swiglu_clamp {
+                uf0.clamp(-lim, lim)
+            } else {
+                uf0
+            };
+            let act_f = &g * &g.sigmoid() * &u;
+            let out = if cast_fp8 {
+                act_f.clamp(-out_lim, out_lim).cast(out_dt)
+            } else {
+                act_f.cast(orig_dt)
+            };
+            (out, gu_in)
+        },
+        move |gu_saved, dout| {
+            let df = dout.to_f32();
+            let gf0 = gu_saved.slice_axis(2, 0, inter).to_f32();
+            let uf0 = gu_saved.slice_axis(2, inter, two_inter).to_f32();
+            let (g, dg_scale) = if let Some(cap) = cfg.gate_softcap {
+                let tg = (&gf0 / cap).tanh();
+                let sc = 1.0 - &tg * &tg;
+                (&tg * cap, Some(sc))
+            } else if let Some(lim) = cfg.swiglu_clamp {
+                let in_b = gf0.abs().lt_scalar(lim);
+                (gf0.clamp(-lim, lim), Some(in_b.where_scalars(1.0, 0.0)))
+            } else {
+                (gf0, None)
+            };
+            let (u, du_scale) = if let Some(cap) = cfg.up_softcap {
+                let tu = (&uf0 / cap).tanh();
+                let sc = 1.0 - &tu * &tu;
+                (&tu * cap, Some(sc))
+            } else if let Some(lim) = cfg.swiglu_clamp {
+                let in_b = uf0.abs().lt_scalar(lim);
+                (uf0.clamp(-lim, lim), Some(in_b.where_scalars(1.0, 0.0)))
+            } else {
+                (uf0, None)
+            };
+            let sig = g.sigmoid();
+            let silu_g = &g * &sig;
+            let dsilu = &sig * (1.0 + &g * (1.0 - &sig));
+            let mut dg = &df * &u * dsilu;
+            if let Some(sc) = dg_scale {
+                dg = dg * sc;
+            }
+            let mut du = &df * &silu_g;
+            if let Some(sc) = du_scale {
+                du = du * sc;
+            }
+            Tensor::concat(&[&dg.cast(orig_dt), &du.cast(orig_dt)], 2)
+        },
+    )
+}
+
 struct FlatMoeInputs {
     x: Tensor,
     top_idx: Tensor,
@@ -454,10 +531,12 @@ pub fn moe_swiglu_dispatch_all_to_all_fused_tn(
             |recv_x| {
                 let run_mlp = |rx: &Tensor, wgu: &Tensor, wd: &Tensor| {
                     let gu = moe_dot("ech,eih->eci", rx, wgu, cfg.native_fp8_dot);
-                    let gate = gu.slice_axis(2, 0, inter);
-                    let up = gu.slice_axis(2, inter, two_inter);
-                    let (gate, up) = shape_gate_up(gate, up, cfg);
-                    let act = gate.silu() * up;
+                    let act_dt = if wd.dtype().is_fp8_or_fp4() && cfg.native_fp8_dot {
+                        wd.dtype()
+                    } else {
+                        gu.dtype()
+                    };
+                    let act = fused_shaped_swiglu_gu(&gu, inter, cfg, act_dt);
                     moe_dot("eci,ehi->ech", &act, wd, cfg.native_fp8_dot)
                 };
                 if cfg.remat_mlp {

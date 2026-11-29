@@ -61,6 +61,64 @@ pub fn swiglu(gate: &Tensor, up: &Tensor) -> Tensor {
     gate.silu() * up
 }
 
+pub fn fused_geglu_linear(gu: &Tensor, w_down_tn: &Tensor) -> Tensor {
+    let shape = gu.shape();
+    let last = shape.len() - 1;
+    let two_inter = shape[last];
+    let inter = two_inter / 2;
+    let orig_dt = gu.dtype();
+    let w_dt = w_down_tn.dtype();
+    let native_dot = w_dt.is_fp8_or_fp4()
+        && matches!(
+            crate::runtime::backend_name().ok().as_deref(),
+            Some("cuda" | "tpu")
+        );
+    let out_lim = if native_dot { w_dt.max_finite() } else { 0.0 };
+    let k = (2.0_f64 / std::f64::consts::PI).sqrt();
+    let act = crate::transform::custom_vjp(
+        gu,
+        move |gu_in| {
+            let gf = gu_in.slice_axis(last, 0, inter).to_f32();
+            let uf = gu_in.slice_axis(last, inter, two_inter).to_f32();
+            let g2 = &gf * &gf;
+            let t = (&gf * (g2 * 0.044715 + 1.0) * k).tanh();
+            let y_f = &gf * (t + 1.0) * 0.5 * &uf;
+            let out = if native_dot {
+                y_f.clamp(-out_lim, out_lim).cast(w_dt)
+            } else {
+                y_f.cast(orig_dt)
+            };
+            (out, gu_in)
+        },
+        move |gu_saved, dout| {
+            let df = dout.to_f32();
+            let gf = gu_saved.slice_axis(last, 0, inter).to_f32();
+            let uf = gu_saved.slice_axis(last, inter, two_inter).to_f32();
+            let g2 = &gf * &gf;
+            let t = (&gf * (&g2 * 0.044715 + 1.0) * k).tanh();
+            let half_1pt = (&t + 1.0) * 0.5;
+            let gelu_g = &gf * &half_1pt;
+            let sech2 = 1.0 - &t * &t;
+            let dt = (g2 * (3.0 * 0.044715) + 1.0) * k;
+            let dgelu = half_1pt + &gf * sech2 * dt * 0.5;
+            let dg = (&df * &uf * dgelu).cast(orig_dt);
+            let du = (&df * gelu_g).cast(orig_dt);
+            Tensor::concat(&[&dg, &du], last)
+        },
+    );
+    if native_dot {
+        crate::tensor::einsum_in(
+            "mk,nk->mn",
+            &[&act, w_down_tn],
+            crate::ir::graph::Dtype::BF16,
+        )
+    } else if w_dt.is_fp8_or_fp4() {
+        crate::tensor::einsum("mk,nk->mn", &[&act, &w_down_tn.to_bf16()])
+    } else {
+        crate::tensor::einsum("mk,nk->mn", &[&act, w_down_tn])
+    }
+}
+
 pub fn softmax(x: &Tensor) -> Tensor {
     x.softmax()
 }

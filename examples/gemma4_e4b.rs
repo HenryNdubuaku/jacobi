@@ -230,10 +230,7 @@ impl Gemma4Model {
 
         let f_in = rms_norm(&x, &pre_f_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
         let gu = self.lin(cfg, &f_in, &w_gu);
-        let inter = cfg.intermediate_size;
-        let gate = gu.slice_axis(1, 0, inter).gelu();
-        let up = gu.slice_axis(1, inter, 2 * inter);
-        let mlp = self.lin(cfg, &(gate * up), &wd).reshape(&[b, t, h]);
+        let mlp = nn::fused_geglu_linear(&gu, &wd).reshape(&[b, t, h]);
         let x = &x + &rms_norm(&mlp, &post_f_g, cfg.rms_norm_eps);
 
         let ple_g = self.ple_gate_w.dynamic_slice(layer_idx, 1).squeeze(0);
