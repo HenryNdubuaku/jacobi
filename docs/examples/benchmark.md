@@ -28,14 +28,16 @@ At 2,000 steps on Nvidia B200 (`0.3586 -> 0.0006`), Jacobi runs in `0.1682s` and
 
 Standard AdamW training consumes 3x as much memory as the model weights due to gradients, momentum, and variance. Jacobi's `efficient_grad` and `EfficientAdamW` shrink all three buffers directly inside `jit` and `for_loop` by compressing each large weight gradient into two thin matrices `left` (`M x r`) and `right` (`r x N`) whose product `left @ right` reconstructs the update direction, cutting total training RAM so larger batches fit on the same GPUs. Models are [`inkling_mini_2_26b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs) and [`deepseek_v4_flash.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs).
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch | Sequence | Total Peak RAM | Loss (5 steps) | Throughput |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Inkling-2-Mini (26B) | 1x Nvidia B200 180GB | Single GPU | Forward | FP8 | 64 | 512 | 40.16 GB | - | 15,917.5 tok/s |
-| Inkling-2-Mini (26B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Forward | BF16 | 32 | 512 | 81.44 GB | - | 6,029.3 tok/s |
-| Inkling-2-Mini (26B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Train | BF16 | 8 | 128 | 329.44 GB | 0.9191 | 1,070.9 tok/s |
-| Inkling-2-Mini (26B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Efficient Train (rank 32) | BF16 | 16 | 256 | 311.68 GB (-5.4% at 4x tokens) | 0.7441 | **1,341.1 tok/s** |
-| DeepSeek-V4-Flash (283B) | 8x Nvidia H200 141GB | Tensor + Expert Parallel | Forward | FP8 | 64 | 512 | 363.28 GB | - | 11,453.9 tok/s |
-| DeepSeek-V4-Flash (283B) | 16x Nvidia RTX PRO 6000 24GB | Tensor + Expert Parallel | Forward | FP8 | 32 | 256 | 328.32 GB | - | 1,861.5 tok/s |
+| Model | Hardware | Parallelism | Mode | Precision | Batch | Sequence | Total Peak RAM | Throughput |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Inkling-2-Mini (26B) | 1x B200 180GB | Single GPU | Forward | FP8 | 128 | 512 | 53.48 GB | 15,982.7 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 128 | 512 | 119.04 GB | 53,936.9 tok/s |
+| Inkling-2-Mini (26B) | 16x RTX PRO 6000 24GB | Expert Parallel | Forward | FP8 | 64 | 512 | 95.20 GB | 7,389.0 tok/s |
+| Inkling-2-Mini (26B) | 16x RTX PRO 6000 24GB | Expert Parallel | Train | FP8 | 16 | 256 | 312.64 GB | 1,705.8 tok/s |
+| Inkling-2-Mini (26B) | 16x RTX PRO 6000 24GB | Expert Parallel | Efficient Train (rank 32) | BF16 | 16 | 256 | 311.68 GB | **1,341.1 tok/s** |
+| DeepSeek-V4-Flash (283B) | 8x H200 141GB | Tensor + Expert Parallel | Forward | FP8 | 128 | 512 | 428.00 GB | 11,978.8 tok/s |
+| DeepSeek-V4-Flash (283B) | 8x H200 141GB | Tensor + Expert Parallel | Train | FP8 | 16 | 256 | 948.40 GB | 1,582.2 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x RTX PRO 6000 24GB | Tensor + Expert Parallel | Forward | FP8 | 32 | 256 | 328.32 GB | 1,861.5 tok/s |
 
 ## Running the Benchmark
 

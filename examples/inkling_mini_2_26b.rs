@@ -287,7 +287,11 @@ impl InklingShard {
         let h_flat = h_conv.reshape(&[b * t, h]);
         let lin = |inp: &Tensor, w: &Tensor| -> Tensor {
             if cfg.use_fp8 && cfg.native_fp8_dot {
-                inp.cast(Dtype::F8E4M3FN).matmul_in(w, Dtype::BF16)
+                let lim = Dtype::F8E4M3FN.max_finite();
+                inp.to_f32()
+                    .clamp(-lim, lim)
+                    .cast(Dtype::F8E4M3FN)
+                    .matmul_in(w, Dtype::BF16)
             } else if cfg.use_fp8 {
                 inp.matmul(&w.to_bf16())
             } else {
@@ -345,7 +349,9 @@ impl InklingShard {
         let s_tok = b * t;
         let moe_dot = |spec: &str, a: &Tensor, w: &Tensor| -> Tensor {
             if cfg.use_fp8 && cfg.native_fp8_dot {
-                einsum_in(spec, &[&a.cast(Dtype::F8E4M3FN), w], Dtype::BF16)
+                let lim = Dtype::F8E4M3FN.max_finite();
+                let aq = a.to_f32().clamp(-lim, lim).cast(Dtype::F8E4M3FN);
+                einsum_in(spec, &[&aq, w], Dtype::BF16)
             } else if cfg.use_fp8 {
                 einsum(spec, &[a, &w.to_bf16()])
             } else {

@@ -406,7 +406,9 @@ impl DeepSeekV4Shard {
 
         let moe_dot = |spec: &str, a: &Tensor, w: &Tensor| -> Tensor {
             if cfg.use_fp8_experts && cfg.native_fp8_dot {
-                einsum_in(spec, &[&a.cast(Dtype::F8E4M3FN), w], Dtype::BF16)
+                let lim = Dtype::F8E4M3FN.max_finite();
+                let aq = a.to_f32().clamp(-lim, lim).cast(Dtype::F8E4M3FN);
+                einsum_in(spec, &[&aq, w], Dtype::BF16)
             } else if cfg.use_fp8_experts {
                 einsum(spec, &[a, &w.to_bf16()])
             } else {

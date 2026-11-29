@@ -610,10 +610,16 @@ impl<M: Module> EfficientAdamW<M> {
                         full_upd.to_f32()
                     };
                     let p32 = p.to_f32();
-                    let next_p = if self.weight_decay != 0.0 {
-                        (&p32 - (&scaled_upd + &p32 * self.weight_decay) * &self.lr).cast(p_dt)
+                    let next_p32 = if self.weight_decay != 0.0 {
+                        &p32 - (&scaled_upd + &p32 * self.weight_decay) * &self.lr
                     } else {
-                        (&p32 - &scaled_upd * &self.lr).cast(p_dt)
+                        &p32 - &scaled_upd * &self.lr
+                    };
+                    let next_p = if p_dt.is_fp8_or_fp4() {
+                        let lim = p_dt.max_finite();
+                        next_p32.clamp(-lim, lim).cast(p_dt)
+                    } else {
+                        next_p32.cast(p_dt)
                     };
                     let stored_basis = if g.basis_on_right {
                         g_right.cast(st_dt)
@@ -639,10 +645,16 @@ impl<M: Module> EfficientAdamW<M> {
                     let upd = mh / (vh.sqrt() + self.eps);
                     let apply_wd = self.weight_decay != 0.0 && p.ndim() >= 2;
                     let p32 = p.to_f32();
-                    let next_p = if apply_wd {
-                        (&p32 - (upd + &p32 * self.weight_decay) * &self.lr).cast(p_dt)
+                    let next_p32 = if apply_wd {
+                        &p32 - (upd + &p32 * self.weight_decay) * &self.lr
                     } else {
-                        (&p32 - upd * &self.lr).cast(p_dt)
+                        &p32 - upd * &self.lr
+                    };
+                    let next_p = if p_dt.is_fp8_or_fp4() {
+                        let lim = p_dt.max_finite();
+                        next_p32.clamp(-lim, lim).cast(p_dt)
+                    } else {
+                        next_p32.cast(p_dt)
                     };
                     new_params.push(next_p);
                     new_states.push(EfficientAdamLeaf {
