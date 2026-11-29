@@ -493,7 +493,7 @@ impl<M: Module> EfficientAdamW<M> {
         self.lr = Tensor::scalar(lr as f32);
     }
 
-    /// Borrow the current orthonormal bases for warm-started [`value_and_efficient_grad_warm`].
+    /// Borrow the current orthonormal bases for warm-started [`crate::transform::value_and_efficient_grad_warm`].
     pub fn bases(&self) -> Vec<Option<Tensor>> {
         self.states.iter().map(|s| s.basis.clone()).collect()
     }

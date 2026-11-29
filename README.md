@@ -6,6 +6,12 @@
   <a href="https://henryndubuaku.github.io/jacobi/">
     <img src="https://img.shields.io/badge/Documentation-2563eb?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Documentation">
   </a>
+  <a href="https://henryndubuaku.github.io/cognition-compendium/">
+    <img src="https://img.shields.io/badge/Learn_ML_With_Jacobi-111111?style=for-the-badge&logo=bookstack&logoColor=white" alt="Learn ML With Jacobi">
+  </a>
+  <a href="https://henryndubuaku.fyi/">
+    <img src="https://img.shields.io/badge/About_Author-4b5563?style=for-the-badge&logo=aboutdotme&logoColor=white" alt="About Author">
+  </a>
 </p>
 
 # Jacobi
@@ -14,11 +20,13 @@ A machine learning framework for Rust compiled via [XLA/PJRT](https://openxla.or
 Jacobi feels like PyTorch, compiles like JAX, and integrates with the ML ecosystem (Hugging Face, ONNX, Safetensors, NumPy, Candle). 
 XLA is powerful and high coverage, reinventing that is redundant, Jacobi like JAX is designed to get out of XLAs way. 
 
+Want to learn artificial intelligence from the ground up with Jacobi? Read **[Cognition Compendium](https://henryndubuaku.github.io/cognition-compendium/)** ([GitHub](https://github.com/HenryNdubuaku/cognition-compendium)), an open textbook covering maths, machine learning, deep learning, transformers, vision, signal processing, and frontier AI with tabbed PyTorch, JAX, and Jacobi code examples in every chapter.
+
 ## History
 
 This project started as Nanodl early 2023, a JAX framework for ML, but over time, I maintained a private fork for experiments and
 gradually replaced all Python interface with Rust directly on XLA, for performance. These were merged into NanoDL and renamed to Jacobi.
-The git history is preserved for old users of NanoDL and PRs should avoid rebase that breaks that.
+Gradually testing all optimisation I stacked up over time and merging in, the git history is preserved for old users of NanoDL.
 
 ## Benchmarks
 
@@ -34,17 +42,14 @@ The git history is preserved for old users of NanoDL and PRs should avoid rebase
 | **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
 | **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
 
-## Production Training
-
-Standard AdamW training consumes 3x as much memory as the model weights due to gradients, momentum, and variance. Jacobi's `efficient_grad` and `EfficientAdamW` shrink all three buffers directly inside `jit` and `for_loop`, so instead of storing a dense `M x N` gradient, Jacobi compresses it into two thin matrices `left` (`M x r`) and `right` (`r x N`) whose product `left @ right` reconstructs the update direction. This frees up RAM enough to double batch size and saturate GPU compute at full **4K context (`seq_len = 4096`)**. Pretraining time and cost estimates target **Common Corpus (2T tokens)** using on-demand cluster rates (`$42.33/hr` for `8x H200 141GB`, `$71.84/hr` for `16x H200 141GB`).
-
-| Model | Hardware | Parallelism | Mode | Precision | Batch | Total Peak RAM | Throughput | Days (2T Tokens) | Est. Cost |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 42.83 GB | 95,898.5 tok/s | - | - |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 128 | 119.04 GB | 53,936.9 tok/s | - | - |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 64 | 799.68 GB | 11,047.7 tok/s | 2,095 d | $2,128k |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Efficient Train (rank 32) | FP8 | 64 | 802.16 GB | 11,033.9 tok/s | 2,098 d | $2,131k |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Tensor + Expert Parallel | Forward | FP8 | 32 | 1,087.52 GB | 16,065.9 tok/s | - | - |
+| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 400 | 135.64 GB | 105,540.4 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 64 | 153.43 GB | 23,159.5 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 256 | 949.60 GB | 58,358.0 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 48 | 948.24 GB | 12,386.7 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Tensor + Expert Parallel | Forward | FP8 | 256 | 1,963.04 GB | 74,574.9 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Tensor + Expert Parallel | Train | FP8 | 2 | 2,250.08 GB | 8,585.7 tok/s |
 
 ## Quick Start
 
@@ -122,47 +127,9 @@ fn main() -> Result<()> {
 }
 ```
 
-Primitive config fields (`usize`, `f64`, `bool`, `String`, arrays, tuples) inside `#[module]` structs pass through automatically, with no skip attributes needed.
-
-```rust
-#[module]
-struct Block {
-    norm1: LayerNorm,
-    qkv: Linear,
-    proj: Linear,
-    heads: usize,
-    head_dim: usize,
-}
-```
-
-## Examples
-
-Run any included example (set `JACOBI_BACKEND=cpu` to force CPU).
-
-```sh
-cargo run --release --example mlp
-cargo run --release --example cnn
-cargo run --release --example vit
-cargo run --release --example gpt
-cargo run --release --example qwen
-cargo run --release --example gemma4_e4b -- --small
-cargo run --release --example inkling_mini_2_26b -- --small
-cargo run --release --example deepseek_v4_flash -- --small
-cargo run --release --example efficient_grad
-cargo run --release --example benchmark
-```
-
-Interactive Jupyter notebooks for VS Code and JupyterLab are in [`notebooks/`](notebooks/).
-
-## Testing
-
-```sh
-cargo test --workspace -- --test-threads=1
-```
-
 ## Citation
 
-If you use Jacobi in your research or production workloads, please cite it as
+If you use Jacobi in your research or production workloads, use freely, but please cite as follows and give proper credit.
 
 ```bibtex
 @software{ndubuaku2026jacobi,

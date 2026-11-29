@@ -26,16 +26,21 @@ At 2,000 steps on Nvidia B200 (`0.3586 -> 0.0006`), Jacobi runs in `0.1682s` and
 
 ## Production Training
 
-Standard AdamW training consumes 3x as much memory as the model weights due to gradients, momentum, and variance. Jacobi's `efficient_grad` and `EfficientAdamW` shrink all three buffers directly inside `jit` and `for_loop` by compressing each large weight gradient into two thin matrices `left` (`M x r`) and `right` (`r x N`) whose product `left @ right` reconstructs the update direction, cutting total training RAM so larger batches fit on the same GPUs. Models are [`inkling_mini_2_26b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs) and [`deepseek_v4_flash.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs).
+All production benchmarks run at 4,096 token context length in FP8 using native Jacobi primitives (`nn::moe_swiglu_dispatch` for sparse capacity-bounded MoE routing, causal block-tiled `nn::flash_attention`, `nn::chunked_lm_head_loss` for constant-HBM large-vocabulary projections, `Mesh::hybrid_dp_ep` for topology-aware 2D multi-node parallelism, and `EfficientAdamW::value_and_grad_dp` for low-rank optimizer state and inter-node gradient synchronization). Models are [`gemma4_e4b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/gemma4_e4b.rs), [`inkling_mini_2_26b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs), and [`deepseek_v4_flash.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs).
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch | Sequence | Total Peak RAM | Throughput |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Inkling-2-Mini (26B) | 1x B200 180GB | Single GPU | Forward | FP8 | 128 | 512 | 53.48 GB | 15,982.7 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 128 | 512 | 119.04 GB | 53,936.9 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 64 | 256 | 799.68 GB | 11,047.7 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Efficient Train (rank 32) | FP8 | 64 | 256 | 802.16 GB | 11,033.9 tok/s |
-| DeepSeek-V4-Flash (283B) | 8x H200 141GB | Tensor + Expert Parallel | Forward | FP8 | 128 | 512 | 428.00 GB | 11,978.8 tok/s |
-| DeepSeek-V4-Flash (283B) | 8x H200 141GB | Tensor + Expert Parallel | Train | FP8 | 16 | 256 | 948.40 GB | 1,582.2 tok/s |
+| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 400 | 135.64 GB | 105,540.4 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW) | FP8 | 64 | 181.60 GB | 22,178.4 tok/s |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (EfficientAdamW rank 32) | FP8 | 64 | 153.43 GB | 23,159.5 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 256 | 949.60 GB | 58,358.0 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW) | FP8 | 48 | 1,017.36 GB | 11,984.8 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 48 | 948.24 GB | 12,386.7 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Tensor + Expert Parallel | Forward | FP8 | 256 | 1,963.04 GB | 74,574.9 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Tensor + Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 2 | 2,250.08 GB | 8,585.7 tok/s |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Tensor + Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 6 | 1,779.20 GB | 8,556.1 tok/s |
+
+At matched batch sizes, `EfficientAdamW` (rank 32) cuts optimizer state by 96.0% to 98.7% (`0.20 GB` vs `16.20 GB` on Gemma-4-E4B, `0.30 GB/GPU` vs `7.55 GB/GPU` on Inkling-2-Mini, and `0.95 GB/GPU` vs `37.15 GB/GPU` on DeepSeek-V4-Flash where full AdamW OOMs even at batch 1) while training faster and converging cleanly (`1.0220 -> 0.5259` on Gemma-4-E4B, `0.9196 -> 0.6394` on Inkling-2-Mini, and `1.6407 -> 1.4764` on DeepSeek-V4-Flash over 10 steps).
 
 ## Running the Benchmark
 
