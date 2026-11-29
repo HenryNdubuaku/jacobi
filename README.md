@@ -27,26 +27,25 @@ Gradually testing all optimisation I stacked up over time and merging in, the gi
 
 - `1-1024-1024-1` tanh network for 200 full-batch steps on 2,048 points of `sin(x)` in `f32`.
 - median of 5 runs after 1 warm-up with identical initial weights and matching convergence (`0.3586 -> 0.0133`). 
+- GPU hours cost was measured with Together AI, RunPod, and Hyperbolics pricing.
 
 | Framework | Nvidia B300 | Nvidia B300 CPU | Nvidia B200 | Nvidia B200 CPU | Apple M5 Max GPU | Apple M5 Max CPU |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Jacobi 0.1.0 (jit + for_loop)** | **0.0139s** | **2.98s** | **0.0171s** | **2.66s** | **0.14s** | **1.13s** |
-| **JAX 0.12.1 (jax.jit + fori_loop)** | 0.0147s | 3.31s | 0.0175s | 2.67s | N/A | 1.22s |
+| **JAX 0.12.1 (jax.jit + fori_loop)** | 0.0147s | 3.31s | 0.0175s | 2.67s | - | 1.22s |
 | **PyTorch 2.15.0 (eager)** | 0.0856s | 24.29s | 0.1042s | 2.73s | 0.31s | 2.23s |
 | **Burn 0.22.1** | 0.3168s | 46.68s | 0.3480s | 51.34s | 0.63s | 26.63s |
-| **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
-| **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
+| **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | - | 19.25s |
+| **MLX 0.32.5** | - | - | - | - | 0.15s | 3.86s |
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput | BF16 MFU | Cost / 1T (Jacobi / Megatron / DeepSpeed) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s | N/A | N/A |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 174 GB | 36,674 tok/s | 48.5% / 52.0% | **$37.9k** / $39.3k / $49.2k |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 319,291 tok/s | N/A | N/A |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,004 GB | 100,217 tok/s | 38.4% / 43.0% | **$77.6k** / $83.5k / $123.6k |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080 GB | 215,072 tok/s | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 96 | 2,241 GB | 54,673 tok/s | 36.0% / 47.9% | **$284.5k** / $378.8k / $592.9k |
-
-*`BF16 MFU` is `Causal / PaLM`. `Cost / 1T` compares Jacobi vs Megatron-Core (`~50% / ~40% / ~36%` MFU) and DeepSpeed (`~40% / ~27% / ~23%` MFU) at `$5.00/GPU-hr` B200 and `$3.50/GPU-hr` H200.*
+| Model | Hardware | Parallelism | Mode | Precision | Batch (4k Context) | Peak RAM | Throughput | BF16 MFU (Causal / PaLM) | Cost per 1T tokens | DeepSpeed | Megatron |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 76 GB | 161,131 tok/s | - | - | - | - |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 174 GB | 36,674 tok/s | 48% / 52% | $38k | $49k | $39k (~50% MFU) |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 319,291 tok/s | - | - | - | - |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,004 GB | 100,217 tok/s | 38% / 43% | $78k | $123k (~27% MFU) | $83k (~40% MFU) |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 1,080 GB | 215,072 tok/s | - | - | - | - |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train | FP8 | 96 | 2,241 GB | 54,673 tok/s | 36% / 47% | $284k | $592k (~23% MFU) | $378k (~36% MFU) |
 
 ## Quick Start
 
