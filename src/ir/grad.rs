@@ -1,7 +1,30 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::ir::graph::{CheckpointedLoop, Dtype, FftKind, Graph, OpKind, Precision, Val};
+
+pub(crate) const FP8_GRAD_INV_SCALE: f64 = 1.0 / 256.0;
+
+thread_local! {
+    static DEFER_FP8_GRAD_UNSCALE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn with_deferred_fp8_grad_unscale<R>(f: impl FnOnce() -> R) -> R {
+    let prev = DEFER_FP8_GRAD_UNSCALE.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEFER_FP8_GRAD_UNSCALE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Reset(prev);
+    f()
+}
 
 impl Graph {
     pub fn backward(&mut self, y: &Val, targets: &[Val], seed: Val) -> Result<Vec<Val>> {
@@ -689,7 +712,7 @@ impl Graph {
                 g0.shape.clone(),
                 g0.dtype,
             );
-            if outer_fp8_scaled[j] {
+            if outer_fp8_scaled[j] && !DEFER_FP8_GRAD_UNSCALE.with(|c| c.get()) {
                 let bf16 = self.convert(&d_outer, Dtype::BF16);
                 let inv_c = self.constant(FP8_GRAD_INV_SCALE, Dtype::BF16);
                 let inv_s = self.broadcast(&inv_c, &bf16.shape);
@@ -846,19 +869,76 @@ impl Graph {
                 channel_id,
             } => {
                 let next_ch = channel_id.map(|c| c + 100_000);
-                let dx = self.emit(
-                    OpKind::AllToAll {
-                        split_dim: *concat_dim,
-                        concat_dim: *split_dim,
-                        split_count: *split_count,
-                        replica_groups: replica_groups.clone(),
-                        channel_id: next_ch,
-                    },
-                    vec![g.id],
-                    ins[0].shape.clone(),
-                    g.dtype,
-                );
-                Ok(vec![(ins[0].id, dx)])
+                let g_numel: usize = g.shape.iter().product::<usize>().max(1);
+                let use_fp8_a2a = g.dtype == Dtype::BF16
+                    && g_numel >= 1_048_576
+                    && std::env::var("JACOBI_FP8_A2A").ok().as_deref() != Some("0")
+                    && std::env::var("JACOBI_FP8_BWD").ok().as_deref() != Some("0")
+                    && matches!(
+                        crate::runtime::backend_name().ok().as_deref(),
+                        Some("cuda" | "tpu")
+                    );
+                if use_fp8_a2a {
+                    let g_f32 = self.convert(g, Dtype::F32);
+                    let g_abs = self.unary("abs", &g_f32);
+                    let all_axes: Vec<usize> = (0..g.shape.len()).collect();
+                    let local_amax = self.reduce("maximum", 0.0, &g_abs, &all_axes);
+                    let global_amax = self.emit(
+                        OpKind::AllReduce {
+                            reducer: "maximum".to_string(),
+                            replica_groups: replica_groups.clone(),
+                            channel_id: channel_id.map(|c| c + 200_000),
+                        },
+                        vec![local_amax.id],
+                        vec![],
+                        Dtype::F32,
+                    );
+                    let eps = self.constant(1e-12, Dtype::F32);
+                    let safe_amax = self.ewise("maximum", global_amax, eps)?;
+                    let q_dt = Dtype::F8E5M2;
+                    let fp8_max = self.constant(q_dt.max_finite(), Dtype::F32);
+                    let inv_scale_f32 = self.ewise("divide", safe_amax.clone(), fp8_max.clone())?;
+                    let scale_f32 = self.ewise("divide", fp8_max.clone(), safe_amax)?;
+                    let scale_b = self.broadcast(&scale_f32, &g.shape);
+                    let g_scaled = self.ewise("multiply", g_f32, scale_b)?;
+                    let lo_c = self.constant(-q_dt.max_finite(), Dtype::F32);
+                    let lo = self.broadcast(&lo_c, &g.shape);
+                    let hi = self.broadcast(&fp8_max, &g.shape);
+                    let above_lo = self.ewise("maximum", g_scaled, lo)?;
+                    let clamped = self.ewise("minimum", above_lo, hi)?;
+                    let g_q = self.convert(&clamped, q_dt);
+                    let dx_q = self.emit(
+                        OpKind::AllToAll {
+                            split_dim: *concat_dim,
+                            concat_dim: *split_dim,
+                            split_count: *split_count,
+                            replica_groups: replica_groups.clone(),
+                            channel_id: next_ch,
+                        },
+                        vec![g_q.id],
+                        ins[0].shape.clone(),
+                        q_dt,
+                    );
+                    let dx_bf16 = self.convert(&dx_q, Dtype::BF16);
+                    let inv_scale_bf16 = self.convert(&inv_scale_f32, Dtype::BF16);
+                    let inv_b = self.broadcast(&inv_scale_bf16, &dx_bf16.shape);
+                    let dx = self.ewise("multiply", dx_bf16, inv_b)?;
+                    Ok(vec![(ins[0].id, dx)])
+                } else {
+                    let dx = self.emit(
+                        OpKind::AllToAll {
+                            split_dim: *concat_dim,
+                            concat_dim: *split_dim,
+                            split_count: *split_count,
+                            replica_groups: replica_groups.clone(),
+                            channel_id: next_ch,
+                        },
+                        vec![g.id],
+                        ins[0].shape.clone(),
+                        g.dtype,
+                    );
+                    Ok(vec![(ins[0].id, dx)])
+                }
             }
             OpKind::While { .. } => Err(Error::msg(
                 "differentiating across a compiled while/for_loop isn't supported; call grad inside the loop body (or for_loop inside grad)",
@@ -2023,9 +2103,19 @@ impl Graph {
             (g.clone(), b_hi, g.dtype, false)
         } else if g.dtype != b.dtype {
             let g_lo = self.convert(g, b.dtype);
-            (g_lo, b.clone(), g.dtype, false)
+            let out_dt = if a.dtype.is_fp8_or_fp4() {
+                g.dtype
+            } else {
+                a.dtype
+            };
+            (g_lo, b.clone(), out_dt, false)
         } else {
-            (g.clone(), b.clone(), g.dtype, false)
+            let out_dt = if a.dtype.is_fp8_or_fp4() {
+                g.dtype
+            } else {
+                a.dtype
+            };
+            (g.clone(), b.clone(), out_dt, false)
         };
         let (gl, br, lb_d, rb_d, lc_d, rc_d) = if use_tn {
             let mut b_perm: Vec<usize> = Vec::with_capacity(br.shape.len());
@@ -2088,9 +2178,19 @@ impl Graph {
             (a_hi, g.clone(), g.dtype, false)
         } else if g.dtype != a.dtype {
             let g_lo = self.convert(g, a.dtype);
-            (a.clone(), g_lo, g.dtype, false)
+            let out_dt = if b.dtype.is_fp8_or_fp4() {
+                g.dtype
+            } else {
+                b.dtype
+            };
+            (a.clone(), g_lo, out_dt, false)
         } else {
-            (a.clone(), g.clone(), g.dtype, false)
+            let out_dt = if b.dtype.is_fp8_or_fp4() {
+                g.dtype
+            } else {
+                b.dtype
+            };
+            (a.clone(), g.clone(), out_dt, false)
         };
         let (al, gr, lb_d, rb_d, lc_d, rc_d) = if use_tn {
             let mut a_perm: Vec<usize> = Vec::with_capacity(al.shape.len());

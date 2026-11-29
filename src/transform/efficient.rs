@@ -329,6 +329,16 @@ pub(crate) fn factorize_grad_tensor(
     factorize_grad_tensor_axes(g, cfg, warm_basis, &[])
 }
 
+fn decode_grad_slice(gl: Tensor, work_dt: Dtype) -> Tensor {
+    if gl.dtype() == Dtype::F8E5M2 {
+        gl.cast(work_dt) * crate::ir::grad::FP8_GRAD_INV_SCALE
+    } else if gl.dtype() == work_dt {
+        gl
+    } else {
+        gl.cast(work_dt)
+    }
+}
+
 pub(crate) fn factorize_grad_tensor_axes(
     g: &Tensor,
     cfg: EfficientGradConfig,
@@ -337,7 +347,8 @@ pub(crate) fn factorize_grad_tensor_axes(
 ) -> FactoredTensor {
     let shape = g.shape();
     if !should_factorize(&shape, g.dtype(), cfg) {
-        return FactoredTensor::dense(pmean_over_axes(g, sync_axes));
+        let gd = decode_grad_slice(g.clone(), state_dtype(g.dtype()));
+        return FactoredTensor::dense(pmean_over_axes(&gd, sync_axes));
     }
     let work_dt = state_dtype(g.dtype());
     let nd = shape.len();
@@ -356,11 +367,7 @@ pub(crate) fn factorize_grad_tensor_axes(
         let wb_opt = warm_basis.cloned();
         let mut y = crate::transform::for_loop(l_dim0, y_init, move |idx, y_acc| {
             let gl = g_ref1.dynamic_slice(&idx, 1);
-            let gl_w = if gl.dtype() == work_dt {
-                gl
-            } else {
-                gl.cast(work_dt)
-            };
+            let gl_w = decode_grad_slice(gl, work_dt);
             let mat_l = if basis_on_right {
                 transpose_last2(&gl_w)
             } else {
@@ -408,11 +415,7 @@ pub(crate) fn factorize_grad_tensor_axes(
         let q_ref = q.clone();
         let mut proj = crate::transform::for_loop(l_dim0, proj_init, move |idx, p_acc| {
             let gl = g_ref2.dynamic_slice(&idx, 1);
-            let gl_w = if gl.dtype() == work_dt {
-                gl
-            } else {
-                gl.cast(work_dt)
-            };
+            let gl_w = decode_grad_slice(gl, work_dt);
             let mat_l = if basis_on_right {
                 transpose_last2(&gl_w)
             } else {
@@ -440,11 +443,7 @@ pub(crate) fn factorize_grad_tensor_axes(
         };
     }
 
-    let g_work = if g.dtype() == work_dt {
-        g.clone()
-    } else {
-        g.cast(work_dt)
-    };
+    let g_work = decode_grad_slice(g.clone(), work_dt);
     let g = &g_work;
 
     let mat = if basis_on_right {
@@ -533,7 +532,8 @@ pub fn value_and_efficient_grad_with<P: Module>(
     cfg: EfficientGradConfig,
 ) -> (Tensor, EfficientGrad<P>) {
     let run = || {
-        let (loss, dense_grads) = value_and_grad(&f, params);
+        let (loss, dense_grads) =
+            crate::ir::grad::with_deferred_fp8_grad_unscale(|| value_and_grad(&f, params));
         let factored: Vec<FactoredTensor> = leaves(&dense_grads)
             .iter()
             .map(|g| factorize_grad_tensor(g, cfg, None))
@@ -585,7 +585,8 @@ pub(crate) fn value_and_efficient_grad_warm_axes<P: Module>(
     leaf_axes: &[Vec<&str>],
 ) -> (Tensor, EfficientGrad<P>) {
     let run = || {
-        let (mut loss, dense_grads) = value_and_grad(&f, params);
+        let (mut loss, dense_grads) =
+            crate::ir::grad::with_deferred_fp8_grad_unscale(|| value_and_grad(&f, params));
         loss = pmean_over_axes(&loss, loss_axes);
         let factored: Vec<FactoredTensor> = leaves(&dense_grads)
             .iter()
@@ -625,7 +626,8 @@ pub(crate) fn project_grad_tensor_axes(
 ) -> FactoredTensor {
     let shape = g.shape();
     if !should_factorize(&shape, g.dtype(), cfg) {
-        return FactoredTensor::dense(pmean_over_axes(g, sync_axes));
+        let gd = decode_grad_slice(g.clone(), state_dtype(g.dtype()));
+        return FactoredTensor::dense(pmean_over_axes(&gd, sync_axes));
     }
     let Some(basis) = q_prev else {
         return factorize_grad_tensor_axes(g, cfg, None, sync_axes);
@@ -646,21 +648,13 @@ pub(crate) fn project_grad_tensor_axes(
             let b_ref = basis.clone();
             crate::transform::for_loop(l_dim0, init, move |idx, acc| {
                 let gl = g_ref.dynamic_slice(&idx, 1);
-                let gl_w = if gl.dtype() == work_dt {
-                    gl
-                } else {
-                    gl.cast(work_dt)
-                };
+                let gl_w = decode_grad_slice(gl, work_dt);
                 let bl = b_ref.dynamic_slice(&idx, 1);
                 let proj_l = gl_w.matmul(&transpose_last2(&bl));
                 acc.dynamic_update_slice_axis(&proj_l, 0, &idx)
             })
         } else {
-            let g_work = if g.dtype() == work_dt {
-                g.clone()
-            } else {
-                g.cast(work_dt)
-            };
+            let g_work = decode_grad_slice(g.clone(), work_dt);
             g_work.matmul(&transpose_last2(basis))
         };
         if !sync_axes.is_empty() {
@@ -682,21 +676,13 @@ pub(crate) fn project_grad_tensor_axes(
             let b_ref = basis.clone();
             crate::transform::for_loop(l_dim0, init, move |idx, acc| {
                 let gl = g_ref.dynamic_slice(&idx, 1);
-                let gl_w = if gl.dtype() == work_dt {
-                    gl
-                } else {
-                    gl.cast(work_dt)
-                };
+                let gl_w = decode_grad_slice(gl, work_dt);
                 let bl = b_ref.dynamic_slice(&idx, 1);
                 let proj_l = transpose_last2(&bl).matmul(&gl_w);
                 acc.dynamic_update_slice_axis(&proj_l, 0, &idx)
             })
         } else {
-            let g_work = if g.dtype() == work_dt {
-                g.clone()
-            } else {
-                g.cast(work_dt)
-            };
+            let g_work = decode_grad_slice(g.clone(), work_dt);
             transpose_last2(basis).matmul(&g_work)
         };
         if !sync_axes.is_empty() {
@@ -720,7 +706,8 @@ pub(crate) fn value_and_efficient_grad_periodic_axes<P: Module>(
     leaf_axes: &[Vec<&str>],
 ) -> (Tensor, EfficientGrad<P>) {
     let run = || {
-        let (mut loss, dense_grads) = value_and_grad(&f, params);
+        let (mut loss, dense_grads) =
+            crate::ir::grad::with_deferred_fp8_grad_unscale(|| value_and_grad(&f, params));
         loss = pmean_over_axes(&loss, loss_axes);
         let d_leaves = leaves(&dense_grads);
 
@@ -731,7 +718,9 @@ pub(crate) fn value_and_efficient_grad_periodic_axes<P: Module>(
                 let wb = bases.get(i).and_then(|o| o.as_ref());
                 let axes = leaf_axes.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
                 if !should_factorize(&g.shape(), g.dtype(), cfg) {
-                    return FactoredTensor::dense(pmean_over_axes(&g, axes));
+                    let dt = state_dtype(g.dtype());
+                    let gd = decode_grad_slice(g, dt);
+                    return FactoredTensor::dense(pmean_over_axes(&gd, axes));
                 }
                 match wb {
                     Some(basis) => crate::transform::cond(

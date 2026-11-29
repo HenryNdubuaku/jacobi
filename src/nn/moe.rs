@@ -1,6 +1,6 @@
 use crate::ir::graph::Dtype;
 use crate::tensor::{Tensor, einsum, einsum_in};
-use crate::transform::{all_to_all_axis, axis_index, psum_axis};
+use crate::transform::{all_to_all_axis, axis_index, custom_vjp, pmax_axis, psum_axis};
 
 #[derive(Debug, Clone, Copy)]
 pub struct MoeDispatchConfig {
@@ -404,8 +404,42 @@ pub fn moe_swiglu_dispatch_all_to_all(
         let act = gate.silu() * up;
         let y_recv = moe_dot("eci,eih->ech", &act, w_down, cfg.native_fp8_dot);
 
+        let use_fp8_a2a = ep_size > 1
+            && w_gate.dtype().is_fp8_or_fp4()
+            && cfg.native_fp8_dot
+            && y_recv.dtype() == Dtype::BF16
+            && std::env::var("JACOBI_FP8_A2A").ok().as_deref() != Some("0");
         let y_back = if ep_size <= 1 {
             y_recv.reshape(&[total_slots, h])
+        } else if use_fp8_a2a {
+            let ax_name = ax.to_string();
+            let ax_bwd = ax_name.clone();
+            custom_vjp(
+                &y_recv.unsqueeze(0),
+                move |inp| {
+                    let q_dt = Dtype::F8E4M3FN;
+                    let q_max = q_dt.max_finite();
+                    let local_amax = inp.to_f32().abs().max();
+                    let global_amax = pmax_axis(&local_amax, &ax_name).max_scalar(1e-12);
+                    let scale = &Tensor::scalar(q_max) / &global_amax;
+                    let inv_scale = (&global_amax / q_max).to_bf16();
+                    let inp_q = (inp.to_f32() * &scale).clamp(-q_max, q_max).cast(q_dt);
+                    let out_q = all_to_all_axis(&inp_q, &ax_name, 2, 0);
+                    (out_q.to_bf16() * inv_scale, ())
+                },
+                move |(), g| {
+                    let q_dt = Dtype::F8E5M2;
+                    let q_max = q_dt.max_finite();
+                    let local_amax = g.to_f32().abs().max();
+                    let global_amax = pmax_axis(&local_amax, &ax_bwd).max_scalar(1e-12);
+                    let scale = &Tensor::scalar(q_max) / &global_amax;
+                    let inv_scale = (&global_amax / q_max).to_bf16();
+                    let g_q = (g.to_f32() * &scale).clamp(-q_max, q_max).cast(q_dt);
+                    let dx_q = all_to_all_axis(&g_q, &ax_bwd, 0, 2);
+                    dx_q.to_bf16() * inv_scale
+                },
+            )
+            .reshape(&[total_slots, h])
         } else {
             all_to_all_axis(&y_recv.unsqueeze(0), ax, 2, 0).reshape(&[total_slots, h])
         };
