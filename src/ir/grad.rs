@@ -256,7 +256,12 @@ impl Graph {
         let mut g_outer_inits: Vec<Val> = Vec::with_capacity(outer_ids.len());
         for &oid in &outer_ids {
             let ov = self.val(oid);
-            g_outer_inits.push(self.zeros_like(&ov));
+            let acc_dt = if ov.dtype.is_fp8_or_fp4() {
+                Dtype::BF16
+            } else {
+                ov.dtype
+            };
+            g_outer_inits.push(self.zeros(&ov.shape, acc_dt));
         }
 
         // Build reverse While loop body.
@@ -794,12 +799,12 @@ impl Graph {
                     let n = x.shape[rank - 1];
                     let dx = if rank == 1 {
                         let flat_idx = self.convert(&idx, Dtype::I64);
-                        let zeros = self.zeros_like(&x);
+                        let zeros = self.zeros(&x.shape, g.dtype);
                         self.emit(
                             OpKind::Scatter,
                             vec![zeros.id, flat_idx.id, g.id],
                             x.shape.clone(),
-                            x.dtype,
+                            g.dtype,
                         )
                     } else {
                         let batch: usize = x.shape[..rank - 1].iter().product();
@@ -813,12 +818,12 @@ impl Graph {
                         let flat_2d = self.ewise("add", row_off_2d, idx_i64)?;
                         let flat_idx = self.reshape(&flat_2d, vec![batch * k]);
                         let flat_g = self.reshape(g, vec![batch * k]);
-                        let zeros = self.zeros(&[batch * n], x.dtype);
+                        let zeros = self.zeros(&[batch * n], g.dtype);
                         let dx_flat = self.emit(
                             OpKind::Scatter,
                             vec![zeros.id, flat_idx.id, flat_g.id],
                             vec![batch * n],
-                            x.dtype,
+                            g.dtype,
                         );
                         self.reshape(&dx_flat, x.shape.clone())
                     };
@@ -861,12 +866,12 @@ impl Graph {
                 Ok(vec![(ins[0].id, dx)])
             }
             OpKind::Gather(1) => {
-                let zeros = self.zeros_like(&ins[0]);
+                let zeros = self.zeros(&ins[0].shape, g.dtype);
                 let dx = self.emit(
                     OpKind::Scatter,
                     vec![zeros.id, ins[1].id, g.id],
                     ins[0].shape.clone(),
-                    ins[0].dtype,
+                    g.dtype,
                 );
                 Ok(vec![(ins[0].id, dx)])
             }
@@ -884,12 +889,12 @@ impl Graph {
                 let mut flat_g_shape = vec![n * w];
                 flat_g_shape.extend(&g.shape[2..]);
                 let flat_g = self.reshape(g, flat_g_shape);
-                let zeros = self.zeros_like(&ins[0]);
+                let zeros = self.zeros(&ins[0].shape, g.dtype);
                 let dx = self.emit(
                     OpKind::Scatter,
                     vec![zeros.id, full_idx.id, flat_g.id],
                     ins[0].shape.clone(),
-                    ins[0].dtype,
+                    g.dtype,
                 );
                 Ok(vec![(ins[0].id, dx)])
             }
