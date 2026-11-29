@@ -33,7 +33,7 @@ The git history is preserved for old users of NanoDL and PRs should avoid rebase
 | **PyTorch 2.15.0 (eager)** | 0.0856s | 24.29s | 0.1042s | 2.73s | 0.31s | 2.23s |
 | **Burn 0.22.1** | 0.3168s | 46.68s` | 0.3480s | 51.34s | 0.63s | 26.63s |
 | **dfdx 0.13.0** | 0.1054s | 15.07s` | 0.1164s | 24.14s | N/A | 19.25s |
-| **MLX 0.32.5** | N/A | N/A | 0.0639s | N/A | **0.15s** | 3.86s |
+| **MLX 0.32.5** | N/A | N/A | N/A | N/A | **0.15s** | 3.86s |
 
 At 2,000 steps on Nvidia B200 (`0.3586 -> 0.0006`), Jacobi runs in `0.1726s` and JAX runs in `0.1716s`.
 
