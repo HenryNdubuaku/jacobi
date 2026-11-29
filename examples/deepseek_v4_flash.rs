@@ -172,14 +172,17 @@ fn rms_norm(x: &Tensor, gamma: &Tensor, eps: f64) -> Tensor {
 }
 
 /// Sinkhorn-Knopp projection onto the Birkhoff polytope (doubly stochastic `[M, M]` matrix).
+/// Unrolled in Rust (`M = 4`, 16 floats) so the outer 43-layer `for_loop` stays single-level
+/// and triggers Jacobi's automatic `vjp_checkpointed_while` gradient checkpointing.
 fn sinkhorn_doubly_stochastic(logits: &Tensor, iters: usize, eps: f64) -> Tensor {
-    let p0 = logits.to_f32().exp();
-    for_loop(iters, p0, |_i, p| {
+    let mut p = logits.to_f32().clamp(-20.0, 20.0).exp();
+    for _ in 0..iters {
         let row_sum = p.sum_axis(1).unsqueeze(1) + eps;
-        let p = &p / &row_sum;
+        p = &p / &row_sum;
         let col_sum = p.sum_axis(0).unsqueeze(0) + eps;
-        &p / &col_sum
-    })
+        p = &p / &col_sum;
+    }
+    p
 }
 
 /// Apply mHC stream aggregation (`[B, T, M, H]` -> `[B, T, H]`).
