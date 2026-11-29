@@ -45,15 +45,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify CARGO_REGISTRY_TOKEN secret is configured
-        env:
-          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          if [ -z "$TOKEN" ]; then
-            echo "::error::Missing CARGO_REGISTRY_TOKEN repository secret. Add a crates.io API token under Settings -> Secrets and variables -> Actions."
-            exit 1
-          fi
-
       - name: Determine release version and whether to publish
         id: plan
         env:
@@ -186,10 +177,17 @@ jobs:
           git add Cargo.toml crates/jacobi-macros/Cargo.toml
           git commit -m "Release v$VERSION"
 
+      - name: Authenticate with crates.io (Trusted Publishing OIDC)
+        if: steps.plan.outputs.should_publish == 'true' && env.HAS_SECRET_TOKEN != 'true'
+        id: crates_auth
+        env:
+          HAS_SECRET_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+        uses: rust-lang/crates-io-auth-action@v1
+
       - name: Publish jacobi-macros and jacobi to crates.io
         if: steps.plan.outputs.should_publish == 'true'
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates_auth.outputs.token }}
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
           set -euo pipefail
