@@ -83,7 +83,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             backend: Backend::Auto,
-            cache_dir: None,
+            cache_dir: std::env::var_os("JACOBI_CACHE_DIR").map(PathBuf::from),
             enable_disk_cache: true,
             auto_download: std::env::var_os("JACOBI_OFFLINE").is_none()
                 && std::env::var_os("VECTOR_OFFLINE").is_none(),
@@ -611,6 +611,11 @@ impl Engine {
         use_spmd: bool,
         use_disk_cache: bool,
     ) -> Result<Rc<LoadedExecutable>> {
+        if std::env::var_os("JACOBI_DUMP_MLIR").is_some() {
+            for (ln, line) in mlir.lines().enumerate() {
+                eprintln!("{:4}: {}", ln + 1, line);
+            }
+        }
         let flags = std::env::var("XLA_FLAGS").unwrap_or_default();
         let keyed = format!(
             "{}\n{:?}\n{}\nr={}p={}s={}\n{}",

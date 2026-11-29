@@ -3603,3 +3603,162 @@ fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
     assert!(g_vals.iter().all(|v| v.is_finite() && *v > 0.0));
     Ok(())
 }
+
+#[test]
+fn cond_custom_vjp_remat_inside_checkpointed_for_loop() -> Result<()> {
+    init_cpu();
+    manual_seed(2026);
+
+    let x0 = Tensor::randn(&[2, 4]);
+    let w = Tensor::randn(&[6, 4, 4]) * 0.2;
+    let ranks = Tensor::from_i32(&[0, 3, 1, 4, 2, 5], &[6]);
+    let active = Tensor::scalar_i32(4);
+
+    let run_loop = jit(|(xi, wi, act): (Tensor, Tensor, Tensor)| {
+        value_and_grad(
+            |(x, p): (Tensor, Tensor)| {
+                let y = for_loop(6, x, |i, state| {
+                    let r = ranks.dynamic_slice(&i, 1).squeeze(0);
+                    let w_i = p.dynamic_slice(&i, 1).squeeze(0);
+                    let active_flag = r.lt(&act);
+                    cond(
+                        &active_flag,
+                        &state,
+                        |s| {
+                            remat(
+                                |st| {
+                                    let proj = custom_vjp(
+                                        &(st, w_i.clone()),
+                                        |(a, b)| {
+                                            let out = a.matmul(&b);
+                                            (out, (a, b))
+                                        },
+                                        |(a, b), dout| {
+                                            (
+                                                dout.matmul(&b.transpose()),
+                                                a.transpose().matmul(&dout),
+                                            )
+                                        },
+                                    );
+                                    &state + &proj.tanh() * 0.5
+                                },
+                                &s,
+                            )
+                        },
+                        |s| s,
+                    )
+                });
+                (&y * &y).mean()
+            },
+            &(xi, wi),
+        )
+    });
+
+    let run_unrolled = jit(|(xi, wi): (Tensor, Tensor)| {
+        value_and_grad(
+            |(x, p): (Tensor, Tensor)| {
+                let rank_vals = [0i32, 3, 1, 4, 2, 5];
+                let mut state = x;
+                for (idx, &rv) in rank_vals.iter().enumerate() {
+                    if rv < 4 {
+                        let w_i = p.index(idx as isize);
+                        state = &state + &state.matmul(&w_i).tanh() * 0.5;
+                    }
+                }
+                (&state * &state).mean()
+            },
+            &(xi, wi),
+        )
+    });
+
+    let (l_loop, (dx_loop, dw_loop)) = run_loop.call((x0.clone(), w.clone(), active))?;
+    let (l_ref, (dx_ref, dw_ref)) = run_unrolled.call((x0, w))?;
+    assert!((l_loop.item()? - l_ref.item()?).abs() < 1e-5);
+    assert_close(&dx_loop.to_vec_f32()?, &dx_ref.to_vec_f32()?, 1e-4);
+    assert_close(&dw_loop.to_vec_f32()?, &dw_ref.to_vec_f32()?, 1e-4);
+    Ok(())
+}
+
+#[test]
+fn scatter_rows_masked_attention_optim_and_grown_io() -> Result<()> {
+    init_cpu();
+    manual_seed(314);
+
+    let base = Tensor::zeros(&[4, 3]);
+    let idx = Tensor::from_i32(&[1, 4, 1, -1, 3], &[5]);
+    let upd = Tensor::from_f32(
+        &[
+            1.0, 2.0, 3.0, 99.0, 99.0, 99.0, 4.0, 5.0, 6.0, 88.0, 88.0, 88.0, 7.0, 8.0, 9.0,
+        ],
+        &[5, 3],
+    );
+    let out = base.scatter_add_rows(&idx, &upd);
+    assert_close(
+        &out.to_vec_f32()?,
+        &[0.0, 0.0, 0.0, 5.0, 7.0, 9.0, 0.0, 0.0, 0.0, 7.0, 8.0, 9.0],
+        1e-5,
+    );
+    let (db, du) = grad(
+        |(b, u): (Tensor, Tensor)| b.scatter_add_rows(&idx, &u).sum(),
+        &(base, upd),
+    );
+    assert_close(&db.to_vec_f32()?, &[1.0; 12], 1e-5);
+    assert_close(
+        &du.to_vec_f32()?,
+        &[
+            1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+        ],
+        1e-5,
+    );
+
+    let q = Tensor::randn(&[2, 4, 6, 8]);
+    let k = Tensor::randn(&[2, 2, 6, 8]);
+    let v = Tensor::randn(&[2, 2, 6, 12]);
+    let mask = Tensor::ones(&[2, 1, 6, 6]).gt_scalar(0.0);
+    let lens = Tensor::from_i32(&[4, 6], &[2]);
+    let attn = nn::flash_attention_masked(&q, &k, &v, Some(&mask), Some(&lens), Some(&lens), None);
+    assert_eq!(attn.shape(), vec![2, 4, 6, 12]);
+    let tail = attn.index(0).slice_axis(1, 4, 6).to_vec_f32()?;
+    assert!(tail.iter().all(|&x| x.abs() < 1e-6));
+
+    let lin = Linear::new(4, 3);
+    let opt = AdamW::new(&lin, 0.01).betas(0.9, 0.95).weight_decay(0.1);
+    let step_fn = jit(
+        |(mut m, mut o, x, lr): (Linear, AdamW<Linear>, Tensor, Tensor)| {
+            let (loss, mut g) =
+                value_and_grad(|mod_: Linear| mod_.forward(&x).powf(2.0).mean(), &m);
+            let gnorm = optim::clip_grad_norm_with_norm(&mut g, 1.0);
+            o.set_lr_tensor(lr);
+            o.step(&mut m, &g);
+            (m, o, loss, gnorm)
+        },
+    );
+    let x = Tensor::randn(&[8, 4]);
+    let lr0 = optim::wsd_cosine_schedule(1e-2, 5, 10, 100, 20, 5e-4);
+    assert!((lr0 - 5e-3).abs() < 1e-9);
+    let lr_mid = optim::wsd_cosine_schedule(1e-2, 50, 10, 100, 20, 5e-4);
+    assert!((lr_mid - 1e-2).abs() < 1e-9);
+    let lr_end = optim::wsd_cosine_schedule(1e-2, 100, 10, 100, 20, 5e-4);
+    assert!((lr_end - 5e-4).abs() < 1e-9);
+    let (_lin2, _opt2, l1, gn) = step_fn.call((lin, opt, x, Tensor::scalar(lr0)))?;
+    assert!(l1.item()?.is_finite() && gn.item()?.is_finite() && gn.item()? >= 0.0);
+
+    let small = Linear::new(4, 3);
+    let big = Linear::new(6, 5);
+    let tmp = std::env::temp_dir().join(format!("jacobi_grown_{}.safetensors", std::process::id()));
+    jacobi::io::safetensors::save_atomic(&small, &tmp)?;
+    let loaded_map = jacobi::io::safetensors::load_map(&tmp)?;
+    let grown = jacobi::io::safetensors::load_from_map_grown(&big, &loaded_map)?;
+    assert_eq!(grown.w.shape(), vec![6, 5]);
+    assert_close(
+        &grown
+            .w
+            .slice_axis(0, 0, 4)
+            .slice_axis(1, 0, 3)
+            .to_vec_f32()?,
+        &small.w.to_vec_f32()?,
+        1e-6,
+    );
+    let _ = std::fs::remove_file(&tmp);
+    Ok(())
+}

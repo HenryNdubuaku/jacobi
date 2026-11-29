@@ -46,7 +46,7 @@ impl DistributedConfig {
         }
         let num_str = match std::env::var("JACOBI_NUM_PROCESSES") {
             Ok(v) if !v.trim().is_empty() => v,
-            _ => return Ok(None),
+            _ => return Self::from_slurm_env(),
         };
         let num_processes: usize = num_str.trim().parse().map_err(|_| {
             Error::msg(format!(
@@ -87,6 +87,102 @@ impl DistributedConfig {
             process_id,
         }))
     }
+
+    fn from_slurm_env() -> Result<Option<Self>> {
+        let ntasks: usize = match std::env::var("SLURM_NTASKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            Some(n) if n > 1 => n,
+            _ => return Ok(None),
+        };
+        let proc_id: usize = std::env::var("SLURM_PROCID")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .ok_or_else(|| Error::msg("SLURM_PROCID must be set when SLURM_NTASKS > 1"))?;
+        if proc_id >= ntasks {
+            return Err(Error::msg(format!(
+                "SLURM_PROCID ({}) must be < SLURM_NTASKS ({})",
+                proc_id, ntasks
+            )));
+        }
+        let coordinator_addr = if let Ok(addr) = std::env::var("JACOBI_COORDINATOR_ADDR") {
+            if !addr.trim().is_empty() {
+                addr.trim().to_string()
+            } else {
+                resolve_slurm_coordinator()?
+            }
+        } else {
+            resolve_slurm_coordinator()?
+        };
+        Ok(Some(Self {
+            coordinator_addr,
+            num_processes: ntasks,
+            process_id: proc_id,
+        }))
+    }
+}
+
+fn resolve_slurm_coordinator() -> Result<String> {
+    let port = std::env::var("MASTER_PORT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SLURM_JOB_ID")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|id| (20000 + (id % 10000)).to_string())
+        })
+        .unwrap_or_else(|| "29500".to_string());
+    if let Ok(master) = std::env::var("MASTER_ADDR") {
+        let m = master.trim();
+        if !m.is_empty() {
+            if m.contains(':') {
+                return Ok(m.to_string());
+            }
+            return Ok(format!("{m}:{port}"));
+        }
+    }
+    let nodelist = std::env::var("SLURM_STEP_NODELIST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SLURM_JOB_NODELIST")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            Error::msg(
+                "SLURM_STEP_NODELIST, SLURM_JOB_NODELIST, or MASTER_ADDR must be set when SLURM_NTASKS > 1",
+            )
+        })?;
+    let host = first_slurm_host(&nodelist);
+    Ok(format!("{host}:{port}"))
+}
+
+fn first_slurm_host(nodelist: &str) -> String {
+    if let Ok(out) = std::process::Command::new("scontrol")
+        .args(["show", "hostnames", nodelist])
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(text) = String::from_utf8(out.stdout) {
+                if let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+                    return first.to_string();
+                }
+            }
+        }
+    }
+    let first_part = nodelist.split(',').next().unwrap_or(nodelist).trim();
+    if let Some(open) = first_part.find('[') {
+        let prefix = &first_part[..open];
+        let rest = &first_part[open + 1..];
+        let inner = rest.split(']').next().unwrap_or("");
+        let first_range = inner.split(',').next().unwrap_or("");
+        let first_num = first_range.split('-').next().unwrap_or("");
+        return format!("{prefix}{first_num}");
+    }
+    first_part.to_string()
 }
 
 #[derive(Debug)]

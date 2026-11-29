@@ -202,6 +202,37 @@ impl SentencePiece {
         self.pieces.get(id as usize).map(|p| p.piece.as_str())
     }
 
+    pub fn piece_score(&self, id: u32) -> Option<f32> {
+        self.pieces.get(id as usize).map(|p| p.score)
+    }
+
+    pub fn piece_type_id(&self, id: u32) -> Option<u8> {
+        self.pieces.get(id as usize).map(|p| p.kind as u8)
+    }
+
+    pub fn pieces(&self) -> Vec<(&str, f32, u8)> {
+        self.pieces
+            .iter()
+            .map(|p| (p.piece.as_str(), p.score, p.kind as u8))
+            .collect()
+    }
+
+    pub fn add_dummy_prefix(&self) -> bool {
+        self.add_dummy_prefix
+    }
+
+    pub fn byte_fallback(&self) -> bool {
+        self.byte_fallback
+    }
+
+    pub fn remove_extra_whitespaces(&self) -> bool {
+        self.remove_extra_whitespaces
+    }
+
+    pub fn escape_whitespaces(&self) -> bool {
+        self.escape_whitespaces
+    }
+
     pub fn encode(&self, text: &str) -> Vec<u32> {
         self.encode_with_offsets(text)
             .into_iter()

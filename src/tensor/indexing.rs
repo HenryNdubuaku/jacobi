@@ -437,6 +437,109 @@ impl Tensor {
         self.scatter_nd(axis, indices, updates, false)
     }
 
+    pub fn scatter_add_rows(&self, indices: &Tensor, updates: &Tensor) -> Self {
+        self.scatter_rows_impl(indices, updates, true)
+    }
+
+    pub fn scatter_set_rows(&self, indices: &Tensor, updates: &Tensor) -> Self {
+        self.scatter_rows_impl(indices, updates, false)
+    }
+
+    fn scatter_rows_impl(&self, indices: &Tensor, updates: &Tensor, is_add: bool) -> Self {
+        let eng = match find_engine(&[self, indices, updates]) {
+            Ok(e) => e,
+            Err(e) => return Self::from_error(e),
+        };
+        let label = if is_add {
+            "scatter_add_rows"
+        } else {
+            "scatter_set_rows"
+        };
+        trace_or_eager(eng.as_ref(), |tr| {
+            let x = tr.lift(self)?;
+            let idx = tr.lift(indices)?;
+            let upd = tr.lift(updates)?;
+            let xper = per_shape(&x);
+            let iper = per_shape(&idx);
+            let uper = per_shape(&upd);
+            if xper.is_empty() {
+                return Err(Error::msg(format!("{} expects target rank >= 1", label)));
+            }
+            if iper.len() != 1 {
+                return Err(Error::msg(format!(
+                    "{} expects 1D indices, got {:?}",
+                    label, iper
+                )));
+            }
+            if uper.len() != xper.len() || uper[0] != iper[0] || uper[1..] != xper[1..] {
+                return Err(Error::msg(format!(
+                    "{} shape mismatch: target {:?}, indices {:?}, updates {:?}",
+                    label, xper, iper, uper
+                )));
+            }
+            let p1 = crate::ir::graph::Graph::batch_prefix(&x, &idx);
+            let prefix = if upd.bdims > p1.len() {
+                upd.val.shape[..upd.bdims].to_vec()
+            } else {
+                p1
+            };
+            let bdims = prefix.len();
+            let xv = tr.graph.align(&x, &prefix, &xper);
+            let iv = tr.graph.align(&idx, &prefix, &iper);
+            let uv = tr.graph.align(&upd, &prefix, &uper);
+            let op = if is_add {
+                OpKind::Scatter
+            } else {
+                OpKind::ScatterSet
+            };
+            if bdims == 0 {
+                let idx_i64 = tr.graph.convert(&iv, Dtype::I64);
+                let out = tr.graph.emit(
+                    op,
+                    vec![xv.id, idx_i64.id, uv.id],
+                    xv.shape.clone(),
+                    xv.dtype,
+                );
+                return Ok(BVal { val: out, bdims: 0 });
+            }
+            let b_prod: usize = prefix.iter().product();
+            let n_rows = xper[0];
+            let m_rows = iper[0];
+            let flat_i = tr.graph.reshape(&iv, vec![b_prod, m_rows]);
+            let i_i64 = tr.graph.convert(&flat_i, Dtype::I64);
+            let zero_i64 = tr.graph.constant(0.0, Dtype::I64);
+            let max_i64 = tr.graph.constant(n_rows as f64, Dtype::I64);
+            let zero_b = tr.graph.broadcast(&zero_i64, &[b_prod, m_rows]);
+            let max_b = tr.graph.broadcast(&max_i64, &[b_prod, m_rows]);
+            let ge0 = tr.graph.compare("GE", &i_i64, &zero_b);
+            let lt_n = tr.graph.compare("LT", &i_i64, &max_b);
+            let valid = tr.graph.ewise("and", ge0, lt_n)?;
+            let batch_idx = tr.graph.iota_along(&[b_prod, m_rows], 0, Dtype::I64);
+            let stride = tr.graph.constant(n_rows as f64, Dtype::I64);
+            let offset = tr.graph.ewise("multiply", batch_idx, stride)?;
+            let valid_idx = tr.graph.ewise("add", offset, i_i64)?;
+            let oob = tr.graph.constant((b_prod * n_rows) as f64, Dtype::I64);
+            let oob_b = tr.graph.broadcast(&oob, &[b_prod, m_rows]);
+            let masked_idx = tr.graph.select(&valid, &valid_idx, &oob_b);
+            let flat_idx = tr.graph.reshape(&masked_idx, vec![b_prod * m_rows]);
+
+            let mut flat_x_shape = vec![b_prod * n_rows];
+            flat_x_shape.extend_from_slice(&xper[1..]);
+            let flat_x = tr.graph.reshape(&xv, flat_x_shape.clone());
+            let mut flat_u_shape = vec![b_prod * m_rows];
+            flat_u_shape.extend_from_slice(&uper[1..]);
+            let flat_u = tr.graph.reshape(&uv, flat_u_shape);
+            let scattered = tr.graph.emit(
+                op,
+                vec![flat_x.id, flat_idx.id, flat_u.id],
+                flat_x_shape,
+                xv.dtype,
+            );
+            let out = tr.graph.reshape(&scattered, xv.shape.clone());
+            Ok(BVal { val: out, bdims })
+        })
+    }
+
     fn scatter_nd(&self, axis: usize, indices: &Tensor, updates: &Tensor, is_add: bool) -> Self {
         let eng = match find_engine(&[self, indices, updates]) {
             Ok(e) => e,

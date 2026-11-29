@@ -10,8 +10,8 @@ mod sequential;
 pub use attention::{KvCache, MultiheadAttention, RoPE};
 pub use conv::{Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d};
 pub use flash_attention::{
-    causal_mask, cudnn_fmha_custom_call, flash_attention, flash_attention_varlen, kv_cache_mask,
-    scaled_dot_product_attention,
+    causal_mask, cudnn_fmha_custom_call, flash_attention, flash_attention_masked,
+    flash_attention_varlen, kv_cache_mask, scaled_dot_product_attention,
 };
 pub use functional::{
     bce_with_logits, chunked_cross_entropy, chunked_lm_head_loss, chunked_lm_head_loss_tn,

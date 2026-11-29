@@ -137,6 +137,86 @@ pub fn load_into<M: Module>(template: &M, path: impl AsRef<Path>) -> Result<M> {
     load_from_map(template, &map)
 }
 
+pub fn load_from_map_grown<M: Module>(template: &M, map: &BTreeMap<String, Tensor>) -> Result<M> {
+    let named = named_leaves(template);
+    let mut loaded = Vec::with_capacity(named.len());
+    for (name, orig) in named {
+        let Some(src) = map.get(&name) else {
+            loaded.push(orig);
+            continue;
+        };
+        let src_cast = if src.dtype() != orig.dtype() {
+            src.to_dtype(orig.dtype())
+        } else {
+            src.clone()
+        };
+        if src_cast.shape() == orig.shape() {
+            loaded.push(src_cast);
+            continue;
+        }
+        let s_shape = src_cast.shape();
+        let t_shape = orig.shape();
+        if s_shape.len() != t_shape.len() {
+            loaded.push(orig);
+            continue;
+        }
+        let mut copy_shape = Vec::with_capacity(t_shape.len());
+        for (&sd, &td) in s_shape.iter().zip(&t_shape) {
+            copy_shape.push(sd.min(td));
+        }
+        let mut cropped = src_cast;
+        for (axis, (&sd, &cd)) in s_shape.iter().zip(&copy_shape).enumerate() {
+            if cd < sd {
+                cropped = cropped.slice_axis(axis, 0, cd);
+            }
+        }
+        let out = if copy_shape == t_shape {
+            cropped
+        } else {
+            let src_host = cropped.to_host()?;
+            let dst_host = orig.to_host()?;
+            let mut dst_f32 = dst_host.to_vec_f32();
+            let src_f32 = src_host.to_vec_f32();
+            copy_nd_prefix(&src_f32, &copy_shape, &mut dst_f32, &t_shape);
+            Tensor::from_f32(&dst_f32, &t_shape).to_dtype(orig.dtype())
+        };
+        loaded.push(out);
+    }
+    unflatten(template, &loaded)
+}
+
+fn copy_nd_prefix(src: &[f32], src_shape: &[usize], dst: &mut [f32], dst_shape: &[usize]) {
+    let rank = src_shape.len();
+    if rank == 0 {
+        if !src.is_empty() && !dst.is_empty() {
+            dst[0] = src[0];
+        }
+        return;
+    }
+    let mut src_strides = vec![1usize; rank];
+    let mut dst_strides = vec![1usize; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        src_strides[d] = src_strides[d + 1] * src_shape[d + 1];
+        dst_strides[d] = dst_strides[d + 1] * dst_shape[d + 1];
+    }
+    let total: usize = src_shape.iter().product();
+    let mut coords = vec![0usize; rank];
+    for &val in src.iter().take(total) {
+        let mut dst_idx = 0usize;
+        for d in 0..rank {
+            dst_idx += coords[d] * dst_strides[d];
+        }
+        dst[dst_idx] = val;
+        for d in (0..rank).rev() {
+            coords[d] += 1;
+            if coords[d] < src_shape[d] {
+                break;
+            }
+            coords[d] = 0;
+        }
+    }
+}
+
 pub fn save<M: Module>(tree: &M, path: impl AsRef<Path>) -> Result<()> {
     save_impl(tree, None, path.as_ref())
 }
@@ -147,6 +227,52 @@ pub fn save_with_metadata<M: Module>(
     path: impl AsRef<Path>,
 ) -> Result<()> {
     save_impl(tree, Some(metadata), path.as_ref())
+}
+
+pub fn save_atomic<M: Module>(tree: &M, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    let tmp = atomic_tmp_path(path);
+    save_impl(tree, None, &tmp)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn save_with_metadata_atomic<M: Module>(
+    tree: &M,
+    metadata: HashMap<String, String>,
+    path: impl AsRef<Path>,
+) -> Result<()> {
+    let path = path.as_ref();
+    let tmp = atomic_tmp_path(path);
+    save_impl(tree, Some(metadata), &tmp)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn save_map_atomic(tensors: &BTreeMap<String, Tensor>, path: impl AsRef<Path>) -> Result<()> {
+    save_map_with_metadata_atomic(tensors, None, path)
+}
+
+pub fn save_map_with_metadata_atomic(
+    tensors: &BTreeMap<String, Tensor>,
+    metadata: Option<HashMap<String, String>>,
+    path: impl AsRef<Path>,
+) -> Result<()> {
+    let path = path.as_ref();
+    let tmp = atomic_tmp_path(path);
+    save_map_with_metadata(tensors, metadata, &tmp)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn atomic_tmp_path(path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let mut name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "checkpoint".into());
+    name.push(format!(".tmp.{pid}"));
+    path.with_file_name(name)
 }
 
 fn save_impl<M: Module>(

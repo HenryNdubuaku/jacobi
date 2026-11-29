@@ -45,6 +45,10 @@ impl<M: Module> Sgd<M> {
         self.lr = Tensor::scalar(lr);
     }
 
+    pub fn set_lr_tensor(&mut self, lr: Tensor) {
+        self.lr = lr;
+    }
+
     pub fn step(&mut self, model: &mut M, grads: &M) {
         let eff_grads = if self.weight_decay != 0.0 {
             module_zip_map(grads, model, |g, p| g + p * self.weight_decay)
@@ -156,6 +160,10 @@ impl<M: Module> Adam<M> {
         self.lr = Tensor::scalar(lr);
     }
 
+    pub fn set_lr_tensor(&mut self, lr: Tensor) {
+        self.lr = lr;
+    }
+
     pub fn step(&mut self, model: &mut M, grads: &M) {
         let next_step = &self.step + 1.0;
         let b1 = self.beta1;
@@ -260,6 +268,10 @@ impl<M: Module> AdamW<M> {
         self.inner.set_lr(lr);
     }
 
+    pub fn set_lr_tensor(&mut self, lr: Tensor) {
+        self.inner.set_lr_tensor(lr);
+    }
+
     pub fn step(&mut self, model: &mut M, grads: &M) {
         self.inner.step(model, grads);
     }
@@ -323,6 +335,10 @@ impl<M: Module> RMSprop<M> {
 
     pub fn set_lr(&mut self, lr: f64) {
         self.lr = Tensor::scalar(lr);
+    }
+
+    pub fn set_lr_tensor(&mut self, lr: Tensor) {
+        self.lr = lr;
     }
 
     pub fn step(&mut self, model: &mut M, grads: &M) {
