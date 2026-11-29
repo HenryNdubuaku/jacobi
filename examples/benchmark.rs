@@ -42,14 +42,27 @@ impl BenchNet {
 }
 
 fn main() -> Result<()> {
-    let steps: usize = std::env::args()
-        .nth(1)
+    let args: Vec<String> = std::env::args().collect();
+    let steps: usize = args
+        .as_slice()
+        .get(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(200);
-    println!(
-        "{} full-batch steps of a 1-1024-1024-1 tanh net on 2048 points of sin(x), f32",
-        steps
-    );
+    let eff_rank: Option<usize> = args
+        .windows(2)
+        .find(|w| w[0] == "--efficient")
+        .and_then(|w| w[1].parse().ok());
+    if let Some(r) = eff_rank {
+        println!(
+            "{} full-batch steps of a 1-1024-1024-1 tanh net on 2048 points of sin(x), f32 (efficient_grad r={})",
+            steps, r
+        );
+    } else {
+        println!(
+            "{} full-batch steps of a 1-1024-1024-1 tanh net on 2048 points of sin(x), f32",
+            steps
+        );
+    }
 
     let mut backends = vec![Backend::Cpu];
     if let Ok(path) = std::env::var("PJRT_PLUGIN_PATH") {
@@ -77,10 +90,22 @@ fn main() -> Result<()> {
                 let targets = inputs.sin();
                 let net = BenchNet::init(1024);
                 let before = net.loss(&inputs, &targets);
-                let trained = for_loop(steps, net, |_step, m| {
-                    let g = grad(|p| p.loss(&inputs, &targets), &m);
-                    m.update(&g, 0.001)
-                });
+                let trained = if let Some(rank) = eff_rank {
+                    let opt0 = EfficientAdamW::new(&net, 0.0004, rank)
+                        .weight_decay(0.0)
+                        .update_proj_gap(20);
+                    let (m_out, _) = for_loop(steps, (net, opt0), |_step, (mut m, mut o)| {
+                        let (_, g) = o.value_and_grad(|p| p.loss(&inputs, &targets), &m);
+                        o.step(&mut m, &g);
+                        (m, o)
+                    });
+                    m_out
+                } else {
+                    for_loop(steps, net, |_step, m| {
+                        let g = grad(|p| p.loss(&inputs, &targets), &m);
+                        m.update(&g, 0.001)
+                    })
+                };
                 let after = trained.loss(&inputs, &targets);
                 (before, after)
             });
