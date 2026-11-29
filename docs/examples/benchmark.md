@@ -37,7 +37,8 @@ All production benchmarks run at 4,096 token context length in FP8 using native 
 | Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 256 | 178.88 GB | 175,064.6 tok/s |
 | Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW) | FP8 | 192 | 775.36 GB | 53,765.1 tok/s |
 | Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW) | FP8 | 256 | 926.00 GB | 53,475.6 tok/s |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 256 | 840.48 GB | 52,258.4 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 256 | 810.24 GB | 51,786.8 tok/s |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 320 | 983.04 GB | 51,897.5 tok/s |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 256 | 1,520.96 GB | 146,888.0 tok/s |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 16 | 2,219.20 GB | 22,023.3 tok/s |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Expert Parallel | Train (EfficientAdamW rank 32) | FP8 | 32 | 1,848.16 GB | 12,448.8 tok/s |
