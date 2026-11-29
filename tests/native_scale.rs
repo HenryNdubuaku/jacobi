@@ -570,3 +570,50 @@ fn test_all_to_all_axis_and_moe_all_to_all_exact_forward_and_grad() {
         }
     }
 }
+
+#[test]
+fn test_for_loop_inplace_scatter_outer_grad_exact() {
+    let _eng = cpu_engine();
+    manual_seed(123);
+
+    let (l, b, h) = (6, 4, 8);
+    let x0 = randn(&[b, h]) * 0.2;
+    let w = randn(&[l, h, h]) * 0.2;
+
+    // Looped layers (visit each weight twice: 0,1,2,3,4,5,0,1,2,3,4,5) to verify both
+    // disjoint and overlapping slice scatter-add accumulation in `vjp_checkpointed_while`.
+    let loop_fn = |(x, w): (Tensor, Tensor)| {
+        let out = for_loop(l * 2, x, |step, st| {
+            let idx = step.modulo(&Tensor::full(&[], l as f64, Dtype::I64));
+            let wl = w.dynamic_slice(&idx, 1).squeeze(0);
+            (&st + st.matmul(&wl).tanh()) * 0.9
+        });
+        (&out * &out).mean()
+    };
+    let unrolled_fn = |(x, w): (Tensor, Tensor)| {
+        let mut st = x;
+        for step in 0..(l * 2) {
+            let idx = step % l;
+            let wl = w.slice_axis(0, idx, idx + 1).squeeze(0);
+            st = (&st + st.matmul(&wl).tanh()) * 0.9;
+        }
+        (&st * &st).mean()
+    };
+
+    let (ll, (gxl, gwl)) = value_and_grad(loop_fn, &(x0.clone(), w.clone()));
+    let (lu, (gxu, gwu)) = value_and_grad(unrolled_fn, &(x0, w));
+    assert!(
+        (ll.to_vec_f32().unwrap()[0] - lu.to_vec_f32().unwrap()[0]).abs() < 1e-5,
+        "loss mismatch"
+    );
+    for (name, a, b) in [("dx", gxl, gxu), ("dw", gwl, gwu)] {
+        let err = a
+            .to_vec_f32()
+            .unwrap()
+            .iter()
+            .zip(b.to_vec_f32().unwrap())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err < 1e-5, "{name} mismatch: {err}");
+    }
+}

@@ -210,8 +210,7 @@ impl Gemma4Model {
     fn lin(&self, cfg: &Gemma4Config, inp: &Tensor, w: &Tensor) -> Tensor {
         if cfg.use_fp8 && cfg.native_fp8_dot {
             let lim = Dtype::F8E4M3FN.max_finite();
-            inp.to_f32()
-                .clamp(-lim, lim)
+            inp.clamp(-lim, lim)
                 .cast(Dtype::F8E4M3FN)
                 .matmul_in(w, Dtype::BF16)
         } else if cfg.use_fp8 {

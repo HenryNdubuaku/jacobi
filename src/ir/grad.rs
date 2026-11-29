@@ -326,15 +326,24 @@ impl Graph {
             };
             g_state_inits.push(g0);
         }
+        let fp8_grad_acc_enabled =
+            std::env::var("JACOBI_FP8_GRAD_ACC").ok().as_deref() != Some("0");
         let mut g_outer_inits: Vec<Val> = Vec::with_capacity(outer_ids.len());
+        let mut outer_fp8_scaled: Vec<bool> = Vec::with_capacity(outer_ids.len());
         for &oid in &outer_ids {
             let ov = self.val(oid);
-            let acc_dt = if ov.dtype.is_fp8_or_fp4() {
+            let numel: usize = ov.shape.iter().product::<usize>().max(1);
+            let use_fp8_acc =
+                fp8_grad_acc_enabled && ov.dtype.is_fp8_or_fp4() && numel >= 16_777_216;
+            let acc_dt = if use_fp8_acc {
+                Dtype::F8E5M2
+            } else if ov.dtype.is_fp8_or_fp4() {
                 Dtype::BF16
             } else {
                 ov.dtype
             };
             g_outer_inits.push(self.zeros(&ov.shape, acc_dt));
+            outer_fp8_scaled.push(use_fp8_acc);
         }
 
         // Build reverse While loop body.
@@ -540,19 +549,108 @@ impl Graph {
             };
             rev_results.push(next_g.id);
         }
+        const FP8_GRAD_SCALE: f64 = 256.0;
+        const FP8_GRAD_INV_SCALE: f64 = 1.0 / 256.0;
         for (j, &oid) in outer_ids.iter().enumerate() {
             let next_g = match step_cot.get(&oid) {
                 Some(contrib) => {
                     let target_dt = g_outer_args[j].dtype;
-                    let c = if contrib.dtype != target_dt
-                        && target_dt.is_float()
-                        && !target_dt.is_fp8_or_fp4()
-                    {
-                        self.convert(contrib, target_dt)
+                    if outer_fp8_scaled[j] {
+                        if let Some(scatters) = self.extract_zero_scatters(contrib.id) {
+                            let mut cur = g_outer_args[j].clone();
+                            for (idx_id, upd_id) in scatters {
+                                let upd = self.val(upd_id);
+                                let old_f8 = self.emit(
+                                    OpKind::Gather(1),
+                                    vec![cur.id, idx_id],
+                                    upd.shape.clone(),
+                                    Dtype::F8E5M2,
+                                );
+                                let old_bf16 = self.convert(&old_f8, Dtype::BF16);
+                                let inv_c = self.constant(FP8_GRAD_INV_SCALE, Dtype::BF16);
+                                let inv_s = self.broadcast(&inv_c, &upd.shape);
+                                let old_unscaled = self.ewise("multiply", old_bf16, inv_s)?;
+                                let upd_bf16 = if upd.dtype != Dtype::BF16 {
+                                    self.convert(&upd, Dtype::BF16)
+                                } else {
+                                    upd
+                                };
+                                let sum_bf16 = self.ewise("add", old_unscaled, upd_bf16)?;
+                                let s_c = self.constant(FP8_GRAD_SCALE, Dtype::BF16);
+                                let s = self.broadcast(&s_c, &sum_bf16.shape);
+                                let scaled = self.ewise("multiply", sum_bf16, s)?;
+                                let lim = Dtype::F8E5M2.max_finite();
+                                let lo_c = self.constant(-lim, Dtype::BF16);
+                                let lo = self.broadcast(&lo_c, &scaled.shape);
+                                let hi_c = self.constant(lim, Dtype::BF16);
+                                let hi = self.broadcast(&hi_c, &scaled.shape);
+                                let above_lo = self.ewise("maximum", scaled, lo)?;
+                                let clamped = self.ewise("minimum", above_lo, hi)?;
+                                let new_f8 = self.convert(&clamped, Dtype::F8E5M2);
+                                cur = self.emit(
+                                    OpKind::ScatterSet,
+                                    vec![cur.id, idx_id, new_f8.id],
+                                    cur.shape.clone(),
+                                    Dtype::F8E5M2,
+                                );
+                            }
+                            cur
+                        } else {
+                            let old_bf16 = self.convert(&g_outer_args[j], Dtype::BF16);
+                            let inv_c = self.constant(FP8_GRAD_INV_SCALE, Dtype::BF16);
+                            let inv_s = self.broadcast(&inv_c, &old_bf16.shape);
+                            let old_unscaled = self.ewise("multiply", old_bf16, inv_s)?;
+                            let c_bf16 = if contrib.dtype != Dtype::BF16 {
+                                self.convert(contrib, Dtype::BF16)
+                            } else {
+                                contrib.clone()
+                            };
+                            let sum_bf16 = self.ewise("add", old_unscaled, c_bf16)?;
+                            let s_c = self.constant(FP8_GRAD_SCALE, Dtype::BF16);
+                            let s = self.broadcast(&s_c, &sum_bf16.shape);
+                            let scaled = self.ewise("multiply", sum_bf16, s)?;
+                            let lim = Dtype::F8E5M2.max_finite();
+                            let lo_c = self.constant(-lim, Dtype::BF16);
+                            let lo = self.broadcast(&lo_c, &scaled.shape);
+                            let hi_c = self.constant(lim, Dtype::BF16);
+                            let hi = self.broadcast(&hi_c, &scaled.shape);
+                            let above_lo = self.ewise("maximum", scaled, lo)?;
+                            let clamped = self.ewise("minimum", above_lo, hi)?;
+                            self.convert(&clamped, Dtype::F8E5M2)
+                        }
+                    } else if let Some(scatters) = self.extract_zero_scatters(contrib.id) {
+                        // In-place O(1) scatter-add directly into g_outer_args[j], avoiding a
+                        // full `[L, ...]` zero buffer + full-tensor elementwise add every layer.
+                        let mut cur = g_outer_args[j].clone();
+                        for (idx_id, upd_id) in scatters {
+                            let upd = self.val(upd_id);
+                            let u = if upd.dtype != target_dt
+                                && target_dt.is_float()
+                                && !target_dt.is_fp8_or_fp4()
+                            {
+                                self.convert(&upd, target_dt)
+                            } else {
+                                upd
+                            };
+                            cur = self.emit(
+                                OpKind::Scatter,
+                                vec![cur.id, idx_id, u.id],
+                                cur.shape.clone(),
+                                target_dt,
+                            );
+                        }
+                        cur
                     } else {
-                        contrib.clone()
-                    };
-                    self.ewise("add", g_outer_args[j].clone(), c)?
+                        let c = if contrib.dtype != target_dt
+                            && target_dt.is_float()
+                            && !target_dt.is_fp8_or_fp4()
+                        {
+                            self.convert(contrib, target_dt)
+                        } else {
+                            contrib.clone()
+                        };
+                        self.ewise("add", g_outer_args[j].clone(), c)?
+                    }
                 }
                 None => g_outer_args[j].clone(),
             };
@@ -601,12 +699,18 @@ impl Graph {
         }
         for (j, &oid) in outer_ids.iter().enumerate() {
             let g0 = &g_outer_inits[j];
-            let d_outer = self.emit(
+            let mut d_outer = self.emit(
                 OpKind::Proj(1 + float_state_indices.len() + j),
                 vec![rev_w.id],
                 g0.shape.clone(),
                 g0.dtype,
             );
+            if outer_fp8_scaled[j] {
+                let bf16 = self.convert(&d_outer, Dtype::BF16);
+                let inv_c = self.constant(FP8_GRAD_INV_SCALE, Dtype::BF16);
+                let inv_s = self.broadcast(&inv_c, &bf16.shape);
+                d_outer = self.ewise("multiply", bf16, inv_s)?;
+            }
             contribs.push((oid, d_outer));
         }
         Ok(contribs)
@@ -1809,8 +1913,8 @@ impl Graph {
             }
             OpKind::Dot(lb, rb, lc, rc, precision) => {
                 let (a, b) = (&ins[0], &ins[1]);
-                let da = self.dot_vjp_lhs(g, a, b, lb, rb, lc, rc, *precision);
-                let db = self.dot_vjp_rhs(g, a, b, lb, rb, lc, rc, *precision);
+                let da = self.dot_vjp_lhs(g, a, b, lb, rb, lc, rc, *precision)?;
+                let db = self.dot_vjp_rhs(g, a, b, lb, rb, lc, rc, *precision)?;
                 Ok(vec![(a.id, da), (b.id, db)])
             }
             OpKind::Select => {
@@ -1843,6 +1947,89 @@ impl Graph {
         }
     }
 
+    fn is_zero_val(&self, id: usize) -> bool {
+        match &self.nodes[id].kind {
+            OpKind::Constant(v) => *v == 0.0,
+            OpKind::Broadcast(_) => {
+                let ins = &self.nodes[id].inputs;
+                ins.len() == 1 && matches!(self.nodes[ins[0]].kind, OpKind::Constant(v) if v == 0.0)
+            }
+            _ => false,
+        }
+    }
+
+    fn extract_zero_scatters(&self, id: usize) -> Option<Vec<(usize, usize)>> {
+        match &self.nodes[id].kind {
+            OpKind::Scatter => {
+                let ins = &self.nodes[id].inputs;
+                if ins.len() == 3 && self.is_zero_val(ins[0]) {
+                    let idx_shape = &self.nodes[ins[1]].shape;
+                    let upd_shape = &self.nodes[ins[2]].shape;
+                    if idx_shape.len() == 1
+                        && !upd_shape.is_empty()
+                        && upd_shape[0] == idx_shape[0]
+                    {
+                        return Some(vec![(ins[1], ins[2])]);
+                    }
+                }
+                None
+            }
+            OpKind::Ewise(name) if name == "add" => {
+                let ins = &self.nodes[id].inputs;
+                if ins.len() == 2 {
+                    let mut left = self.extract_zero_scatters(ins[0])?;
+                    let right = self.extract_zero_scatters(ins[1])?;
+                    left.extend(right);
+                    return Some(left);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn use_dynamic_fp8_bwd(g: &Val, other: &Val) -> bool {
+        if g.dtype != Dtype::BF16 || other.dtype != Dtype::F8E4M3FN {
+            return false;
+        }
+        if std::env::var("JACOBI_FP8_BWD").ok().as_deref() == Some("0") {
+            return false;
+        }
+        matches!(
+            crate::runtime::backend_name().ok().as_deref(),
+            Some("cuda" | "tpu")
+        )
+    }
+
+    /// Dynamically quantize a `BF16` upstream cotangent `g` into `F8E4M3FN` using per-tensor
+    /// absmax scaling so backward FP8 Tensor Core GEMMs never underflow or overflow.
+    /// Returns `(g_fp8, inv_scale_bf16)` such that `g ≈ g_fp8 * inv_scale_bf16`.
+    fn quantize_fp8_dynamic(&mut self, g: &Val) -> Result<(Val, Val)> {
+        let g_f32 = self.convert(g, Dtype::F32);
+        let g_abs = self.unary("abs", &g_f32);
+        let all_axes: Vec<usize> = (0..g.shape.len()).collect();
+        let amax = if all_axes.is_empty() {
+            g_abs
+        } else {
+            self.reduce("maximum", 0.0, &g_abs, &all_axes)
+        };
+        let eps = self.constant(1e-12, Dtype::F32);
+        let safe_amax = self.ewise("maximum", amax, eps)?;
+        let fp8_max = self.constant(Dtype::F8E4M3FN.max_finite(), Dtype::F32);
+        let inv_scale_f32 = self.ewise("divide", safe_amax.clone(), fp8_max.clone())?;
+        let scale_f32 = self.ewise("divide", fp8_max.clone(), safe_amax)?;
+        let scale_b = self.broadcast(&scale_f32, &g.shape);
+        let g_scaled = self.ewise("multiply", g_f32, scale_b)?;
+        let lo_c = self.constant(-Dtype::F8E4M3FN.max_finite(), Dtype::F32);
+        let lo = self.broadcast(&lo_c, &g.shape);
+        let hi = self.broadcast(&fp8_max, &g.shape);
+        let above_lo = self.ewise("maximum", g_scaled, lo)?;
+        let clamped = self.ewise("minimum", above_lo, hi)?;
+        let g_fp8 = self.convert(&clamped, Dtype::F8E4M3FN);
+        let inv_scale_bf16 = self.convert(&inv_scale_f32, Dtype::BF16);
+        Ok((g_fp8, inv_scale_bf16))
+    }
+
     /// General dot_general VJP with respect to lhs `a`, supporting arbitrary higher-order derivatives!
     #[allow(clippy::too_many_arguments)]
     fn dot_vjp_lhs(
@@ -1855,7 +2042,7 @@ impl Graph {
         lc: &[usize],
         rc: &[usize],
         precision: Precision,
-    ) -> Val {
+    ) -> Result<Val> {
         let nb = lb.len();
         let a_free: Vec<usize> = (0..a.shape.len())
             .filter(|d| !lb.contains(d) && !lc.contains(d))
@@ -1867,7 +2054,12 @@ impl Graph {
         let g_batch: Vec<usize> = (0..nb).collect();
         let g_contract: Vec<usize> =
             (nb + a_free.len()..nb + a_free.len() + b_free.len()).collect();
-        let (gl, br, out_dtype) = if b.dtype.is_fp8_or_fp4() {
+        let mut rescale: Option<Val> = None;
+        let (gl, br, out_dtype) = if Self::use_dynamic_fp8_bwd(g, b) {
+            let (g_fp8, inv_scale) = self.quantize_fp8_dynamic(g)?;
+            rescale = Some(inv_scale);
+            (g_fp8, b.clone(), Dtype::BF16)
+        } else if b.dtype.is_fp8_or_fp4() {
             // Compute FP8/FP4 backward in accumulator precision (g.dtype, typically f32) to prevent underflow.
             let b_hi = self.convert(b, g.dtype);
             (g.clone(), b_hi, g.dtype)
@@ -1878,7 +2070,7 @@ impl Graph {
         } else {
             (g.clone(), b.clone(), g.dtype)
         };
-        let raw = self.dot_with_dtype_and_precision(
+        let mut raw = self.dot_with_dtype_and_precision(
             &gl,
             &br,
             g_batch,
@@ -1888,12 +2080,16 @@ impl Graph {
             out_dtype,
             precision,
         );
+        if let Some(inv_scale) = rescale {
+            let s_b = self.broadcast(&inv_scale, &raw.shape);
+            raw = self.ewise("multiply", raw, s_b)?;
+        }
         // raw axes are in order: [lb..., a_free..., lc...]
         let mut raw_to_a: Vec<usize> = Vec::with_capacity(a.shape.len());
         raw_to_a.extend_from_slice(lb);
         raw_to_a.extend_from_slice(&a_free);
         raw_to_a.extend_from_slice(lc);
-        self.permute_to_order(&raw, &raw_to_a)
+        Ok(self.permute_to_order(&raw, &raw_to_a))
     }
 
     /// General dot_general VJP with respect to rhs `b`, supporting arbitrary higher-order derivatives!
@@ -1908,7 +2104,7 @@ impl Graph {
         lc: &[usize],
         rc: &[usize],
         precision: Precision,
-    ) -> Val {
+    ) -> Result<Val> {
         let nb = lb.len();
         let a_free: Vec<usize> = (0..a.shape.len())
             .filter(|d| !lb.contains(d) && !lc.contains(d))
@@ -1918,7 +2114,12 @@ impl Graph {
             .collect();
         let g_batch: Vec<usize> = (0..nb).collect();
         let g_contract: Vec<usize> = (nb..nb + a_free.len()).collect();
-        let (al, gr, out_dtype) = if a.dtype.is_fp8_or_fp4() {
+        let mut rescale: Option<Val> = None;
+        let (al, gr, out_dtype) = if Self::use_dynamic_fp8_bwd(g, a) {
+            let (g_fp8, inv_scale) = self.quantize_fp8_dynamic(g)?;
+            rescale = Some(inv_scale);
+            (a.clone(), g_fp8, Dtype::BF16)
+        } else if a.dtype.is_fp8_or_fp4() {
             let a_hi = self.convert(a, g.dtype);
             (a_hi, g.clone(), g.dtype)
         } else if g.dtype != a.dtype {
@@ -1927,7 +2128,7 @@ impl Graph {
         } else {
             (a.clone(), g.clone(), g.dtype)
         };
-        let raw = self.dot_with_dtype_and_precision(
+        let mut raw = self.dot_with_dtype_and_precision(
             &al,
             &gr,
             lb.to_vec(),
@@ -1937,12 +2138,16 @@ impl Graph {
             out_dtype,
             precision,
         );
+        if let Some(inv_scale) = rescale {
+            let s_b = self.broadcast(&inv_scale, &raw.shape);
+            raw = self.ewise("multiply", raw, s_b)?;
+        }
         // raw axes are in order: [rb..., rc..., b_free...]
         let mut raw_to_b: Vec<usize> = Vec::with_capacity(b.shape.len());
         raw_to_b.extend_from_slice(rb);
         raw_to_b.extend_from_slice(rc);
         raw_to_b.extend_from_slice(&b_free);
-        self.permute_to_order(&raw, &raw_to_b)
+        Ok(self.permute_to_order(&raw, &raw_to_b))
     }
 
     fn permute_to_order(&mut self, v: &Val, current_axis_targets: &[usize]) -> Val {

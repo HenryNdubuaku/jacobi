@@ -663,36 +663,29 @@ pub(crate) fn value_and_efficient_grad_periodic_axes<P: Module>(
         let (mut loss, dense_grads) = value_and_grad(&f, params);
         loss = pmean_over_axes(&loss, loss_axes);
         let d_leaves = leaves(&dense_grads);
-        let bases_vec: Vec<Option<Tensor>> = bases.to_vec();
-        let factored = crate::transform::cond(
-            should_refresh,
-            &(d_leaves, bases_vec),
-            |(gs, bs)| {
-                let ls: Vec<FactoredTensor> = gs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, g)| {
-                        let wb = bs.get(i).and_then(|o| o.as_ref());
-                        let axes = leaf_axes.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
-                        factorize_grad_tensor_axes(g, cfg, wb, axes)
-                    })
-                    .collect();
-                EfficientGrad::from_leaves(ls, cfg.rank)
-            },
-            |(gs, bs)| {
-                let ls: Vec<FactoredTensor> = gs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, g)| {
-                        let wb = bs.get(i).and_then(|o| o.as_ref());
-                        let axes = leaf_axes.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
-                        project_grad_tensor_axes(g, cfg, wb, axes)
-                    })
-                    .collect();
-                EfficientGrad::from_leaves(ls, cfg.rank)
-            },
-        );
-        (loss, factored)
+        // Apply periodic refresh `cond` per factorizable leaf instead of wrapping all leaves in
+        // one branch so XLA can project and immediately free each stacked weight's dense gradient.
+        let factored_leaves: Vec<FactoredTensor> = d_leaves
+            .into_iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let wb = bases.get(i).and_then(|o| o.as_ref());
+                let axes = leaf_axes.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                if !should_factorize(&g.shape(), g.dtype(), cfg) {
+                    return FactoredTensor::dense(pmean_over_axes(&g, axes));
+                }
+                match wb {
+                    Some(basis) => crate::transform::cond(
+                        should_refresh,
+                        &(g, basis.clone()),
+                        |(g_in, b_in)| factorize_grad_tensor_axes(&g_in, cfg, Some(&b_in), axes),
+                        |(g_in, b_in)| project_grad_tensor_axes(&g_in, cfg, Some(&b_in), axes),
+                    ),
+                    None => factorize_grad_tensor_axes(&g, cfg, None, axes),
+                }
+            })
+            .collect();
+        (loss, EfficientGrad::from_leaves(factored_leaves, cfg.rank))
     };
     if !is_tracing() {
         match eval(run) {
