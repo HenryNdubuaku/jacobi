@@ -94,6 +94,14 @@ impl Tensor {
     }
 
     pub fn modulo(&self, other: &Tensor) -> Self {
+        if !self.dtype().is_float() {
+            // Integer floor-modulo without emitting float-only `stablehlo.floor`.
+            let q = self.div(other);
+            let rem = self.sub(&q.mul(other));
+            let rem_nz = rem.ne_scalar(0.0);
+            let diff_sign = rem.lt_scalar(0.0).logical_xor(&other.lt_scalar(0.0));
+            return Self::where_select(&rem_nz.logical_and(&diff_sign), &rem.add(other), &rem);
+        }
         let q = self.div(other).floor();
         self.sub(&q.mul(other))
     }
@@ -149,6 +157,44 @@ impl Tensor {
     }
     pub fn round(&self) -> Self {
         self.unary_op("round_nearest_even")
+    }
+    /// Elementwise sign (`-1`, `0`, or `+1`).
+    pub fn sign(&self) -> Self {
+        self.unary_op("sign")
+    }
+    /// Elementwise tangent `sin(x) / cos(x)`.
+    pub fn tan(&self) -> Self {
+        self.sin() / self.cos()
+    }
+    /// Elementwise arcsine `asin(x)` for `x in [-1, 1]`.
+    pub fn asin(&self) -> Self {
+        let clamped = self.clamp(-1.0, 1.0);
+        let denom = (1.0 - &clamped * &clamped).max_scalar(0.0).sqrt();
+        clamped.atan2(&denom)
+    }
+    /// Elementwise arccosine `acos(x)` for `x in [-1, 1]`.
+    pub fn acos(&self) -> Self {
+        let clamped = self.clamp(-1.0, 1.0);
+        let numer = (1.0 - &clamped * &clamped).max_scalar(0.0).sqrt();
+        numer.atan2(&clamped)
+    }
+    /// Elementwise arctangent `atan(x)`.
+    pub fn atan(&self) -> Self {
+        self.atan2(&self.ones_like())
+    }
+    /// Elementwise hyperbolic sine `(exp(x) - exp(-x)) / 2`.
+    pub fn sinh(&self) -> Self {
+        (self.exp() - (-self).exp()) * 0.5
+    }
+    /// Elementwise hyperbolic cosine `(exp(x) + exp(-x)) / 2`.
+    pub fn cosh(&self) -> Self {
+        (self.exp() + (-self).exp()) * 0.5
+    }
+    /// Return `true` if all elements satisfy `|self - other| <= atol + rtol * |other|`.
+    pub fn allclose(&self, other: &Tensor, rtol: f64, atol: f64) -> crate::error::Result<bool> {
+        let diff = (self - other).abs();
+        let tol = other.abs() * rtol + atol;
+        Ok(diff.le(&tol).all().to_f32().item()? > 0.5)
     }
     pub fn sigmoid(&self) -> Self {
         self.unary_op("logistic")
@@ -543,12 +589,134 @@ impl Tensor {
         (&d * &d).mean()
     }
 
+    /// Population variance along `axis`.
+    pub fn var_axis(&self, axis: usize) -> Self {
+        let rank = self.ndim();
+        if axis >= rank {
+            return Self::from_error(Error::msg(format!(
+                "var_axis {} out of range for shape {:?}",
+                axis,
+                self.shape()
+            )));
+        }
+        let m = self.mean_axis(axis).unsqueeze(axis);
+        let d = self - &m;
+        (&d * &d).mean_axis(axis)
+    }
+
     pub fn std(&self) -> Self {
         self.var().sqrt()
     }
 
+    /// Population standard deviation along `axis`.
+    pub fn std_axis(&self, axis: usize) -> Self {
+        self.var_axis(axis).sqrt()
+    }
+
     pub fn norm(&self) -> Self {
         (self * self).sum().sqrt()
+    }
+
+    /// L2 norm along `axis`.
+    pub fn norm_axis(&self, axis: usize) -> Self {
+        (self * self).sum_axis(axis).sqrt()
+    }
+
+    /// Base-2 logarithm.
+    pub fn log2(&self) -> Self {
+        self.log() * std::f64::consts::LOG2_E
+    }
+
+    /// Base-10 logarithm.
+    pub fn log10(&self) -> Self {
+        self.log() * std::f64::consts::LOG10_E
+    }
+
+    /// Numerically stable `log(exp(self) + exp(other))`.
+    pub fn logaddexp(&self, other: &Tensor) -> Self {
+        let m = self.maximum(other);
+        &m + &((self - &m).exp() + (other - &m).exp()).log()
+    }
+
+    /// Inner product for 1D vectors (`[N] · [N] -> scalar`), or matrix multiply for 2D+ tensors.
+    pub fn dot(&self, other: &Tensor) -> Self {
+        if self.ndim() == 1 && other.ndim() == 1 {
+            if self.shape() != other.shape() {
+                return Self::from_error(Error::msg(format!(
+                    "dot 1D length mismatch: {:?} vs {:?}",
+                    self.shape(),
+                    other.shape()
+                )));
+            }
+            (self * other).sum()
+        } else {
+            self.matmul(other)
+        }
+    }
+
+    /// Outer product of two 1D vectors: `[M]` and `[N]` -> `[M, N]`.
+    pub fn outer(&self, other: &Tensor) -> Self {
+        let s1 = self.shape();
+        let s2 = other.shape();
+        if s1.len() != 1 || s2.len() != 1 {
+            return Self::from_error(Error::msg(format!(
+                "outer expects two 1D tensors, got {:?} and {:?}",
+                s1, s2
+            )));
+        }
+        self.reshape(&[s1[0], 1]) * other.reshape(&[1, s2[0]])
+    }
+
+    /// 3D cross product along the last axis (`[..., 3] x [..., 3] -> [..., 3]`).
+    pub fn cross(&self, other: &Tensor) -> Self {
+        let s1 = self.shape();
+        let s2 = other.shape();
+        if s1.is_empty() || s1 != s2 || *s1.last().unwrap() != 3 {
+            return Self::from_error(Error::msg(format!(
+                "cross expects matching [..., 3] shapes, got {:?} and {:?}",
+                s1, s2
+            )));
+        }
+        let ax = s1.len() - 1;
+        let a0 = self.slice_axis(ax, 0, 1);
+        let a1 = self.slice_axis(ax, 1, 2);
+        let a2 = self.slice_axis(ax, 2, 3);
+        let b0 = other.slice_axis(ax, 0, 1);
+        let b1 = other.slice_axis(ax, 1, 2);
+        let b2 = other.slice_axis(ax, 2, 3);
+        let c0 = &a1 * &b2 - &a2 * &b1;
+        let c1 = &a2 * &b0 - &a0 * &b2;
+        let c2 = &a0 * &b1 - &a1 * &b0;
+        Self::concat(&[&c0, &c1, &c2], ax)
+    }
+
+    /// Kronecker product for 1D (`[M] ⊗ [P] -> [M*P]`) or 2D (`[M, N] ⊗ [P, Q] -> [M*P, N*Q]`) tensors.
+    pub fn kron(&self, other: &Tensor) -> Self {
+        let s1 = self.shape();
+        let s2 = other.shape();
+        match (s1.as_slice(), s2.as_slice()) {
+            ([m], [p]) => (self.reshape(&[*m, 1]) * other.reshape(&[1, *p])).reshape(&[m * p]),
+            ([m, n], [p, q]) => {
+                let a = self.reshape(&[*m, 1, *n, 1]);
+                let b = other.reshape(&[1, *p, 1, *q]);
+                (a * b).reshape(&[m * p, n * q])
+            }
+            _ => Self::from_error(Error::msg(format!(
+                "kron expects matching 1D or 2D shapes, got {:?} and {:?}",
+                s1, s2
+            ))),
+        }
+    }
+
+    /// Sum of diagonal entries of a 2D matrix `[M, N]`.
+    pub fn trace(&self) -> Self {
+        if self.ndim() != 2 {
+            return Self::from_error(Error::msg(format!(
+                "trace expects a 2D tensor, got shape {:?}",
+                self.shape()
+            )));
+        }
+        self.diag().sum()
     }
 
     pub fn logsumexp(&self) -> Self {

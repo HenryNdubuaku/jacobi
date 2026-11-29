@@ -3544,3 +3544,193 @@ fn efficient_grad_and_low_rank_adamw() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn scientific_ops_linalg_qr_inv_det_eigh_svd_and_bar_plot() -> Result<()> {
+    init_cpu();
+
+    // 1. Axis stats, norm_axis, log2, log10, logaddexp, full_like, rand_uniform, meshgrid
+    let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 6.0, 8.0], &[2, 3]);
+    assert_close(&x.var_axis(1).to_vec_f32()?, &[2.0 / 3.0, 8.0 / 3.0], 1e-5);
+    assert_close(
+        &x.std_axis(1).to_vec_f32()?,
+        &[(2.0f32 / 3.0).sqrt(), (8.0f32 / 3.0).sqrt()],
+        1e-5,
+    );
+    assert_close(
+        &x.norm_axis(1).to_vec_f32()?,
+        &[14.0f32.sqrt(), 116.0f32.sqrt()],
+        1e-5,
+    );
+    assert_close(
+        &Tensor::from_f32(&[1.0, 2.0, 8.0], &[3]).log2().to_vec_f32()?,
+        &[0.0, 1.0, 3.0],
+        1e-5,
+    );
+    assert_close(
+        &Tensor::from_f32(&[1.0, 10.0, 1000.0], &[3])
+            .log10()
+            .to_vec_f32()?,
+        &[0.0, 1.0, 3.0],
+        1e-5,
+    );
+    let lae = Tensor::scalar(2.0).logaddexp(&Tensor::scalar(2.0)).item()?;
+    assert!((lae - (2.0 + 2.0f32.ln())).abs() < 1e-5);
+    assert_close(&x.full_like(5.0).to_vec_f32()?, &[5.0; 6], 1e-6);
+    let u = Tensor::rand_uniform(&[16], -2.0, 3.0).to_vec_f32()?;
+    assert!(u.iter().all(|&v| (-2.0..=3.0).contains(&v)));
+    let (xx, yy) = Tensor::meshgrid(
+        &Tensor::from_f32(&[0.0, 1.0, 2.0], &[3]),
+        &Tensor::from_f32(&[10.0, 20.0], &[2]),
+    );
+    assert_eq!(xx.shape(), vec![2, 3]);
+    assert_eq!(yy.shape(), vec![2, 3]);
+    assert_close(&xx.to_vec_f32()?, &[0.0, 1.0, 2.0, 0.0, 1.0, 2.0], 1e-6);
+    assert_close(&yy.to_vec_f32()?, &[10.0, 10.0, 10.0, 20.0, 20.0, 20.0], 1e-6);
+
+    // 2. dot, outer, cross, kron, trace
+    let a = Tensor::from_f32(&[1.0, 2.0, 3.0], &[3]);
+    let b = Tensor::from_f32(&[4.0, 5.0, 6.0], &[3]);
+    assert!((a.dot(&b).item()? - 32.0).abs() < 1e-5);
+    assert_close(
+        &a.outer(&Tensor::from_f32(&[2.0, -1.0], &[2])).to_vec_f32()?,
+        &[2.0, -1.0, 4.0, -2.0, 6.0, -3.0],
+        1e-5,
+    );
+    assert_close(&a.cross(&b).to_vec_f32()?, &[-3.0, 6.0, -3.0], 1e-5);
+    let k1 = Tensor::from_f32(&[1.0, 0.0, 0.0, -1.0], &[2, 2]);
+    let k2 = Tensor::from_f32(&[0.0, 1.0, 1.0, 0.0], &[2, 2]);
+    let kr = k1.kron(&k2);
+    assert_eq!(kr.shape(), vec![4, 4]);
+    assert_close(
+        &kr.to_vec_f32()?,
+        &[
+            0.0, 1.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, -1.0,
+            0.0, 0.0, -1.0, 0.0,
+        ],
+        1e-6,
+    );
+    assert!((Tensor::from_f32(&[3.0, 1.0, 2.0, 5.0], &[2, 2]).trace().item()? - 8.0).abs() < 1e-5);
+
+    // 3. qr, inv, det (including negative determinant & differentiability)
+    let m = Tensor::from_f32(&[1.0, 2.0, 3.0, 0.0, 1.0, 4.0, 5.0, 6.0, 0.0], &[3, 3]);
+    let (q, r) = m.qr();
+    assert_eq!(q.shape(), vec![3, 3]);
+    assert_eq!(r.shape(), vec![3, 3]);
+    assert_close(&q.matmul(&r).to_vec_f32()?, &m.to_vec_f32()?, 1e-4);
+    assert_close(
+        &q.transpose().matmul(&q).to_vec_f32()?,
+        &Tensor::eye(3).to_vec_f32()?,
+        1e-4,
+    );
+    let m_inv = m.inv();
+    assert_close(
+        &m.matmul(&m_inv).to_vec_f32()?,
+        &Tensor::eye(3).to_vec_f32()?,
+        1e-4,
+    );
+    // det([[1,2,3],[0,1,4],[5,6,0]]) = 1*(0-24) - 2*(0-20) + 3*(0-5) = -24 + 40 - 15 = 1.0
+    assert!((m.det().item()? - 1.0).abs() < 1e-4);
+    // Negative determinant: det([[0, 2], [3, 0]]) = -6.0
+    let neg_m = Tensor::from_f32(&[0.0, 2.0, 3.0, 0.0], &[2, 2]);
+    assert!((neg_m.det().item()? + 6.0).abs() < 1e-4);
+
+    // Tall QR (4 x 2)
+    let tall = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 9.0], &[4, 2]);
+    let (qt, rt) = tall.qr();
+    assert_eq!(qt.shape(), vec![4, 2]);
+    assert_eq!(rt.shape(), vec![2, 2]);
+    assert_close(&qt.matmul(&rt).to_vec_f32()?, &tall.to_vec_f32()?, 1e-4);
+
+    // 4. eigh (symmetric eigendecomposition via cyclic Jacobi)
+    let sym = Tensor::from_f32(&[4.0, 1.0, 1.0, 1.0, 3.0, 0.5, 1.0, 0.5, 2.0], &[3, 3]);
+    let (w, v) = sym.eigh();
+    let recon = v.matmul(&w.diag()).matmul(&v.transpose());
+    assert_close(&recon.to_vec_f32()?, &sym.to_vec_f32()?, 1e-4);
+    let wv = w.to_vec_f32()?;
+    assert!(wv[0] <= wv[1] && wv[1] <= wv[2]);
+
+    // 5. svd (tall 4x2 and wide 2x4)
+    let (ut, st, vtt) = tall.svd();
+    assert_eq!(ut.shape(), vec![4, 2]);
+    assert_eq!(st.shape(), vec![2]);
+    assert_eq!(vtt.shape(), vec![2, 2]);
+    assert_close(
+        &ut.matmul(&st.diag()).matmul(&vtt).to_vec_f32()?,
+        &tall.to_vec_f32()?,
+        1e-4,
+    );
+    let wide = tall.transpose();
+    let (uw, sw, vtw) = wide.svd();
+    assert_eq!(uw.shape(), vec![2, 2]);
+    assert_eq!(sw.shape(), vec![2]);
+    assert_eq!(vtw.shape(), vec![2, 4]);
+    assert_close(
+        &uw.matmul(&sw.diag()).matmul(&vtw).to_vec_f32()?,
+        &wide.to_vec_f32()?,
+        1e-4,
+    );
+
+    // 6. Figure::bar SVG rendering
+    let svg = jacobi::io::plot::Figure::new()
+        .title("Bar test")
+        .bar(
+            &Tensor::from_f32(&[1.0, 2.0, 3.0], &[3]),
+            &Tensor::from_f32(&[4.0, 7.0, 2.0], &[3]),
+            Some("counts"),
+        )?
+        .render_svg()?;
+    assert!(svg.contains("<rect") && svg.contains("counts"));
+
+    // 7. sign, trig/hyperbolic, allclose, pinv, matrix_rank, hessian, integer/bool host reads
+    let sgn = Tensor::from_f32(&[-3.0, 0.0, 5.0], &[3]).sign();
+    assert_close(&sgn.to_vec_f32()?, &[-1.0, 0.0, 1.0], 1e-6);
+    let ang = Tensor::from_f32(&[-0.5, 0.0, 0.5], &[3]);
+    assert!(ang.sin().asin().allclose(&ang, 1e-4, 1e-4)?);
+    assert!(ang.cos().acos().allclose(&ang.abs(), 1e-4, 1e-4)?);
+    assert!(ang.tan().atan().allclose(&ang, 1e-4, 1e-4)?);
+    assert!((ang.cosh().powf(2.0) - ang.sinh().powf(2.0)).allclose(&Tensor::ones(&[3]), 1e-4, 1e-4)?);
+    assert_eq!(tall.matrix_rank()?, 2);
+    let pinv_t = tall.pinv();
+    assert!(pinv_t.matmul(&tall).allclose(&Tensor::eye(2), 1e-3, 1e-3)?);
+    let h = hessian(|v: Tensor| v.index(0).powf(2.0) * 3.0 + v.index(1).powf(2.0) * 5.0, &Tensor::from_f32(&[1.0, 2.0], &[2]));
+    assert!(h.allclose(&Tensor::from_f32(&[6.0, 0.0, 0.0, 10.0], &[2, 2]), 1e-3, 1e-3)?);
+    let ints = Tensor::from_i32(&[-5, -1, 0, 1, 5], &[5]);
+    assert_eq!(ints.modulo(&Tensor::from_i32(&[3, 3, 3, 3, 3], &[5])).to_vec_i32()?, vec![1, 2, 0, 1, 2]);
+    let b1 = Tensor::from_bool(&[true, false, true], &[3]);
+    let b2 = Tensor::from_bool(&[true, true, false], &[3]);
+    assert_eq!(b1.eq_tensor(&b2).to_vec_i32()?, vec![1, 0, 0]);
+    assert!(Tensor::from_bool(&[true], &[]).item_bool()?);
+    assert_eq!(Tensor::scalar_i32(7).item_i32()?, 7);
+    assert_eq!(Tensor::scalar_i64(9).item_i64()?, 9);
+
+    // 8. Batched 2D sample_top_k / sample_top_p
+    manual_seed(42);
+    let batch_logits = Tensor::randn(&[5, 10]);
+    assert_eq!(sample_top_k(&batch_logits, 3, 1.0).shape(), vec![5]);
+    assert_eq!(sample_top_p(&batch_logits, 0.8, 1.0).shape(), vec![5]);
+
+    // 9. custom_vjp inside checkpointed scan inside grad (SNN surrogate-gradient BPTT)
+    let xs = Tensor::ones(&[4, 2]);
+    let w_snn = Tensor::from_f32(&[0.5, -0.3], &[2]);
+    let g_snn = grad(
+        |w: Tensor| {
+            let (_last, ys) = scan(&xs, Tensor::scalar(0.0), |u, x_t| {
+                let u_next = u * 0.8 + x_t.dot(&w);
+                let s = custom_vjp(
+                    &u_next,
+                    |z| (z.ge_scalar(0.5).to_f32(), z),
+                    |z, g| g / (1.0 + (&z - 0.5).abs()).powf(2.0),
+                );
+                (u_next, s)
+            });
+            ys.sum()
+        },
+        &w_snn,
+    );
+    let g_vals = g_snn.to_vec_f32()?;
+    assert!(g_vals.iter().all(|v| v.is_finite() && *v > 0.0));
+    Ok(())
+}

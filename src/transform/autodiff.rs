@@ -541,6 +541,12 @@ pub fn hvp<P: Module>(f: impl Fn(P) -> Tensor, primals: &P, tangents: &P) -> P {
 }
 
 /// Compute the full Jacobian of a vector-valued function `f: Tensor -> Tensor`.
+/// Full Hessian matrix of a scalar-valued function `f: R^n -> R` at `x`
+/// via forward-over-reverse autodiff (`jacfwd(grad(f))`).
+pub fn hessian(f: impl Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
+    jacfwd(|p| grad(&f, &p), x)
+}
+
 pub fn jacobian(f: impl Fn(Tensor) -> Tensor, x: &Tensor) -> Tensor {
     if !is_tracing() {
         return match eval(|| jacobian_traced(&f, x)) {

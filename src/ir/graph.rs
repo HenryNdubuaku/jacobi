@@ -727,8 +727,8 @@ impl Graph {
     }
 
     pub fn bcompare(&mut self, dir: &str, a: BVal, b: BVal) -> Result<BVal> {
-        if a.val.dtype == Dtype::I1 || b.val.dtype == Dtype::I1 {
-            return Err(Error::msg("cannot compare booleans"));
+        if (a.val.dtype == Dtype::I1) != (b.val.dtype == Dtype::I1) {
+            return Err(Error::msg("cannot compare boolean with non-boolean"));
         }
         let (av, bv, prefix, per) = self.balign(a, b)?;
         let mut shape = prefix.clone();

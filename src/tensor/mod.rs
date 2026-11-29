@@ -338,7 +338,11 @@ impl Tensor {
         }
     }
 
-    pub fn scalar(value: f32) -> Self {
+    pub fn scalar(value: f64) -> Self {
+        Self::from_host(&HostTensor::scalar_f32(value as f32))
+    }
+
+    pub fn scalar_f32(value: f32) -> Self {
         Self::from_host(&HostTensor::scalar_f32(value))
     }
 
@@ -375,6 +379,11 @@ impl Tensor {
         crate::rng::rand(shape)
     }
 
+    /// Uniform `f32` random tensor in `[lo, hi)`. Works eagerly and inside `jit`/`for_loop`/`vmap`.
+    pub fn rand_uniform(shape: &[usize], lo: f32, hi: f32) -> Self {
+        crate::rng::rand_uniform(shape, lo, hi)
+    }
+
     /// Standard normal `N(0, 1)` `f32` random tensor. Works eagerly and inside `jit`/`for_loop`/`vmap`.
     pub fn randn(shape: &[usize]) -> Self {
         crate::rng::randn(shape)
@@ -388,6 +397,11 @@ impl Tensor {
     /// Random permutation of `0..n` as `i32` indices. Works eagerly and inside `jit`/`for_loop`/`vmap`.
     pub fn randperm(n: usize) -> Self {
         crate::rng::randperm(n)
+    }
+
+    /// Bernoulli `f32` samples (`0.0` or `1.0`) with success probability `p`.
+    pub fn bernoulli(p: f64, shape: &[usize]) -> Self {
+        crate::rng::bernoulli(p, shape)
     }
 
     pub fn full(shape: &[usize], value: f64, dtype: Dtype) -> Self {
@@ -461,23 +475,47 @@ impl Tensor {
     }
 
     pub fn ones_like(&self) -> Self {
+        self.full_like(1.0)
+    }
+
+    /// Create a tensor filled with `value`, matching `self`'s shape and dtype.
+    pub fn full_like(&self, value: f64) -> Self {
         let eng = match find_engine(&[self]) {
             Ok(e) => e,
             Err(e) => return Self::from_error(e),
         };
         trace_or_eager(eng.as_ref(), |tr| {
             let b = tr.lift(self)?;
-            let one = tr.graph.constant(1.0, b.val.dtype);
+            let c = tr.graph.constant(value, b.val.dtype);
             let val = if b.val.shape.is_empty() {
-                one
+                c
             } else {
-                tr.graph.broadcast(&one, &b.val.shape)
+                tr.graph.broadcast(&c, &b.val.shape)
             };
             Ok(BVal {
                 val,
                 bdims: b.bdims,
             })
         })
+    }
+
+    /// 2D coordinate grids `(xx, yy)` from 1D vectors `x` (length `W`) and `y` (length `H`),
+    /// matching NumPy/JAX `meshgrid(x, y, indexing="xy")` with output shapes `[H, W]`.
+    pub fn meshgrid(x: &Tensor, y: &Tensor) -> (Self, Self) {
+        let xs = x.shape();
+        let ys = y.shape();
+        if xs.len() != 1 || ys.len() != 1 {
+            let err = Error::msg(format!(
+                "meshgrid expects 1D tensors, got {:?} and {:?}",
+                xs, ys
+            ));
+            return (Self::from_error(err.clone()), Self::from_error(err));
+        }
+        let w = xs[0];
+        let h = ys[0];
+        let xx = x.reshape(&[1, w]).broadcast_to(&[h, w]);
+        let yy = y.reshape(&[h, 1]).broadcast_to(&[h, w]);
+        (xx, yy)
     }
 
     // ------------------------------------------------------------------
@@ -590,6 +628,31 @@ impl Tensor {
 
     pub fn to_vec_f64(&self) -> Result<Vec<f64>> {
         Ok(self.to_host()?.to_vec_f64())
+    }
+
+    /// Download tensor elements as `Vec<i32>`.
+    pub fn to_vec_i32(&self) -> Result<Vec<i32>> {
+        Ok(self.to_host()?.to_vec_f64().into_iter().map(|v| v as i32).collect())
+    }
+
+    /// Download tensor elements as `Vec<i64>`.
+    pub fn to_vec_i64(&self) -> Result<Vec<i64>> {
+        Ok(self.to_host()?.to_vec_f64().into_iter().map(|v| v as i64).collect())
+    }
+
+    /// Extract a scalar `i32` value from a 1-element tensor.
+    pub fn item_i32(&self) -> Result<i32> {
+        Ok(self.item_f64()? as i32)
+    }
+
+    /// Extract a scalar `i64` value from a 1-element tensor.
+    pub fn item_i64(&self) -> Result<i64> {
+        Ok(self.item_f64()? as i64)
+    }
+
+    /// Extract a scalar `bool` value from a 1-element tensor.
+    pub fn item_bool(&self) -> Result<bool> {
+        Ok(self.item_f64()? != 0.0)
     }
 
     /// Inspect this tensor's runtime values eagerly or inside `jit`/`grad`/`pmap`, returning

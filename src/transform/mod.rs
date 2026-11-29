@@ -6,7 +6,7 @@ mod parallel;
 mod sharding;
 
 pub use autodiff::{
-    checkpoint, custom_vjp, grad, hvp, jacfwd, jacobian, jvp, remat, value_and_grad, vmap,
+    checkpoint, custom_vjp, grad, hessian, hvp, jacfwd, jacobian, jvp, remat, value_and_grad, vmap,
 };
 pub use efficient::{
     EfficientGrad, EfficientGradConfig, FactoredTensor, efficient_grad, efficient_grad_with,

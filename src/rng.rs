@@ -235,11 +235,18 @@ pub fn kaiming_uniform(shape: &[usize]) -> Tensor {
 /// Works eagerly and inside `jit` and `for_loop`.
 pub fn sample_top_k(logits: &Tensor, k: usize, temperature: f64) -> Tensor {
     let shape = logits.shape();
-    if shape.len() != 1 || shape[0] == 0 {
+    if shape.is_empty() || shape.contains(&0) {
         return Tensor::from_error(Error::msg(format!(
-            "sample_top_k expects a non-empty 1D logits vector, got shape {:?}",
+            "sample_top_k expects a non-empty tensor with rank >= 1, got shape {:?}",
             shape
         )));
+    }
+    if shape.len() > 1 {
+        let vocab = *shape.last().unwrap();
+        let batch: usize = shape[..shape.len() - 1].iter().product();
+        let flat = logits.reshape(&[batch, vocab]);
+        let sampled = crate::transform::vmap(|row: Tensor| sample_top_k(&row, k, temperature), &flat);
+        return sampled.reshape(&shape[..shape.len() - 1]);
     }
     if temperature <= 0.0 {
         return logits.argmax();
@@ -255,16 +262,23 @@ pub fn sample_top_k(logits: &Tensor, k: usize, temperature: f64) -> Tensor {
     top_idx.take(&picked)
 }
 
-/// Top-p (nucleus) categorical sampling from a 1D logits vector with temperature scaling.
+/// Top-p (nucleus) categorical sampling along the last axis (`[..., V] -> [...]`) with temperature scaling.
 /// Keeps the smallest prefix of highest-probability tokens whose cumulative probability reaches `p`.
 /// Works eagerly and inside `jit` and `for_loop`.
 pub fn sample_top_p(logits: &Tensor, p: f64, temperature: f64) -> Tensor {
     let shape = logits.shape();
-    if shape.len() != 1 || shape[0] == 0 {
+    if shape.is_empty() || shape.contains(&0) {
         return Tensor::from_error(Error::msg(format!(
-            "sample_top_p expects a non-empty 1D logits vector, got shape {:?}",
+            "sample_top_p expects a non-empty tensor with rank >= 1, got shape {:?}",
             shape
         )));
+    }
+    if shape.len() > 1 {
+        let vocab = *shape.last().unwrap();
+        let batch: usize = shape[..shape.len() - 1].iter().product();
+        let flat = logits.reshape(&[batch, vocab]);
+        let sampled = crate::transform::vmap(|row: Tensor| sample_top_p(&row, p, temperature), &flat);
+        return sampled.reshape(&shape[..shape.len() - 1]);
     }
     if temperature <= 0.0 || p <= 0.0 {
         return logits.argmax();

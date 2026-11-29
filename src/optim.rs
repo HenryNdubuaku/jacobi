@@ -24,7 +24,7 @@ impl<M: Module> Sgd<M> {
     pub fn new(_model: &M, lr: f64) -> Self {
         Self {
             velocity: None,
-            lr: Tensor::scalar(lr as f32),
+            lr: Tensor::scalar(lr),
             momentum: 0.0,
             weight_decay: 0.0,
         }
@@ -38,7 +38,7 @@ impl<M: Module> Sgd<M> {
             } else {
                 None
             },
-            lr: Tensor::scalar(lr as f32),
+            lr: Tensor::scalar(lr),
             momentum,
             weight_decay: 0.0,
         }
@@ -51,7 +51,7 @@ impl<M: Module> Sgd<M> {
 
     /// Update the learning rate (works across `jit` calls without recompilation).
     pub fn set_lr(&mut self, lr: f64) {
-        self.lr = Tensor::scalar(lr as f32);
+        self.lr = Tensor::scalar(lr);
     }
 
     /// Apply one SGD update in place to `model` (and internal momentum buffers if enabled).
@@ -106,7 +106,7 @@ impl<M: Module> Adam<M> {
             m: state_zeros.clone_via_leaves(),
             v: state_zeros,
             step: Tensor::scalar(0.0),
-            lr: Tensor::scalar(lr as f32),
+            lr: Tensor::scalar(lr),
             beta1: 0.9,
             beta2: 0.999,
             eps: 1e-8,
@@ -171,7 +171,7 @@ impl<M: Module> Adam<M> {
 
     /// Update the learning rate (works across `jit` calls without recompilation).
     pub fn set_lr(&mut self, lr: f64) {
-        self.lr = Tensor::scalar(lr as f32);
+        self.lr = Tensor::scalar(lr);
     }
 
     /// Apply one Adam/AdamW update in place to `model` and internal moment buffers.
@@ -445,7 +445,7 @@ impl<M: Module> EfficientAdamW<M> {
         Self {
             states,
             step: Tensor::scalar(0.0),
-            lr: Tensor::scalar(lr as f32),
+            lr: Tensor::scalar(lr),
             rank,
             min_dim,
             update_proj_gap: 10,
@@ -490,7 +490,7 @@ impl<M: Module> EfficientAdamW<M> {
 
     /// Update learning rate without triggering XLA recompilation.
     pub fn set_lr(&mut self, lr: f64) {
-        self.lr = Tensor::scalar(lr as f32);
+        self.lr = Tensor::scalar(lr);
     }
 
     /// Borrow the current orthonormal bases for warm-started [`crate::transform::value_and_efficient_grad_warm`].
@@ -814,7 +814,7 @@ impl<M: Module> RMSprop<M> {
         Self {
             sq_avg: model.zeros_like(),
             momentum_buf: None,
-            lr: Tensor::scalar(lr as f32),
+            lr: Tensor::scalar(lr),
             alpha: 0.99,
             eps: 1e-8,
             momentum: 0.0,
@@ -830,7 +830,7 @@ impl<M: Module> RMSprop<M> {
             } else {
                 None
             },
-            lr: Tensor::scalar(lr as f32),
+            lr: Tensor::scalar(lr),
             alpha: 0.99,
             eps: 1e-8,
             momentum,
@@ -854,7 +854,7 @@ impl<M: Module> RMSprop<M> {
     }
 
     pub fn set_lr(&mut self, lr: f64) {
-        self.lr = Tensor::scalar(lr as f32);
+        self.lr = Tensor::scalar(lr);
     }
 
     pub fn step(&mut self, model: &mut M, grads: &M) {
@@ -922,7 +922,7 @@ impl<M: Module> Muon<M> {
     pub fn new(model: &M, lr: f64) -> Self {
         Self {
             buf: model.zeros_like(),
-            lr: Tensor::scalar(lr as f32),
+            lr: Tensor::scalar(lr),
             momentum: 0.95,
             nesterov: true,
             ns_steps: 5,
@@ -951,7 +951,7 @@ impl<M: Module> Muon<M> {
     }
 
     pub fn set_lr(&mut self, lr: f64) {
-        self.lr = Tensor::scalar(lr as f32);
+        self.lr = Tensor::scalar(lr);
     }
 
     pub fn step(&mut self, model: &mut M, grads: &M) {

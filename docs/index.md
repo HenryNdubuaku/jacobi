@@ -30,6 +30,8 @@ A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs (C
   <a href="guide/">User guide</a>
   <a href="examples/">Examples</a>
   <a href="api-reference/">API reference</a>
+  <a href="https://henryndubuaku.github.io/cognition-compendium/">Learn ML with Jacobi</a>
+  <a href="https://henryndubuaku.fyi/">About author</a>
 </div>
 
 </div>
@@ -218,6 +220,7 @@ Figure::new().title("Loss").plot(&steps, &losses, None)?
 ### Start Here
 
 - [Getting Started](getting-started.md)<span>Install Jacobi and train your first neural network.</span>
+- [Learn AI with Cognition Compendium](https://henryndubuaku.github.io/cognition-compendium/)<span>Open textbook covering maths, ML, and AI with PyTorch, JAX, and Jacobi examples.</span>
 - [Notebooks](guide/notebooks.md)<span>Run interactive Rust notebooks in VS Code and JupyterLab.</span>
 - [Hardware Backends](guide/backends.md)<span>Configure CPU, CUDA, Metal, ROCm, TPU, and caching.</span>
 </div>

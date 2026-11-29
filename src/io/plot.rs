@@ -10,8 +10,15 @@ const PALETTE: [&str; 8] = [
     "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeriesKind {
+    Line,
+    Scatter,
+    Bar,
+}
+
 struct Series {
-    scatter: bool,
+    kind: SeriesKind,
     label: Option<String>,
     x: Vec<f64>,
     y: Vec<f64>,
@@ -58,7 +65,7 @@ impl Figure {
             )));
         }
         self.series.push(Series {
-            scatter: false,
+            kind: SeriesKind::Line,
             label: label.map(String::from),
             x: xs,
             y: ys,
@@ -77,7 +84,26 @@ impl Figure {
             )));
         }
         self.series.push(Series {
-            scatter: true,
+            kind: SeriesKind::Scatter,
+            label: label.map(String::from),
+            x: xs,
+            y: ys,
+        });
+        Ok(self)
+    }
+
+    pub fn bar(mut self, x: &Tensor, y: &Tensor, label: Option<&str>) -> Result<Self> {
+        let xs = x.to_vec_f64()?;
+        let ys = y.to_vec_f64()?;
+        if xs.len() != ys.len() {
+            return Err(Error::msg(format!(
+                "bar x and y lengths differ: {} vs {}",
+                xs.len(),
+                ys.len()
+            )));
+        }
+        self.series.push(Series {
+            kind: SeriesKind::Bar,
             label: label.map(String::from),
             x: xs,
             y: ys,
@@ -168,23 +194,43 @@ impl Figure {
                 .filter(|(x, y)| x.is_finite() && y.is_finite())
                 .map(|(&x, &y)| (x, y))
                 .collect();
-            if spec.scatter {
-                for (x, y) in pairs {
+            match spec.kind {
+                SeriesKind::Scatter => {
+                    for (x, y) in pairs {
+                        s.push_str(&format!(
+                            "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"3\" fill=\"{color}\"/>\n",
+                            sx(x),
+                            sy(y)
+                        ));
+                    }
+                }
+                SeriesKind::Bar => {
+                    let bar_w = if pairs.len() > 1 {
+                        (pw / pairs.len() as f64 * 0.65).clamp(4.0, 48.0)
+                    } else {
+                        24.0
+                    };
+                    let base_y = sy(0.0f64.clamp(y0, y1));
+                    for (x, y) in pairs {
+                        let py = sy(y);
+                        let top = py.min(base_y);
+                        let height = (py - base_y).abs().max(1.0);
+                        s.push_str(&format!(
+                            "<rect x=\"{:.2}\" y=\"{top:.2}\" width=\"{bar_w:.2}\" height=\"{height:.2}\" fill=\"{color}\" fill-opacity=\"0.82\"/>\n",
+                            sx(x) - bar_w * 0.5
+                        ));
+                    }
+                }
+                SeriesKind::Line => {
+                    let pts: Vec<String> = pairs
+                        .iter()
+                        .map(|(x, y)| format!("{:.2},{:.2}", sx(*x), sy(*y)))
+                        .collect();
                     s.push_str(&format!(
-                        "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"3\" fill=\"{color}\"/>\n",
-                        sx(x),
-                        sy(y)
+                        "<polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"2\" points=\"{}\"/>\n",
+                        pts.join(" ")
                     ));
                 }
-            } else {
-                let pts: Vec<String> = pairs
-                    .iter()
-                    .map(|(x, y)| format!("{:.2},{:.2}", sx(*x), sy(*y)))
-                    .collect();
-                s.push_str(&format!(
-                    "<polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"2\" points=\"{}\"/>\n",
-                    pts.join(" ")
-                ));
             }
         }
         let labeled: Vec<(usize, &str)> = self
@@ -208,17 +254,27 @@ impl Figure {
             for (row, (i, label)) in labeled.iter().enumerate() {
                 let cy = by + 14.0 + row as f64 * 18.0;
                 let color = PALETTE[i % PALETTE.len()];
-                if self.series[*i].scatter {
-                    s.push_str(&format!(
-                        "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"3\" fill=\"{color}\"/>\n",
-                        bx + 16.0,
-                        cy - 4.0
-                    ));
-                } else {
-                    s.push_str(&format!(
-                        "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{color}\" stroke-width=\"2\"/>\n",
-                        bx + 8.0, cy - 4.0, bx + 24.0, cy - 4.0
-                    ));
+                match self.series[*i].kind {
+                    SeriesKind::Scatter => {
+                        s.push_str(&format!(
+                            "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"3\" fill=\"{color}\"/>\n",
+                            bx + 16.0,
+                            cy - 4.0
+                        ));
+                    }
+                    SeriesKind::Bar => {
+                        s.push_str(&format!(
+                            "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"12\" height=\"8\" fill=\"{color}\" fill-opacity=\"0.82\"/>\n",
+                            bx + 10.0,
+                            cy - 8.0
+                        ));
+                    }
+                    SeriesKind::Line => {
+                        s.push_str(&format!(
+                            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{color}\" stroke-width=\"2\"/>\n",
+                            bx + 8.0, cy - 4.0, bx + 24.0, cy - 4.0
+                        ));
+                    }
                 }
                 s.push_str(&format!(
                     "<text x=\"{:.2}\" y=\"{cy:.2}\" font-size=\"12\" fill=\"#333\">{}</text>\n",

@@ -175,7 +175,7 @@ fn l2_clip(x: &Tensor, max_norm: f64) -> Tensor {
     let xf = x.to_f32();
     let last = xf.ndim() - 1;
     let norm = ((&xf * &xf).sum_axis(last).unsqueeze(last) + 1e-12).sqrt();
-    let scale = (Tensor::scalar(max_norm as f32) / norm).min_scalar(1.0);
+    let scale = (Tensor::scalar(max_norm) / norm).min_scalar(1.0);
     (&xf * &scale).cast(x.dtype())
 }
 
