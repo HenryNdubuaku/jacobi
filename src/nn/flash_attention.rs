@@ -211,21 +211,25 @@ pub(crate) fn tiled_flash_attention_bwd(
         .reshape(&[b, h_kv, group, s_q, 1]);
     let lse_g = lse.map(|t| t.to_f32().reshape(&[b, h_kv, group, s_q, 1]));
 
-    const Q_TILE: usize = 512;
+    let q_tile: usize = std::env::var("JACOBI_FMHA_Q_TILE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v >= 64)
+        .unwrap_or(512);
     let use_fp8_bwd = dt == crate::ir::graph::Dtype::BF16
         && std::env::var("JACOBI_FMHA_BWD_FP8").ok().as_deref() == Some("1")
         && matches!(
             crate::runtime::backend_name().ok().as_deref(),
             Some("cuda" | "tpu")
         );
-    if causal && s_q == s_kv && s_q >= 2 * Q_TILE && s_q % Q_TILE == 0 {
+    if causal && s_q == s_kv && s_q >= 2 * q_tile && s_q % q_tile == 0 {
         let q_g = q.reshape(&[b, h_kv, group, s_q, d]);
         let dout_g = dout.reshape(&[b, h_kv, group, s_q, d_v]);
-        let n_tiles = s_q / Q_TILE;
+        let n_tiles = s_q / q_tile;
         let mut dq_blocks: Vec<Tensor> = Vec::with_capacity(n_tiles);
         let mut dk_blocks: Vec<Option<Tensor>> = vec![None; n_tiles];
         let mut dv_blocks: Vec<Option<Tensor>> = vec![None; n_tiles];
-        let gq = group * Q_TILE;
+        let gq = group * q_tile;
 
         let quant_e4m3 = |t: &Tensor| -> (Tensor, Tensor) {
             let f = t.to_f32();
@@ -260,8 +264,8 @@ pub(crate) fn tiled_flash_attention_bwd(
         };
 
         for t in 0..n_tiles {
-            let q_start = t * Q_TILE;
-            let k_end = (t + 1) * Q_TILE;
+            let q_start = t * q_tile;
+            let k_end = (t + 1) * q_tile;
             let dt_row = d_row.slice_axis(3, q_start, k_end);
 
             let (dq_t, dk_t, dv_t) = if let Some((
@@ -291,9 +295,9 @@ pub(crate) fn tiled_flash_attention_bwd(
                 )
                 .to_f32()
                     * (&(iq * ik) * scale);
-                let mut sc = sc_raw.reshape(&[b, h_kv, group, Q_TILE, k_end]);
+                let mut sc = sc_raw.reshape(&[b, h_kv, group, q_tile, k_end]);
                 let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
-                    .reshape(&[1, 1, 1, Q_TILE, 1]);
+                    .reshape(&[1, 1, 1, q_tile, 1]);
                 let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
                 sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
                 let p = if let Some(ref lg) = lse_g {
@@ -324,7 +328,7 @@ pub(crate) fn tiled_flash_attention_bwd(
                 )
                 .to_f32()
                     * (ido * iv);
-                let dp = dp.reshape(&[b, h_kv, group, Q_TILE, k_end]);
+                let dp = dp.reshape(&[b, h_kv, group, q_tile, k_end]);
                 let ds_f32 = &p * &(dp - &dt_row) * scale;
                 let (ds_q_5, ids) = quant_e5m2(&ds_f32);
                 let ds_q = ds_q_5.reshape(&[b, h_kv, gq, k_end]);
@@ -335,7 +339,7 @@ pub(crate) fn tiled_flash_attention_bwd(
                     &[&ds_q, &kt_q_t],
                     crate::ir::graph::Dtype::BF16,
                 );
-                let dq_t = (dq_raw * (&ids * ik).cast(dt)).reshape(&[b, h_kv, group, Q_TILE, d]);
+                let dq_t = (dq_raw * (&ids * ik).cast(dt)).reshape(&[b, h_kv, group, q_tile, d]);
 
                 let ds_q_t = ds_q.permute(&[0, 1, 3, 2]);
                 let qt_q_t = qt_q.permute(&[0, 1, 3, 2]);
@@ -360,9 +364,9 @@ pub(crate) fn tiled_flash_attention_bwd(
                 } else {
                     qt.matmul(&kt_t) * scale
                 };
-                let mut sc = sc_raw.reshape(&[b, h_kv, group, Q_TILE, k_end]);
+                let mut sc = sc_raw.reshape(&[b, h_kv, group, q_tile, k_end]);
                 let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
-                    .reshape(&[1, 1, 1, Q_TILE, 1]);
+                    .reshape(&[1, 1, 1, q_tile, 1]);
                 let k_pos = Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
                 sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
                 let p = if let Some(ref lg) = lse_g {
@@ -389,7 +393,7 @@ pub(crate) fn tiled_flash_attention_bwd(
                 } else {
                     dot.matmul(&vt_t)
                 }
-                .reshape(&[b, h_kv, group, Q_TILE, k_end]);
+                .reshape(&[b, h_kv, group, q_tile, k_end]);
                 let ds_f32 = &p * &(dp - &dt_row) * scale;
                 let ds_flat = if dt.is_low_precision() {
                     ds_f32.to_dtype(dt).reshape(&[b, h_kv, gq, k_end])
@@ -401,7 +405,7 @@ pub(crate) fn tiled_flash_attention_bwd(
                 } else {
                     ds_flat.matmul(&kt)
                 }
-                .reshape(&[b, h_kv, group, Q_TILE, d]);
+                .reshape(&[b, h_kv, group, q_tile, d]);
                 let dk_t = if dt.is_low_precision() {
                     ds_flat.permute(&[0, 1, 3, 2]).matmul_in(&qt, dt)
                 } else {
@@ -412,8 +416,8 @@ pub(crate) fn tiled_flash_attention_bwd(
 
             dq_blocks.push(dq_t);
             for j in 0..=t {
-                let s = j * Q_TILE;
-                let e = (j + 1) * Q_TILE;
+                let s = j * q_tile;
+                let e = (j + 1) * q_tile;
                 let dk_j = dk_t.slice_axis(2, s, e);
                 let dv_j = dv_t.slice_axis(2, s, e);
                 dk_blocks[j] = Some(match dk_blocks[j].take() {
@@ -538,19 +542,23 @@ pub fn flash_attention(
     let orig_dtype = q.dtype();
     let group = h_q / h_kv;
 
-    const Q_TILE: usize = 512;
-    if causal && s_q == s_kv && s_q >= 2 * Q_TILE && s_q % Q_TILE == 0 {
+    let q_tile: usize = std::env::var("JACOBI_FMHA_Q_TILE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v >= 64)
+        .unwrap_or(512);
+    if causal && s_q == s_kv && s_q >= 2 * q_tile && s_q % q_tile == 0 {
         return crate::transform::custom_vjp(
             &(q.clone(), k.clone(), v.clone()),
             move |(q_in, k_in, v_in)| {
                 let q_g = q_in.reshape(&[b, h_kv, group, s_q, d]);
-                let n_tiles = s_q / Q_TILE;
-                let gq = group * Q_TILE;
+                let n_tiles = s_q / q_tile;
+                let gq = group * q_tile;
                 let mut tiles = Vec::with_capacity(n_tiles);
                 let mut lse_tiles = Vec::with_capacity(n_tiles);
                 for t in 0..n_tiles {
-                    let q_start = t * Q_TILE;
-                    let k_end = (t + 1) * Q_TILE;
+                    let q_start = t * q_tile;
+                    let k_end = (t + 1) * q_tile;
                     let qt = q_g.slice_axis(3, q_start, k_end).reshape(&[b, h_kv, gq, d]);
                     let kt_chunk = k_in.slice_axis(2, 0, k_end);
                     let vt_chunk = v_in.slice_axis(2, 0, k_end);
@@ -560,9 +568,9 @@ pub fn flash_attention(
                     } else {
                         qt.matmul(&kt_t) * scale_val
                     };
-                    let mut sc = sc_raw.reshape(&[b, h_kv, group, Q_TILE, k_end]);
+                    let mut sc = sc_raw.reshape(&[b, h_kv, group, q_tile, k_end]);
                     let q_pos = Tensor::arange(q_start as f64, k_end as f64, 1.0)
-                        .reshape(&[1, 1, 1, Q_TILE, 1]);
+                        .reshape(&[1, 1, 1, q_tile, 1]);
                     let k_pos =
                         Tensor::arange(0.0, k_end as f64, 1.0).reshape(&[1, 1, 1, 1, k_end]);
                     sc = sc + k_pos.le(&q_pos).where_scalars(0.0, -1e9);
@@ -581,7 +589,7 @@ pub fn flash_attention(
                     } else {
                         p_flat.matmul(&vt_chunk)
                     }
-                    .reshape(&[b, h_kv, group, Q_TILE, d_v]);
+                    .reshape(&[b, h_kv, group, q_tile, d_v]);
                     tiles.push(out_t);
                     lse_tiles.push(lse_t.squeeze(4));
                 }
