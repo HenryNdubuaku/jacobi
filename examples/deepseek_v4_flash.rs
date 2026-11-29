@@ -418,7 +418,12 @@ impl DeepSeekV4Shard {
         mhc_update(&streams, &moe_total, &hc_mix, &post_m)
     }
 
-    fn forward(&self, cfg: &DeepSeekV4FlashConfig, ep_size: usize, token_ids: &Tensor) -> Tensor {
+    fn forward_hidden(
+        &self,
+        cfg: &DeepSeekV4FlashConfig,
+        ep_size: usize,
+        token_ids: &Tensor,
+    ) -> Tensor {
         let shape = token_ids.shape();
         let (b, t) = (shape[0], shape[1]);
         let v_local = cfg.vocab_size / ep_size;
@@ -449,11 +454,23 @@ impl DeepSeekV4Shard {
             self.run_layer(cfg, ep_size, &rope, &layer_idx, &st)
         });
 
-        // Collapse 4 mHC streams -> Final RMSNorm -> vocab-parallel LM head
+        // Collapse 4 mHC streams -> Final RMSNorm
         let h_final = streams.to_f32().mean_axis(2).to_bf16();
-        let h_norm = rms_norm(&h_final, &self.final_norm_g, cfg.rms_norm_eps)
-            .reshape(&[b * t, cfg.hidden_size]);
-        h_norm.matmul(&self.lm_head_w).reshape(&[b, t, v_local])
+        rms_norm(&h_final, &self.final_norm_g, cfg.rms_norm_eps)
+    }
+
+    fn forward_loss(
+        &self,
+        cfg: &DeepSeekV4FlashConfig,
+        ep_size: usize,
+        token_ids: &Tensor,
+        squared: bool,
+    ) -> Tensor {
+        let h_norm = self.forward_hidden(cfg, ep_size, token_ids);
+        chunked_lm_head_loss(&h_norm, &self.lm_head_w, 4096, |logits| {
+            let l = logits.to_f32();
+            if squared { (&l * &l).mean() } else { l.mean() }
+        })
     }
 }
 
@@ -602,8 +619,7 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
             move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
-                let logits = shard.forward(&cfg_fwd, ep_size, &ids);
-                logits.to_f32().mean()
+                shard.forward_loss(&cfg_fwd, ep_size, &ids, false)
             },
         );
         let t_aot = Instant::now();
@@ -625,10 +641,7 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             move |(shard, ids): (DeepSeekV4Shard, Tensor)| {
                 let (mut loss, mut g) = value_and_grad(
-                    |s: DeepSeekV4Shard| {
-                        let logits = s.forward(&cfg_tr, ep_size, &ids).to_f32();
-                        (&logits * &logits).mean()
-                    },
+                    |s: DeepSeekV4Shard| s.forward_loss(&cfg_tr, ep_size, &ids, true),
                     &shard,
                 );
                 if dp_size > 1 {
@@ -665,10 +678,7 @@ fn main() -> Result<()> {
                 Tensor,
             )| {
                 let (mut loss, mut g) = value_and_grad(
-                    |s: DeepSeekV4Shard| {
-                        let logits = s.forward(&cfg_tr, ep_size, &ids).to_f32();
-                        (&logits * &logits).mean()
-                    },
+                    |s: DeepSeekV4Shard| s.forward_loss(&cfg_tr, ep_size, &ids, true),
                     &shard,
                 );
                 if dp_size > 1 {
@@ -706,10 +716,7 @@ fn main() -> Result<()> {
                 EfficientAdamW<DeepSeekV4Shard>,
                 Tensor,
             )| {
-                let loss_fn = |s: DeepSeekV4Shard| {
-                    let logits = s.forward(&cfg_tr, ep_size, &ids).to_f32();
-                    (&logits * &logits).mean()
-                };
+                let loss_fn = |s: DeepSeekV4Shard| s.forward_loss(&cfg_tr, ep_size, &ids, true);
                 let (loss, g) = if dp_size > 1 {
                     opt.value_and_grad_dp(loss_fn, &shard, "dp")
                 } else {

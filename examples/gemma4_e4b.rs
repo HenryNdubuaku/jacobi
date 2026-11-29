@@ -290,7 +290,7 @@ impl Gemma4Model {
         &x + &rms_norm(&ple_out, &ple_n, cfg.rms_norm_eps)
     }
 
-    fn forward(&self, cfg: &Gemma4Config, token_ids: &Tensor) -> Tensor {
+    fn forward_hidden(&self, cfg: &Gemma4Config, token_ids: &Tensor) -> Tensor {
         let shape = token_ids.shape();
         let (b, t) = (shape[0], shape[1]);
         let h = cfg.hidden_size;
@@ -319,12 +319,18 @@ impl Gemma4Model {
             self.run_layer(cfg, &rope, &ple_all, &layer_idx, &st)
         });
 
-        let h_norm = rms_norm(&h_final, &self.final_norm_g, cfg.rms_norm_eps).reshape(&[b * t, h]);
-        // Tied LM head (`embed_w^T`) -> final logit softcap (30.0)
-        let logits = h_norm
-            .matmul(&self.embed_w.transpose())
-            .reshape(&[b, t, cfg.vocab_size]);
-        softcap(&logits, cfg.final_logit_softcapping)
+        rms_norm(&h_final, &self.final_norm_g, cfg.rms_norm_eps)
+    }
+
+    /// Chunked tied LM-head (`embed_w^T`) -> logit softcap (30.0) -> scalar loss/checksum.
+    /// Avoids materializing `[B*T, 262144]` logits in HBM (cuts LM-head memory up to 150x).
+    fn forward_loss(&self, cfg: &Gemma4Config, token_ids: &Tensor, squared: bool) -> Tensor {
+        let h_norm = self.forward_hidden(cfg, token_ids);
+        let cap = cfg.final_logit_softcapping;
+        chunked_lm_head_loss(&h_norm, &self.embed_w.transpose(), 2048, |logits| {
+            let l = softcap(&logits, cap).to_f32();
+            if squared { (&l * &l).mean() } else { l.mean() }
+        })
     }
 }
 
@@ -398,10 +404,7 @@ fn main() -> Result<()> {
 
     let fwd_fn = if !skip_fwd {
         let cfg_f = cfg.clone();
-        let f = jit(move |(m, ids): (Gemma4Model, Tensor)| {
-            let logits = m.forward(&cfg_f, &ids);
-            logits.to_f32().mean()
-        });
+        let f = jit(move |(m, ids): (Gemma4Model, Tensor)| m.forward_loss(&cfg_f, &ids, false));
         let t0 = Instant::now();
         let _ = f.compile_for(&(spec_model.clone(), spec_ids.clone()))?;
         println!(
@@ -416,13 +419,7 @@ fn main() -> Result<()> {
     let train_fn = if do_train {
         let cfg_t = cfg.clone();
         let f = jit(move |(m, ids): (Gemma4Model, Tensor)| {
-            let (loss, grads) = value_and_grad(
-                |p: Gemma4Model| {
-                    let logits = p.forward(&cfg_t, &ids).to_f32();
-                    (&logits * &logits).mean()
-                },
-                &m,
-            );
+            let (loss, grads) = value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids, true), &m);
             let next = jacobi::module_zip_map(&m, &grads, |p, g| {
                 let p_dt = p.dtype();
                 let u = p.to_f32() - g.to_f32() * 1e-4;
@@ -450,13 +447,7 @@ fn main() -> Result<()> {
     let adamw_fn = if do_adamw {
         let cfg_t = cfg.clone();
         let f = jit(move |(mut m, mut opt, ids): (Gemma4Model, AdamW<Gemma4Model>, Tensor)| {
-            let (loss, grads) = value_and_grad(
-                |p: Gemma4Model| {
-                    let logits = p.forward(&cfg_t, &ids).to_f32();
-                    (&logits * &logits).mean()
-                },
-                &m,
-            );
+            let (loss, grads) = value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids, true), &m);
             opt.step(&mut m, &grads);
             (m, opt, loss)
         });
@@ -476,13 +467,8 @@ fn main() -> Result<()> {
         let cfg_t = cfg.clone();
         let f = jit(
             move |(mut m, mut opt, ids): (Gemma4Model, EfficientAdamW<Gemma4Model>, Tensor)| {
-                let (loss, grads) = opt.value_and_grad(
-                    |p: Gemma4Model| {
-                        let logits = p.forward(&cfg_t, &ids).to_f32();
-                        (&logits * &logits).mean()
-                    },
-                    &m,
-                );
+                let (loss, grads) =
+                    opt.value_and_grad(|p: Gemma4Model| p.forward_loss(&cfg_t, &ids, true), &m);
                 opt.step(&mut m, &grads);
                 (m, opt, loss)
             },

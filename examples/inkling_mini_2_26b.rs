@@ -351,8 +351,8 @@ impl InklingShard {
         &x + &moe_out
     }
 
-    /// Full 48-visit looped forward pass returning vocab-sharded logits `[B, T, vocab_local]`.
-    fn forward(&self, cfg: &InklingConfig, ep_size: usize, token_ids: &Tensor) -> Tensor {
+    /// Full 48-visit looped forward pass returning final normalized hidden states `[B, T, H]`.
+    fn forward_hidden(&self, cfg: &InklingConfig, ep_size: usize, token_ids: &Tensor) -> Tensor {
         let shape = token_ids.shape();
         let (b, t) = (shape[0], shape[1]);
         let v_local = cfg.vocab_size / ep_size;
@@ -424,13 +424,23 @@ impl InklingShard {
             self.run_layer(cfg, ep_size, &rope, &l_idx, &layer_in)
         });
 
-        // Final RMSNorm -> vocab-parallel LM head -> logit softcap (30.0)
-        let h_out = rms_norm(&h, &self.final_norm_g, cfg.rms_norm_eps)
-            .reshape(&[b * t, cfg.hidden_size]);
-        let logits = h_out
-            .matmul(&self.lm_head_w)
-            .reshape(&[b, t, v_local]);
-        softcap(&logits, cfg.final_logit_softcapping)
+        // Final RMSNorm -> chunked vocab-parallel LM head -> logit softcap (30.0)
+        rms_norm(&h, &self.final_norm_g, cfg.rms_norm_eps)
+    }
+
+    fn forward_loss(
+        &self,
+        cfg: &InklingConfig,
+        ep_size: usize,
+        token_ids: &Tensor,
+        squared: bool,
+    ) -> Tensor {
+        let h_out = self.forward_hidden(cfg, ep_size, token_ids);
+        let cap = cfg.final_logit_softcapping;
+        chunked_lm_head_loss(&h_out, &self.lm_head_w, 4096, |logits| {
+            let l = softcap(&logits, cap).to_f32();
+            if squared { (&l * &l).mean() } else { l.mean() }
+        })
     }
 }
 
@@ -536,9 +546,7 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             vec![PartitionSpec::replicated()],
             move |(shard, ids): (InklingShard, Tensor)| {
-                let logits = shard.forward(&cfg_fwd, ep_size, &ids);
-                // Return per-token logit checksum scalar (avoids downloading full 201k vocab)
-                logits.to_f32().mean()
+                shard.forward_loss(&cfg_fwd, ep_size, &ids, false)
             },
         );
         let t_aot = Instant::now();
@@ -561,10 +569,7 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             move |(shard, ids): (InklingShard, Tensor)| {
                 let (loss, grads) = value_and_grad(
-                    |p: InklingShard| {
-                        let logits = p.forward(&cfg_tr, ep_size, &ids).to_f32();
-                        (&logits * &logits).mean()
-                    },
+                    |p: InklingShard| p.forward_loss(&cfg_tr, ep_size, &ids, true),
                     &shard,
                 );
                 let next = jacobi::module_zip_map(&shard, &grads, |p, g| {
@@ -593,10 +598,7 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             move |(mut shard, mut opt, ids): (InklingShard, AdamW<InklingShard>, Tensor)| {
                 let (loss, grads) = value_and_grad(
-                    |p: InklingShard| {
-                        let logits = p.forward(&cfg_tr, ep_size, &ids).to_f32();
-                        (&logits * &logits).mean()
-                    },
+                    |p: InklingShard| p.forward_loss(&cfg_tr, ep_size, &ids, true),
                     &shard,
                 );
                 opt.step(&mut shard, &grads);
@@ -627,10 +629,7 @@ fn main() -> Result<()> {
             vec![PartitionSpec::replicated()],
             move |(mut shard, mut opt, ids): (InklingShard, EfficientAdamW<InklingShard>, Tensor)| {
                 let (loss, grads) = opt.value_and_grad(
-                    |p: InklingShard| {
-                        let logits = p.forward(&cfg_tr, ep_size, &ids).to_f32();
-                        (&logits * &logits).mean()
-                    },
+                    |p: InklingShard| p.forward_loss(&cfg_tr, ep_size, &ids, true),
                     &shard,
                 );
                 opt.step(&mut shard, &grads);

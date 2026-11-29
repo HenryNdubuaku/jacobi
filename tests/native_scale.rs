@@ -222,3 +222,117 @@ fn test_efficient_adamw_dp_sync_and_hybrid_mesh() {
         assert!(diff < 1e-5, "replica {d} weights diverged: max_diff={diff}");
     }
 }
+
+#[test]
+fn test_causal_block_tiled_flash_attention_1024_exact() {
+    let _eng = cpu_engine();
+    manual_seed(99);
+
+    let (b, h_q, h_kv, s, d) = (1, 2, 1, 1024, 16);
+    let q = randn(&[b, h_q, s, d]) * 0.1;
+    let k = randn(&[b, h_kv, s, d]) * 0.1;
+    let v = randn(&[b, h_kv, s, d]) * 0.1;
+
+    let tiled_fn = |(q, k, v): (Tensor, Tensor, Tensor)| {
+        let y = nn::flash_attention(&q, &k, &v, true, None);
+        (&y * &y).mean()
+    };
+
+    let ref_fn = |(q, k, v): (Tensor, Tensor, Tensor)| {
+        let g = h_q / h_kv;
+        let k_exp = k
+            .unsqueeze(2)
+            .broadcast_to(&[b, h_kv, g, s, d])
+            .reshape(&[b, h_q, s, d]);
+        let v_exp = v
+            .unsqueeze(2)
+            .broadcast_to(&[b, h_kv, g, s, d])
+            .reshape(&[b, h_q, s, d]);
+        let scores = q.matmul(&k_exp.permute(&[0, 1, 3, 2])) * (1.0 / (d as f64).sqrt());
+        let mask = Tensor::ones(&[s, s]).tril(0).reshape(&[1, 1, s, s]);
+        let scores = scores + (&mask - 1.0) * 1e9;
+        let probs = scores.softmax();
+        let y = probs.matmul(&v_exp);
+        (&y * &y).mean()
+    };
+
+    let params = (q, k, v);
+    let (lf, (gqf, gkf, gvf)) = value_and_grad(tiled_fn, &params);
+    let (lr, (gqr, gkr, gvr)) = value_and_grad(ref_fn, &params);
+
+    let lf_v = lf.to_vec_f32().unwrap()[0];
+    let lr_v = lr.to_vec_f32().unwrap()[0];
+    assert!((lf_v - lr_v).abs() < 1e-5, "loss mismatch: {lf_v} vs {lr_v}");
+    for (name, a, b) in [("dq", gqf, gqr), ("dk", gkf, gkr), ("dv", gvf, gvr)] {
+        let max_err = a
+            .to_vec_f32()
+            .unwrap()
+            .iter()
+            .zip(b.to_vec_f32().unwrap())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "{name} mismatch: max_err={max_err}");
+    }
+}
+
+#[test]
+fn test_chunked_lm_head_and_cross_entropy_exact() {
+    let _eng = cpu_engine();
+    manual_seed(55);
+
+    let (b, t, h, v) = (2, 16, 12, 32);
+    let hidden = randn(&[b, t, h]) * 0.2;
+    let lm_w = randn(&[h, v]) * 0.2;
+    let targets = Tensor::from_i32(
+        &(0..(b * t)).map(|i| (i % v) as i32).collect::<Vec<_>>(),
+        &[b, t],
+    );
+
+    let (lc, (ghc, gwc)) = value_and_grad(
+        |(hd, w): (Tensor, Tensor)| {
+            chunked_lm_head_loss(&hd, &w, 8, |logits| (&logits * &logits).mean())
+        },
+        &(hidden.clone(), lm_w.clone()),
+    );
+    let (lr, (ghr, gwr)) = value_and_grad(
+        |(hd, w): (Tensor, Tensor)| {
+            let logits = hd.reshape(&[b * t, h]).matmul(&w);
+            (&logits * &logits).mean()
+        },
+        &(hidden.clone(), lm_w.clone()),
+    );
+    assert!((lc.to_vec_f32().unwrap()[0] - lr.to_vec_f32().unwrap()[0]).abs() < 1e-5);
+    for (name, a, b) in [("dh", ghc, ghr), ("dw", gwc, gwr)] {
+        let err = a
+            .to_vec_f32()
+            .unwrap()
+            .iter()
+            .zip(b.to_vec_f32().unwrap())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err < 1e-4, "chunked_lm_head_loss {name} err={err}");
+    }
+
+    let (cec, (gh_cec, gw_cec)) = value_and_grad(
+        |(hd, w): (Tensor, Tensor)| chunked_cross_entropy(&hd, &w, &targets, 8),
+        &(hidden.clone(), lm_w.clone()),
+    );
+    let (cer, (gh_cer, gw_cer)) = value_and_grad(
+        |(hd, w): (Tensor, Tensor)| {
+            let logits = hd.reshape(&[b * t, h]).matmul(&w);
+            nn::cross_entropy(&logits, &targets.reshape(&[b * t]))
+        },
+        &(hidden, lm_w),
+    );
+    assert!((cec.to_vec_f32().unwrap()[0] - cer.to_vec_f32().unwrap()[0]).abs() < 1e-5);
+    for (name, a, b) in [("dh", gh_cec, gh_cer), ("dw", gw_cec, gw_cer)] {
+        let err = a
+            .to_vec_f32()
+            .unwrap()
+            .iter()
+            .zip(b.to_vec_f32().unwrap())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err < 1e-4, "chunked_cross_entropy {name} err={err}");
+    }
+}
