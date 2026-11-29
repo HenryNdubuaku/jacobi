@@ -285,8 +285,8 @@ impl<M: Module> EfficientAdamW<M> {
             .into_iter()
             .map(|p| {
                 let shape = p.shape();
-                let dt = p.dtype();
-                if crate::transform::should_factorize(&shape, dt, cfg) {
+                let dt = crate::transform::state_dtype(p.dtype());
+                if crate::transform::should_factorize(&shape, p.dtype(), cfg) {
                     let nd = shape.len();
                     let batch = &shape[..nd - 2];
                     let (m, n) = (shape[nd - 2], shape[nd - 1]);
@@ -358,8 +358,8 @@ impl<M: Module> EfficientAdamW<M> {
             .into_iter()
             .map(|p| {
                 let shape = p.shape();
-                let dt = p.dtype();
-                if crate::transform::should_factorize(&shape, dt, cfg) {
+                let dt = crate::transform::state_dtype(p.dtype());
+                if crate::transform::should_factorize(&shape, p.dtype(), cfg) {
                     let nd = shape.len();
                     let batch = &shape[..nd - 2];
                     let (m, n) = (shape[nd - 2], shape[nd - 1]);
@@ -598,7 +598,7 @@ impl<M: Module> EfficientAdamW<M> {
                     };
 
                     // Project adaptive update back to weight space: Q_new @ upd_sub (or transposed).
-                    let upd_sub = upd_sub_f.cast(p_dt);
+                    let upd_sub = upd_sub_f.cast(st_dt);
                     let full_upd = if g.basis_on_right {
                         crate::transform::transpose_last2(&upd_sub).matmul(g_right)
                     } else {

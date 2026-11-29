@@ -48,11 +48,13 @@ struct InklingConfig {
     final_logit_softcapping: f64,
     qk_l2_clip: f64,
     rms_norm_eps: f64,
+    use_fp8: bool,
+    native_fp8_dot: bool,
 }
 
 impl InklingConfig {
     /// Exact `thinkingmachines/Inkling-2-Mini` (~26B physical parameters, 48 logical layer visits).
-    fn mini_2_26b() -> Self {
+    fn mini_2_26b(use_fp8: bool, native_fp8_dot: bool) -> Self {
         Self {
             vocab_size: 201_024,
             hidden_size: 2304,
@@ -74,11 +76,13 @@ impl InklingConfig {
             final_logit_softcapping: 30.0,
             qk_l2_clip: 22.627_417,
             rms_norm_eps: 1e-6,
+            use_fp8,
+            native_fp8_dot,
         }
     }
 
     /// Compact smoke-test configuration preserving the exact looped-core + GQA + MoE topology.
-    fn small() -> Self {
+    fn small(use_fp8: bool, native_fp8_dot: bool) -> Self {
         Self {
             vocab_size: 2048,
             hidden_size: 256,
@@ -100,6 +104,8 @@ impl InklingConfig {
             final_logit_softcapping: 30.0,
             qk_l2_clip: 22.627_417,
             rms_norm_eps: 1e-6,
+            use_fp8,
+            native_fp8_dot,
         }
     }
 
@@ -203,22 +209,23 @@ impl InklingShard {
         let kvd = cfg.num_key_value_heads * cfg.head_dim;
         let v_local = cfg.vocab_size / ep_size;
         let e_local = cfg.n_routed_experts / ep_size;
+        let w_dt = if cfg.use_fp8 { Dtype::F8E4M3FN } else { Dtype::BF16 };
         Self {
             embed_w: Tensor::spec(&[v_local, h], Dtype::BF16),
             lm_head_w: Tensor::spec(&[h, v_local], Dtype::BF16),
             final_norm_g: Tensor::spec(&[h], Dtype::F32),
             attn_norm_g: Tensor::spec(&[l, h], Dtype::F32),
-            wq: Tensor::spec(&[l, h, qd], Dtype::BF16),
-            wk: Tensor::spec(&[l, h, kvd], Dtype::BF16),
-            wv: Tensor::spec(&[l, h, kvd], Dtype::BF16),
-            wo: Tensor::spec(&[l, qd, h], Dtype::BF16),
+            wq: Tensor::spec(&[l, h, qd], w_dt),
+            wk: Tensor::spec(&[l, h, kvd], w_dt),
+            wv: Tensor::spec(&[l, h, kvd], w_dt),
+            wo: Tensor::spec(&[l, qd, h], w_dt),
             sconv_w: Tensor::spec(&[l, cfg.sconv_kernel_size, h], Dtype::BF16),
             mlp_norm_g: Tensor::spec(&[l, h], Dtype::F32),
             router_w: Tensor::spec(&[l, h, cfg.n_routed_experts], Dtype::F32),
             router_b: Tensor::spec(&[l, cfg.n_routed_experts], Dtype::F32),
-            w_gate: Tensor::spec(&[l, e_local, h, cfg.intermediate_size], Dtype::BF16),
-            w_up: Tensor::spec(&[l, e_local, h, cfg.intermediate_size], Dtype::BF16),
-            w_down: Tensor::spec(&[l, e_local, cfg.intermediate_size, h], Dtype::BF16),
+            w_gate: Tensor::spec(&[l, e_local, h, cfg.intermediate_size], w_dt),
+            w_up: Tensor::spec(&[l, e_local, h, cfg.intermediate_size], w_dt),
+            w_down: Tensor::spec(&[l, e_local, cfg.intermediate_size, h], w_dt),
             loop_gate_down: Tensor::spec(&[cfg.num_passes, h, cfg.gate_rank], Dtype::BF16),
             loop_gate_up: Tensor::spec(&[cfg.num_passes, cfg.gate_rank, h], Dtype::BF16),
         }
@@ -235,25 +242,26 @@ impl InklingShard {
         let e_local = cfg.n_routed_experts / ep_size;
         let scale = 1.0 / (h as f64).sqrt();
         let moe_scale = 1.0 / (cfg.intermediate_size as f64).sqrt();
+        let w_dt = if cfg.use_fp8 { Dtype::F8E4M3FN } else { Dtype::BF16 };
 
         Self {
             embed_w: (Tensor::randn(&[v_local, h]) * 0.02).to_bf16(),
             lm_head_w: (Tensor::randn(&[h, v_local]) * 0.02).to_bf16(),
             final_norm_g: Tensor::ones(&[h]),
             attn_norm_g: Tensor::ones(&[l, h]),
-            wq: (Tensor::randn(&[l, h, qd]) * scale).to_bf16(),
-            wk: (Tensor::randn(&[l, h, kvd]) * scale).to_bf16(),
-            wv: (Tensor::randn(&[l, h, kvd]) * scale).to_bf16(),
-            wo: (Tensor::randn(&[l, qd, h]) * scale).to_bf16(),
+            wq: (Tensor::randn(&[l, h, qd]) * scale).cast(w_dt),
+            wk: (Tensor::randn(&[l, h, kvd]) * scale).cast(w_dt),
+            wv: (Tensor::randn(&[l, h, kvd]) * scale).cast(w_dt),
+            wo: (Tensor::randn(&[l, qd, h]) * scale).cast(w_dt),
             sconv_w: (Tensor::ones(&[l, cfg.sconv_kernel_size, h])
                 * (1.0 / cfg.sconv_kernel_size as f64))
                 .to_bf16(),
             mlp_norm_g: Tensor::ones(&[l, h]),
             router_w: Tensor::randn(&[l, h, cfg.n_routed_experts]) * 0.02,
             router_b: Tensor::zeros(&[l, cfg.n_routed_experts]),
-            w_gate: (Tensor::randn(&[l, e_local, h, cfg.intermediate_size]) * scale).to_bf16(),
-            w_up: (Tensor::randn(&[l, e_local, h, cfg.intermediate_size]) * scale).to_bf16(),
-            w_down: (Tensor::randn(&[l, e_local, cfg.intermediate_size, h]) * moe_scale).to_bf16(),
+            w_gate: (Tensor::randn(&[l, e_local, h, cfg.intermediate_size]) * scale).cast(w_dt),
+            w_up: (Tensor::randn(&[l, e_local, h, cfg.intermediate_size]) * scale).cast(w_dt),
+            w_down: (Tensor::randn(&[l, e_local, cfg.intermediate_size, h]) * moe_scale).cast(w_dt),
             loop_gate_down: (Tensor::randn(&[cfg.num_passes, h, cfg.gate_rank]) * 0.02).to_bf16(),
             loop_gate_up: (Tensor::randn(&[cfg.num_passes, cfg.gate_rank, h]) * 0.02).to_bf16(),
         }
@@ -277,16 +285,22 @@ impl InklingShard {
         let h_norm = rms_norm(x, &an_g, cfg.rms_norm_eps);
         let h_conv = causal_short_conv(&h_norm, &sc, cfg.sconv_kernel_size);
         let h_flat = h_conv.reshape(&[b * t, h]);
-        let q = h_flat
-            .matmul(&wq)
+        let lin = |inp: &Tensor, w: &Tensor| -> Tensor {
+            if cfg.use_fp8 && cfg.native_fp8_dot {
+                inp.cast(Dtype::F8E4M3FN).matmul_in(w, Dtype::BF16)
+            } else if cfg.use_fp8 {
+                inp.matmul(&w.to_bf16())
+            } else {
+                inp.matmul(w)
+            }
+        };
+        let q = lin(&h_flat, &wq)
             .reshape(&[b, t, cfg.num_attention_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
-        let k = h_flat
-            .matmul(&wk)
+        let k = lin(&h_flat, &wk)
             .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
-        let v = h_flat
-            .matmul(&wv)
+        let v = lin(&h_flat, &wv)
             .reshape(&[b, t, cfg.num_key_value_heads, cfg.head_dim])
             .permute(&[0, 2, 1, 3]);
 
@@ -295,11 +309,10 @@ impl InklingShard {
         let v = rms_norm_no_gamma(&v, cfg.rms_norm_eps);
 
         let scale = 1.0 / (cfg.head_dim as f64).sqrt();
-        let attn = nn::flash_attention(&q, &k, &v, true, Some(scale))
+        let attn_ctx = nn::flash_attention(&q, &k, &v, true, Some(scale))
             .permute(&[0, 2, 1, 3])
-            .reshape(&[b * t, cfg.num_attention_heads * cfg.head_dim])
-            .matmul(&wo)
-            .reshape(&[b, t, h]);
+            .reshape(&[b * t, cfg.num_attention_heads * cfg.head_dim]);
+        let attn = lin(&attn_ctx, &wo).reshape(&[b, t, h]);
         let x = x + &attn;
 
         // 2. Expert-Parallel MoE block (128 experts sharded across EP devices -> 1 fused AllReduce)
@@ -330,6 +343,15 @@ impl InklingShard {
         // Sparse top-k dispatch for single-GPU decode, tiled chunking for large local expert counts
         // (E_local > 16), or single fused Tensor Core einsum when E_local <= 16 (EP=16).
         let s_tok = b * t;
+        let moe_dot = |spec: &str, a: &Tensor, w: &Tensor| -> Tensor {
+            if cfg.use_fp8 && cfg.native_fp8_dot {
+                einsum_in(spec, &[&a.cast(Dtype::F8E4M3FN), w], Dtype::BF16)
+            } else if cfg.use_fp8 {
+                einsum(spec, &[a, &w.to_bf16()])
+            } else {
+                einsum(spec, &[a, w])
+            }
+        };
         let local_out = if ep_size == 1 && s_tok <= 4 {
             let flat_idx = top_idx.reshape(&[s_tok * cfg.num_experts_per_tok]);
             let wg_sel = wg
@@ -341,10 +363,10 @@ impl InklingShard {
             let wd_sel = wd
                 .take(&flat_idx)
                 .reshape(&[s_tok, cfg.num_experts_per_tok, cfg.intermediate_size, h]);
-            let gate = softcap(&einsum("sh,skhi->ski", &[&m_in, &wg_sel]), cfg.mlp_gate_softcap);
-            let up = softcap(&einsum("sh,skhi->ski", &[&m_in, &wu_sel]), cfg.mlp_up_softcap);
+            let gate = softcap(&moe_dot("sh,skhi->ski", &m_in, &wg_sel), cfg.mlp_gate_softcap);
+            let up = softcap(&moe_dot("sh,skhi->ski", &m_in, &wu_sel), cfg.mlp_up_softcap);
             let act = &(gate.silu() * up) * &r_weights.to_bf16().unsqueeze(2);
-            einsum("ski,skih->sh", &[&act, &wd_sel]).reshape(&[b, t, h])
+            moe_dot("ski,skih->sh", &act, &wd_sel).reshape(&[b, t, h])
         } else if e_local > 16 && e_local % 16 == 0 {
             let tiles = e_local / 16;
             let lr_t = local_routing.to_bf16().transpose();
@@ -355,18 +377,18 @@ impl InklingShard {
                 let wut = wu.dynamic_slice(&off, 16);
                 let wdt = wd.dynamic_slice(&off, 16);
                 let rt = lr_t.dynamic_slice(&off, 16).transpose();
-                let gate = softcap(&einsum("sh,ehi->sei", &[&m_in, &wgt]), cfg.mlp_gate_softcap);
-                let up = softcap(&einsum("sh,ehi->sei", &[&m_in, &wut]), cfg.mlp_up_softcap);
+                let gate = softcap(&moe_dot("sh,ehi->sei", &m_in, &wgt), cfg.mlp_gate_softcap);
+                let up = softcap(&moe_dot("sh,ehi->sei", &m_in, &wut), cfg.mlp_up_softcap);
                 let act = &(gate.silu() * up) * &rt.unsqueeze(2);
-                let delta = einsum("sei,eih->sh", &[&act, &wdt]);
+                let delta = moe_dot("sei,eih->sh", &act, &wdt);
                 &acc + &delta
             });
             acc.reshape(&[b, t, h])
         } else {
-            let gate = softcap(&einsum("sh,ehi->sei", &[&m_in, &wg]), cfg.mlp_gate_softcap);
-            let up = softcap(&einsum("sh,ehi->sei", &[&m_in, &wu]), cfg.mlp_up_softcap);
+            let gate = softcap(&moe_dot("sh,ehi->sei", &m_in, &wg), cfg.mlp_gate_softcap);
+            let up = softcap(&moe_dot("sh,ehi->sei", &m_in, &wu), cfg.mlp_up_softcap);
             let act = &(gate.silu() * up) * &local_routing.to_bf16().unsqueeze(2);
-            einsum("sei,eih->sh", &[&act, &wd]).reshape(&[b, t, h])
+            moe_dot("sei,eih->sh", &act, &wd).reshape(&[b, t, h])
         };
         let moe_out = if ep_size == 1 {
             local_out
@@ -440,6 +462,7 @@ impl InklingShard {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let small = args.iter().any(|a| a == "--small");
+    let use_fp8 = args.iter().any(|a| a == "--fp8");
     let do_train = small || args.iter().any(|a| a == "--train");
     let do_efficient_train = args.iter().any(|a| a == "--efficient-train");
     let skip_fwd = args.iter().any(|a| a == "--skip-fwd");
@@ -464,10 +487,12 @@ fn main() -> Result<()> {
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(5);
 
+    let bname = backend_name()?;
+    let native_fp8_dot = matches!(bname.as_str(), "cuda" | "tpu");
     let cfg = if small {
-        InklingConfig::small()
+        InklingConfig::small(use_fp8, native_fp8_dot)
     } else {
-        InklingConfig::mini_2_26b()
+        InklingConfig::mini_2_26b(use_fp8, native_fp8_dot)
     };
 
     let avail = num_devices()?;
@@ -481,12 +506,14 @@ fn main() -> Result<()> {
     }
 
     let total_params = cfg.total_physical_params();
-    let per_gpu_gb = (total_params as f64 * 2.0) / (ep_size as f64 * 1e9);
+    let bpp = if cfg.use_fp8 { 1.0 } else { 2.0 };
+    let per_gpu_gb = (total_params as f64 * bpp) / (ep_size as f64 * 1e9);
     println!(
-        "Inkling-2-Mini ({}) on {} x {} (EP={})",
+        "Inkling-2-Mini ({}, {}) on {} x {} (EP={})",
         if small { "small" } else { "26B" },
+        if cfg.use_fp8 { "FP8" } else { "BF16" },
         ep_size,
-        backend_name()?,
+        bname,
         ep_size
     );
     println!(
@@ -552,7 +579,10 @@ fn main() -> Result<()> {
                     },
                     &shard,
                 );
-                let next = shard.update(&grads, 1e-4);
+                let next = jacobi::module_zip_map(&shard, &grads, |p, g| {
+                    (p.to_f32() - g.to_f32() * 1e-4).cast(p.dtype())
+                })
+                .expect("inkling train update match");
                 (next, loss)
             },
         );

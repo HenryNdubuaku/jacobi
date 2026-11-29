@@ -55,11 +55,12 @@ struct DeepSeekV4FlashConfig {
     swiglu_limit: f64,
     rms_norm_eps: f64,
     use_fp8_experts: bool,
+    native_fp8_dot: bool,
 }
 
 impl DeepSeekV4FlashConfig {
     /// Exact `deepseek-ai/DeepSeek-V4-Flash` (~284B total parameters, ~13B active per token).
-    fn v4_flash_284b(use_fp8_experts: bool) -> Self {
+    fn v4_flash_284b(use_fp8_experts: bool, native_fp8_dot: bool) -> Self {
         Self {
             vocab_size: 129_280,
             hidden_size: 4096,
@@ -80,11 +81,12 @@ impl DeepSeekV4FlashConfig {
             swiglu_limit: 10.0,
             rms_norm_eps: 1e-6,
             use_fp8_experts,
+            native_fp8_dot,
         }
     }
 
     /// Compact smoke-test configuration preserving mHC, low-rank MQA, and sqrtsoftplus MoE.
-    fn small() -> Self {
+    fn small(use_fp8_experts: bool, native_fp8_dot: bool) -> Self {
         Self {
             vocab_size: 2048,
             hidden_size: 256,
@@ -104,7 +106,8 @@ impl DeepSeekV4FlashConfig {
             routed_scaling_factor: 1.5,
             swiglu_limit: 10.0,
             rms_norm_eps: 1e-6,
-            use_fp8_experts: false,
+            use_fp8_experts,
+            native_fp8_dot,
         }
     }
 
@@ -401,27 +404,33 @@ impl DeepSeekV4Shard {
         let wu_l = self.w_up.dynamic_slice(layer_idx, 1).squeeze(0);
         let wd_l = self.w_down.dynamic_slice(layer_idx, 1).squeeze(0);
 
+        let moe_dot = |spec: &str, a: &Tensor, w: &Tensor| -> Tensor {
+            if cfg.use_fp8_experts && cfg.native_fp8_dot {
+                einsum_in(spec, &[&a.cast(Dtype::F8E4M3FN), w], Dtype::BF16)
+            } else if cfg.use_fp8_experts {
+                einsum(spec, &[a, &w.to_bf16()])
+            } else {
+                einsum(spec, &[a, w])
+            }
+        };
         let local_out = if ep_size == 1 && s_tok <= 4 {
             // True sparse decode: gather ONLY the `K = 6` active experts out of 256 (42.7x less HBM!)
             let flat_idx = top_idx.reshape(&[s_tok * cfg.num_experts_per_tok]);
             let wg_sel = wg_l
                 .take(&flat_idx)
-                .reshape(&[s_tok, cfg.num_experts_per_tok, h, cfg.moe_intermediate_size])
-                .to_bf16();
+                .reshape(&[s_tok, cfg.num_experts_per_tok, h, cfg.moe_intermediate_size]);
             let wu_sel = wu_l
                 .take(&flat_idx)
-                .reshape(&[s_tok, cfg.num_experts_per_tok, h, cfg.moe_intermediate_size])
-                .to_bf16();
+                .reshape(&[s_tok, cfg.num_experts_per_tok, h, cfg.moe_intermediate_size]);
             let wd_sel = wd_l
                 .take(&flat_idx)
-                .reshape(&[s_tok, cfg.num_experts_per_tok, cfg.moe_intermediate_size, h])
-                .to_bf16();
-            let gate = einsum("sh,skhi->ski", &[&m_in, &wg_sel])
+                .reshape(&[s_tok, cfg.num_experts_per_tok, cfg.moe_intermediate_size, h]);
+            let gate = moe_dot("sh,skhi->ski", &m_in, &wg_sel)
                 .clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
-            let up = einsum("sh,skhi->ski", &[&m_in, &wu_sel])
+            let up = moe_dot("sh,skhi->ski", &m_in, &wu_sel)
                 .clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
             let act = &(gate.silu() * up) * &r_weights.to_bf16().unsqueeze(2);
-            einsum("ski,skih->sh", &[&act, &wd_sel]).reshape(&[b, t, h])
+            moe_dot("ski,skih->sh", &act, &wd_sel).reshape(&[b, t, h])
         } else if e_local > 16 && e_local % 16 == 0 {
             // Tiled expert loop (16 experts/tile): keeps peak activation & XLA scratchpad tiny!
             let tiles = e_local / 16;
@@ -429,29 +438,26 @@ impl DeepSeekV4Shard {
             let acc0 = Tensor::zeros(&[s_tok, h]).to_bf16();
             let acc = for_loop(tiles, acc0, |tile_idx, acc| {
                 let off = &tile_idx * 16.0;
-                let wg = wg_l.dynamic_slice(&off, 16).to_bf16();
-                let wu = wu_l.dynamic_slice(&off, 16).to_bf16();
-                let wd = wd_l.dynamic_slice(&off, 16).to_bf16();
+                let wg = wg_l.dynamic_slice(&off, 16);
+                let wu = wu_l.dynamic_slice(&off, 16);
+                let wd = wd_l.dynamic_slice(&off, 16);
                 let rt = lr_t.dynamic_slice(&off, 16).transpose(); // [S, 16]
-                let gate = einsum("sh,ehi->sei", &[&m_in, &wg])
+                let gate = moe_dot("sh,ehi->sei", &m_in, &wg)
                     .clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
-                let up = einsum("sh,ehi->sei", &[&m_in, &wu])
+                let up = moe_dot("sh,ehi->sei", &m_in, &wu)
                     .clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
                 let act = &(gate.silu() * up) * &rt.unsqueeze(2);
-                let delta = einsum("sei,eih->sh", &[&act, &wd]);
+                let delta = moe_dot("sei,eih->sh", &act, &wd);
                 &acc + &delta
             });
             acc.reshape(&[b, t, h])
         } else {
-            let wg = wg_l.to_bf16();
-            let wu = wu_l.to_bf16();
-            let wd = wd_l.to_bf16();
             let gate =
-                einsum("sh,ehi->sei", &[&m_in, &wg]).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
+                moe_dot("sh,ehi->sei", &m_in, &wg_l).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
             let up =
-                einsum("sh,ehi->sei", &[&m_in, &wu]).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
+                moe_dot("sh,ehi->sei", &m_in, &wu_l).clamp(-cfg.swiglu_limit, cfg.swiglu_limit);
             let act = &(gate.silu() * up) * &local_routing.to_bf16().unsqueeze(2);
-            einsum("sei,eih->sh", &[&act, &wd]).reshape(&[b, t, h])
+            moe_dot("sei,eih->sh", &act, &wd_l).reshape(&[b, t, h])
         };
         // Combine TP-sharded shared expert + EP-sharded routed experts in ONE fused AllReduce!
         let local_total = &shared_out + &local_out;
@@ -530,10 +536,12 @@ fn main() -> Result<()> {
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(5);
 
+    let bname = backend_name()?;
+    let native_fp8_dot = matches!(bname.as_str(), "cuda" | "tpu");
     let mut cfg = if small {
-        DeepSeekV4FlashConfig::small()
+        DeepSeekV4FlashConfig::small(args.iter().any(|a| a == "--fp8"), native_fp8_dot)
     } else {
-        DeepSeekV4FlashConfig::v4_flash_284b(use_fp8)
+        DeepSeekV4FlashConfig::v4_flash_284b(use_fp8, native_fp8_dot)
     };
     if let Some(layers) = args
         .windows(2)
@@ -637,9 +645,10 @@ fn main() -> Result<()> {
                     },
                     &shard,
                 );
-                let mut next = shard;
-                let mut opt = Sgd::new(&next, 1e-4);
-                opt.step(&mut next, &g);
+                let next = jacobi::module_zip_map(&shard, &g, |p, gv| {
+                    (p.to_f32() - gv.to_f32() * 1e-4).cast(p.dtype())
+                })
+                .expect("deepseek train update match");
                 (next, loss)
             },
         );

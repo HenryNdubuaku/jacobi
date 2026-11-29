@@ -41,17 +41,16 @@ Jacobi's `efficient_grad` and `EfficientAdamW` shrink all three buffers directly
 
 Best-configuration throughput (`tokens/sec`) for Forward, Train, and Efficient Train using pure-Rust `shard_map` and AOT `compile_for` with zero Python overhead. Models are [`inkling_mini_2_26b.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/inkling_mini_2_26b.rs) and [`deepseek_v4_flash.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/deepseek_v4_flash.rs).
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch | Sequence | Total Peak RAM | Latency | Throughput |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Inkling-2-Mini (25.85B, 48L) | 16x Nvidia RTX PRO 6000 MIG 24GB | Expert Parallel (16 GPUs) | Forward | BF16 | 32 | 512 | 81.44 GB | 2.7174s | 6,029.3 tok/s |
-| Inkling-2-Mini (25.85B, 48L) | 16x Nvidia RTX PRO 6000 MIG 24GB | Expert Parallel (16 GPUs) | Train | BF16 | 8 | 128 | 329.44 GB | 0.9562s | 1,070.9 tok/s |
-| Inkling-2-Mini (25.85B, 48L) | 1x Nvidia B200 180GB | Single GPU | Forward | BF16 | 64 | 256 | 58.41 GB | 1.5215s | 10,768.6 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia B200 180GB | Single GPU | Forward | BF16 | 64 | 512 | 23.99 GB | 0.3588s | 91,334.3 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia B200 180GB | Single GPU | Train | BF16 | 32 | 512 | 157.40 GB | 0.5491s | 29,838.9 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia B200 180GB | Single GPU | Efficient Train (rank 32) | BF16 | 64 | 512 | 153.75 GB | 1.0610s | **30,884.4 tok/s** |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Forward | BF16 | 32 | 512 | 19.64 GB | 0.3677s | 44,557.2 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Train | BF16 | 16 | 256 | 69.64 GB | 0.4302s | 9,522.1 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Efficient Train (rank 32) | BF16 | 32 | 256 | 64.77 GB | 0.7611s | **10,763.8 tok/s** |
+| Model | Hardware | Parallelism | Mode | Precision | Batch | Sequence | Total Peak RAM | Throughput |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Inkling-2-Mini (26B) | 1x Nvidia B300 288GB | Single GPU | Forward | BF16 | 64 | 256 | 58.41 GB | 10,224.0 tok/s |
+| Inkling-2-Mini (26B) | 1x Nvidia B300 288GB | Single GPU | Train | BF16 | 16 | 128 | 220.67 GB | 1,345.8 tok/s |
+| Inkling-2-Mini (26B) | 1x Nvidia B200 180GB | Single GPU | Forward | BF16 | 64 | 256 | 58.41 GB | 10,768.6 tok/s |
+| Inkling-2-Mini (26B) | 1x Nvidia H100 80GB | Single GPU | Forward | BF16 | 64 | 256 | 58.41 GB | 5,618.1 tok/s |
+| Inkling-2-Mini (26B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Forward | BF16 | 32 | 512 | 81.44 GB | 6,029.3 tok/s |
+| Inkling-2-Mini (26B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Train | BF16 | 8 | 128 | 329.44 GB | 1,070.9 tok/s |
+| Inkling-2-Mini (26B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Efficient Train (rank 32) | BF16 | 16 | 256 | 311.68 GB | **1,341.1 tok/s** |
+| DeepSeek-V4-Flash (283B) | 16x Nvidia RTX PRO 6000 24GB | Tensor + Expert Parallel | Forward | FP8 | 32 | 256 | 328.32 GB | 1,861.5 tok/s |
 
 ## Running the Benchmark
 

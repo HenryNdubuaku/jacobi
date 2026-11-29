@@ -339,11 +339,16 @@ pub(crate) fn orthonormalize_columns(y: &Tensor) -> Tensor {
     }
 }
 
+pub(crate) fn state_dtype(param_dtype: Dtype) -> Dtype {
+    if param_dtype.is_fp8_or_fp4() {
+        Dtype::BF16
+    } else {
+        param_dtype
+    }
+}
+
 pub(crate) fn should_factorize(shape: &[usize], dtype: Dtype, cfg: EfficientGradConfig) -> bool {
-    if shape.len() < 2
-        || !matches!(dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16 | Dtype::F64)
-        || cfg.rank == 0
-    {
+    if shape.len() < 2 || !dtype.is_float() || cfg.rank == 0 {
         return false;
     }
     let nd = shape.len();
@@ -364,6 +369,13 @@ pub(crate) fn factorize_grad_tensor(
     if !should_factorize(&shape, g.dtype(), cfg) {
         return FactoredTensor::dense(g.clone());
     }
+    let work_dt = state_dtype(g.dtype());
+    let g_work = if g.dtype() == work_dt {
+        g.clone()
+    } else {
+        g.cast(work_dt)
+    };
+    let g = &g_work;
     let nd = shape.len();
     let batch = &shape[..nd - 2];
     let (m, n) = (shape[nd - 2], shape[nd - 1]);
@@ -558,6 +570,13 @@ pub(crate) fn project_grad_tensor(
     let Some(basis) = q_prev else {
         return factorize_grad_tensor(g, cfg, None);
     };
+    let work_dt = state_dtype(g.dtype());
+    let g_work = if g.dtype() == work_dt {
+        g.clone()
+    } else {
+        g.cast(work_dt)
+    };
+    let g = &g_work;
     let nd = shape.len();
     let (m, n) = (shape[nd - 2], shape[nd - 1]);
     let basis_on_right = m > n;

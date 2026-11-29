@@ -46,17 +46,14 @@ Standard AdamW training consumes 3x as much memory as the model weights due to g
 
 ## Production Training 
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch | Sequence | Total Peak RAM | Latency | Throughput |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Inkling-2-Mini (25.85B) | 1x Nvidia B200 180GB | Single GPU | Forward | BF16 | 64 | 256 | 58.41 GB | 1.5215s | 10,768.6 tok/s |
-| Inkling-2-Mini (25.85B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Forward | BF16 | 32 | 512 | 81.44 GB | 2.7174s | 6,029.3 tok/s |
-| Inkling-2-Mini (25.85B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Train | BF16 | 8 | 128 | 329.44 GB | 0.9562s | 1,070.9 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia B200 180GB | Single GPU | Forward | BF16 | 64 | 512 | 23.99 GB | 0.3588s | 91,334.3 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia B200 180GB | Single GPU | Train | BF16 | 32 | 512 | 157.40 GB | 0.5491s | 29,838.9 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia B200 180GB | Single GPU | Efficient Train (rank 32) | BF16 | 64 | 512 | 153.75 GB | 1.0610s | **30,884.4 tok/s** |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Forward | BF16 | 32 | 512 | 19.64 GB | 0.3677s | 44,557.2 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Train | BF16 | 16 | 256 | 69.64 GB | 0.4302s | 9,522.1 tok/s |
-| DeepSeek-V4-Flash (7.61B, 1L of 284B) | 1x Nvidia H100 80GB | Single GPU | Efficient Train (rank 32) | BF16 | 32 | 256 | 64.77 GB | 0.7611s | **10,763.8 tok/s** |
+| Model | Hardware | Parallelism | Mode | Precision | Batch | Sequence | Total Peak RAM | Throughput |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Inkling-2-Mini (26B) | 1x Nvidia B200 180GB | Single GPU | Forward | BF16 | 64 | 256 | 58.41 GB | 10,768.6 tok/s |
+| Inkling-2-Mini (26B) | 1x Nvidia H100 80GB | Single GPU | Forward | BF16 | 64 | 256 | 58.41 GB | 5,618.1 tok/s |
+| Inkling-2-Mini (26B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Forward | BF16 | 32 | 512 | 81.44 GB | 6,029.3 tok/s |
+| Inkling-2-Mini (26B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Train | BF16 | 8 | 128 | 329.44 GB | 1,070.9 tok/s |
+| Inkling-2-Mini (26B) | 16x Nvidia RTX PRO 6000 24GB | Expert Parallel | Efficient Train (rank 32) | BF16 | 16 | 256 | 311.68 GB | **1,341.1 tok/s** |
+| DeepSeek-V4-Flash (283B) | 16x Nvidia RTX PRO 6000 24GB | Tensor + Expert Parallel | Forward | FP8 | 32 | 256 | 328.32 GB | 1,861.5 tok/s |
 
 ## Quick Start
 
