@@ -6,7 +6,7 @@ Repository: https://github.com/HenryNdubuaku/jacobi
 Documentation: https://henryndubuaku.github.io/jacobi/
 Concise index: https://henryndubuaku.github.io/jacobi/llms.txt
 License: Apache-2.0
-Crate: `jacobi` v0.1.0 (Rust edition 2024, MSRV 1.85)
+Crate: `jacobi` v0.1.1 (Rust edition 2024, MSRV 1.85)
 
 ---
 

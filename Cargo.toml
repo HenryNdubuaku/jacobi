@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "jacobi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs, and TPUs"
@@ -25,7 +25,7 @@ default = ["hf"]
 hf = ["dep:tokenizers", "dep:hf-hub"]
 
 [dependencies]
-jacobi-macros = { version = "0.1.0", path = "crates/jacobi-macros" }
+jacobi-macros = { version = "0.1.1", path = "crates/jacobi-macros" }
 safetensors = "0.8.0"
 serde_json = "1"
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"], optional = true }

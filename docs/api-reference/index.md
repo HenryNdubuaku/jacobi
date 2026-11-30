@@ -1,6 +1,6 @@
 # API Reference
 
-Complete reference for `jacobi` v0.1.0 (Rust edition 2024, MSRV 1.85). Every public type, trait, and function is organized by domain below with exact Rust signatures, behavior notes, and runnable snippets.
+Complete reference for `jacobi` v0.1.1 (Rust edition 2024, MSRV 1.85). Every public type, trait, and function is organized by domain below with exact Rust signatures, behavior notes, and runnable snippets.
 
 ## Quick Import
 

@@ -7,6 +7,6 @@ authors:
     given-names: Henry
 repository-code: "https://github.com/HenryNdubuaku/jacobi"
 url: "https://henryndubuaku.github.io/jacobi/"
-version: "0.1.0"
-date-released: "2026-11-28"
+version: "0.1.1"
+date-released: "2026-11-29"
 license: Apache-2.0

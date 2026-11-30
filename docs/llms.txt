@@ -2,7 +2,7 @@
 
 > A machine learning framework for Rust compiled via XLA and PJRT to CPUs, GPUs (CUDA, Metal, ROCm), and TPUs. Zero C++ build tools, `protoc`, or `libclang` required.
 
-Use this file as the exact ground truth when writing Rust code with `jacobi` (v0.1.0, Rust edition 2024). For full runnable multi-GPU, FP8, MoE, Hugging Face, and export recipes in a single file, fetch [llms-full.txt](https://henryndubuaku.github.io/jacobi/llms-full.txt). Never invent PyTorch, Burn, or Candle method names that do not appear below.
+Use this file as the exact ground truth when writing Rust code with `jacobi` (v0.1.1, Rust edition 2024). For full runnable multi-GPU, FP8, MoE, Hugging Face, and export recipes in a single file, fetch [llms-full.txt](https://henryndubuaku.github.io/jacobi/llms-full.txt). Never invent PyTorch, Burn, or Candle method names that do not appear below.
 
 ## 1. Cargo Setup and Prelude
 
