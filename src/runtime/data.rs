@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 pub type StageStream<T> = Box<dyn FnMut(usize) -> T + Send>;
@@ -9,19 +9,21 @@ pub type StageFactory<T> = Arc<dyn Fn(usize) -> StageStream<T> + Send + Sync>;
 
 enum PrefetchMode<T> {
     Single {
-        rx: Receiver<T>,
+        rx: Option<Receiver<T>>,
         handle: Option<JoinHandle<()>>,
     },
     Parallel {
-        rx: Receiver<(usize, T)>,
+        rx: Option<Receiver<(usize, T)>>,
+        work_tx: Option<SyncSender<usize>>,
         stop: Arc<AtomicBool>,
         handles: Vec<JoinHandle<()>>,
         reorder: BTreeMap<usize, T>,
+        next_submit: usize,
         next_step: usize,
         end_step: usize,
     },
     Staged {
-        done_rx: Receiver<(usize, T)>,
+        done_rx: Option<Receiver<(usize, T)>>,
         task_txs: Vec<SyncSender<(usize, usize)>>,
         stop: Arc<AtomicBool>,
         handles: Vec<JoinHandle<()>>,
@@ -53,13 +55,14 @@ impl<T: Send + 'static> Prefetcher<T> {
         });
         Self {
             mode: PrefetchMode::Single {
-                rx,
+                rx: Some(rx),
                 handle: Some(handle),
             },
         }
     }
 
-    /// Prefetches `start_step..end_step` across `num_workers` background threads, yielding strictly in order.
+    /// Prefetches `start_step..end_step` across `num_workers` background threads, yielding strictly
+    /// in order while capping total in-flight and buffered steps at `depth.max(num_workers)`.
     pub fn parallel<F>(
         start_step: usize,
         end_step: usize,
@@ -71,22 +74,31 @@ impl<T: Send + 'static> Prefetcher<T> {
         F: Fn(usize) -> T + Send + Sync + 'static,
     {
         let n_workers = num_workers.max(1);
-        let cap = depth.max(n_workers * 2);
-        let (tx, rx) = mpsc::sync_channel::<(usize, T)>(cap);
+        let cap = depth.max(n_workers);
+        let (work_tx, work_rx) = mpsc::sync_channel::<usize>(cap);
+        let work_rx = Arc::new(Mutex::new(work_rx));
+        let (done_tx, done_rx) = mpsc::sync_channel::<(usize, T)>(cap);
         let stop = Arc::new(AtomicBool::new(false));
-        let cursor = Arc::new(AtomicUsize::new(start_step));
         let maker = Arc::new(make_batch);
         let mut handles = Vec::with_capacity(n_workers);
 
         for _ in 0..n_workers {
-            let tx_c = tx.clone();
+            let work_c = Arc::clone(&work_rx);
+            let tx_c = done_tx.clone();
             let stop_c = Arc::clone(&stop);
-            let cur_c = Arc::clone(&cursor);
             let maker_c = Arc::clone(&maker);
             handles.push(thread::spawn(move || {
                 while !stop_c.load(Ordering::Relaxed) {
-                    let step = cur_c.fetch_add(1, Ordering::Relaxed);
-                    if step >= end_step {
+                    let step = {
+                        let Ok(guard) = work_c.lock() else {
+                            break;
+                        };
+                        match guard.recv() {
+                            Ok(s) => s,
+                            Err(_) => break,
+                        }
+                    };
+                    if stop_c.load(Ordering::Relaxed) {
                         break;
                     }
                     let item = maker_c(step);
@@ -97,13 +109,23 @@ impl<T: Send + 'static> Prefetcher<T> {
             }));
         }
 
-        drop(tx);
+        drop(done_tx);
+        let mut next_submit = start_step;
+        let initial = end_step.saturating_sub(start_step).min(cap);
+        for _ in 0..initial {
+            if work_tx.send(next_submit).is_err() {
+                break;
+            }
+            next_submit += 1;
+        }
         Self {
             mode: PrefetchMode::Parallel {
-                rx,
+                rx: Some(done_rx),
+                work_tx: Some(work_tx),
                 stop,
                 handles,
                 reorder: BTreeMap::new(),
+                next_submit,
                 next_step: start_step,
                 end_step,
             },
@@ -177,7 +199,7 @@ impl<T: Send + 'static> Prefetcher<T> {
         drop(done_tx);
         let mut prefetcher = Self {
             mode: PrefetchMode::Staged {
-                done_rx,
+                done_rx: Some(done_rx),
                 task_txs,
                 stop,
                 handles,
@@ -217,10 +239,12 @@ impl<T: Send + 'static> Iterator for Prefetcher<T> {
 
     fn next(&mut self) -> Option<T> {
         match &mut self.mode {
-            PrefetchMode::Single { rx, .. } => rx.recv().ok(),
+            PrefetchMode::Single { rx, .. } => rx.as_ref()?.recv().ok(),
             PrefetchMode::Parallel {
                 rx,
+                work_tx,
                 reorder,
+                next_submit,
                 next_step,
                 end_step,
                 ..
@@ -231,9 +255,15 @@ impl<T: Send + 'static> Iterator for Prefetcher<T> {
                 loop {
                     if let Some(item) = reorder.remove(next_step) {
                         *next_step += 1;
+                        if *next_submit < *end_step {
+                            if let Some(tx) = work_tx.as_ref() {
+                                let _ = tx.send(*next_submit);
+                            }
+                            *next_submit += 1;
+                        }
                         return Some(item);
                     }
-                    match rx.recv() {
+                    match rx.as_ref()?.recv() {
                         Ok((step, item)) => {
                             reorder.insert(step, item);
                         }
@@ -258,7 +288,7 @@ impl<T: Send + 'static> Iterator for Prefetcher<T> {
                         self.submit_staged_one();
                         return Some(item);
                     }
-                    match done_rx.recv() {
+                    match done_rx.as_ref()?.recv() {
                         Ok((step, item)) => {
                             reorder.insert(step, item);
                         }
@@ -274,16 +304,23 @@ impl<T> Drop for Prefetcher<T> {
     fn drop(&mut self) {
         match &mut self.mode {
             PrefetchMode::Single { rx, handle } => {
-                while rx.try_recv().is_ok() {}
+                drop(rx.take());
                 if let Some(h) = handle.take() {
                     let _ = h.join();
                 }
             }
             PrefetchMode::Parallel {
-                rx, stop, handles, ..
+                rx,
+                work_tx,
+                stop,
+                handles,
+                reorder,
+                ..
             } => {
                 stop.store(true, Ordering::Relaxed);
-                while rx.try_recv().is_ok() {}
+                drop(work_tx.take());
+                drop(rx.take());
+                reorder.clear();
                 for h in handles.drain(..) {
                     let _ = h.join();
                 }
@@ -293,11 +330,13 @@ impl<T> Drop for Prefetcher<T> {
                 task_txs,
                 stop,
                 handles,
+                reorder,
                 ..
             } => {
                 stop.store(true, Ordering::Relaxed);
                 task_txs.clear();
-                while done_rx.try_recv().is_ok() {}
+                drop(done_rx.take());
+                reorder.clear();
                 for h in handles.drain(..) {
                     let _ = h.join();
                 }

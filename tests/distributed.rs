@@ -421,3 +421,56 @@ fn sharded_handle_with_pmap_and_shard_map() {
         assert!((a - b).abs() < 1e-4, "mismatch: {got:?} vs {expected:?}");
     }
 }
+
+#[test]
+fn pmap_and_shard_map_donate_strict_and_cache_bounds() {
+    use_backend(Backend::Cpu).expect("CPU backend");
+    let n = num_devices().expect("num_devices");
+
+    let pm = pmap(|x: Tensor| &x + 1.0)
+        .donate_strict(true)
+        .max_cache_entries(1);
+    let x_sharded =
+        Sharded::from_fn(n, |d| Tensor::from_f32_on(&[d as f32, 2.0], &[2], d)).unwrap();
+    let keep_clone = x_sharded.first().clone();
+    assert!(
+        pm.call_sharded(x_sharded).is_err(),
+        "pmap donate_strict must reject live clone of donated input"
+    );
+    drop(keep_clone);
+
+    let x_unique = Sharded::from_fn(n, |d| Tensor::from_f32_on(&[d as f32, 2.0], &[2], d)).unwrap();
+    let out = pm.call_sharded(x_unique).expect("unique pmap donation");
+    assert_eq!(pm.donation_copies(), 0);
+    assert_eq!(pm.cache_len(), 1);
+    assert_eq!(out.first().to_vec_f32().unwrap(), vec![1.0, 3.0]);
+    pm.clear_cache();
+    assert_eq!(pm.cache_len(), 0);
+
+    let mesh = Mesh::data_parallel("data").expect("mesh");
+    let sm = shard_map(
+        mesh,
+        vec![PartitionSpec::by_axis("data")],
+        vec![PartitionSpec::by_axis("data")],
+        |x: Tensor| &x * 3.0,
+    )
+    .donate_strict(true)
+    .max_cache_entries(1);
+    let s_in = Sharded::from_fn(n, |d| Tensor::from_f32_on(&[d as f32 + 1.0], &[1], d)).unwrap();
+    let keep_s = s_in.first().clone();
+    assert!(
+        sm.call_sharded_handle(s_in).is_err(),
+        "shard_map donate_strict must reject live clone of donated input"
+    );
+    drop(keep_s);
+    let s_unique =
+        Sharded::from_fn(n, |d| Tensor::from_f32_on(&[d as f32 + 1.0], &[1], d)).unwrap();
+    let s_out = sm
+        .call_sharded_handle(s_unique)
+        .expect("unique shard_map donation");
+    assert_eq!(sm.donation_copies(), 0);
+    assert_eq!(sm.cache_len(), 1);
+    assert_eq!(s_out.first().to_vec_f32().unwrap(), vec![3.0]);
+    sm.clear_cache();
+    assert_eq!(sm.cache_len(), 0);
+}

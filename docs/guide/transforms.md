@@ -4,7 +4,7 @@ Jacobi compiles plain Rust closures into fused XLA programs. Every transform com
 
 ## Lazy Eager Fusion (`sync` and `Tensor::eval`)
 
-Outside `jit`, eager operations automatically batch into a pending XLA graph and flush together as one fused XLA execution the moment you read a value (`.item()`, `.to_host()`, `.to_vec_f32()`, `.save()`, `debug_print`), pass a tensor into `jit` or `pmap`, or reach the batch threshold (default 128 IR nodes, configurable via `JACOBI_LAZY_MAX_NODES`). Varying Rust scalars such as learning-rate schedules are passed as dynamic scalar inputs so the fused graph reuses its cached executable without recompiling, and lazy flushes stay in the bounded in-memory LRU cache rather than writing to `~/.jacobi/cache`.
+Outside `jit`, eager operations automatically batch into a pending XLA graph and flush together as one fused XLA execution the moment you read a value (`.item()`, `.to_host()`, `.to_vec_f32()`, `.save()`, `debug_print`), pass a tensor into `jit` or `pmap`, or reach the batch threshold (default 128 IR nodes or 256 MiB pending bytes, configurable via `JACOBI_LAZY_MAX_NODES` and `JACOBI_LAZY_MAX_BYTES`). Varying Rust scalars such as learning-rate schedules are passed as dynamic scalar inputs so the fused graph reuses its cached executable without recompiling, and lazy flushes stay in the bounded in-memory LRU cache rather than writing to `~/.jacobi/cache`.
 
 For tight training loops that never read intermediate values, wrap the step in `jit(...)` or call `sync()` at the end of each step so flush boundaries align cleanly with your loop. You can also call `tensor.eval()?` whenever you want an explicit timing barrier.
 

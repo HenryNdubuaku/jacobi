@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use safetensors::tensor::{Dtype as StDtype, SafeTensors, TensorView};
+use safetensors::tensor::{Dtype as StDtype, SafeTensors};
 
 use crate::error::{Error, Result};
 use crate::io::mmap::MmapFile;
@@ -35,21 +36,21 @@ fn map_st_dtype(dt: StDtype) -> Result<Dtype> {
     }
 }
 
-fn to_st_dtype(dt: Dtype) -> Result<StDtype> {
+fn to_st_dtype_name(dt: Dtype) -> Result<&'static str> {
     match dt {
-        Dtype::F32 => Ok(StDtype::F32),
-        Dtype::F64 => Ok(StDtype::F64),
-        Dtype::BF16 => Ok(StDtype::BF16),
-        Dtype::F16 => Ok(StDtype::F16),
-        Dtype::F8E4M3FN => Ok(StDtype::F8_E4M3),
-        Dtype::F8E5M2 => Ok(StDtype::F8_E5M2),
-        Dtype::I8 => Ok(StDtype::I8),
-        Dtype::I16 => Ok(StDtype::I16),
-        Dtype::I32 => Ok(StDtype::I32),
-        Dtype::I64 => Ok(StDtype::I64),
-        Dtype::U8 => Ok(StDtype::U8),
-        Dtype::U32 => Ok(StDtype::U32),
-        Dtype::I1 => Ok(StDtype::BOOL),
+        Dtype::F32 => Ok("F32"),
+        Dtype::F64 => Ok("F64"),
+        Dtype::BF16 => Ok("BF16"),
+        Dtype::F16 => Ok("F16"),
+        Dtype::F8E4M3FN => Ok("F8_E4M3"),
+        Dtype::F8E5M2 => Ok("F8_E5M2"),
+        Dtype::I8 => Ok("I8"),
+        Dtype::I16 => Ok("I16"),
+        Dtype::I32 => Ok("I32"),
+        Dtype::I64 => Ok("I64"),
+        Dtype::U8 => Ok("U8"),
+        Dtype::U32 => Ok("U32"),
+        Dtype::I1 => Ok("BOOL"),
         other => Err(Error::msg(format!(
             "cannot save dtype {} to safetensors",
             other
@@ -275,36 +276,124 @@ fn atomic_tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn save_streaming<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a Tensor)>,
+    metadata: Option<HashMap<String, String>>,
+    path: &Path,
+) -> Result<()> {
+    let items: Vec<(&'a str, &'a Tensor)> = entries.into_iter().collect();
+    let mut header = serde_json::Map::with_capacity(items.len() + usize::from(metadata.is_some()));
+    if let Some(meta) = metadata {
+        let mut meta_map = serde_json::Map::with_capacity(meta.len());
+        for (k, v) in meta {
+            meta_map.insert(k, serde_json::Value::String(v));
+        }
+        header.insert(
+            "__metadata__".to_string(),
+            serde_json::Value::Object(meta_map),
+        );
+    }
+
+    let mut plan: Vec<(&'a str, &'a Tensor, usize)> = Vec::with_capacity(items.len());
+    let mut offset: usize = 0;
+    for (name, tensor) in items {
+        tensor.check()?;
+        let dtype = tensor.dtype();
+        let dtype_str = to_st_dtype_name(dtype)?;
+        let shape = tensor.shape();
+        let numel = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::msg(format!("tensor '{}' shape overflow: {:?}", name, shape)))?;
+        let nbytes = numel
+            .checked_mul(dtype.byte_size())
+            .ok_or_else(|| Error::msg(format!("tensor '{}' byte size overflow", name)))?;
+        let end = offset
+            .checked_add(nbytes)
+            .ok_or_else(|| Error::msg("safetensors payload size overflow"))?;
+
+        let mut info = serde_json::Map::with_capacity(3);
+        info.insert(
+            "dtype".to_string(),
+            serde_json::Value::String(dtype_str.to_string()),
+        );
+        info.insert(
+            "shape".to_string(),
+            serde_json::Value::Array(shape.into_iter().map(|d| (d as u64).into()).collect()),
+        );
+        info.insert(
+            "data_offsets".to_string(),
+            serde_json::Value::Array(vec![(offset as u64).into(), (end as u64).into()]),
+        );
+        header.insert(name.to_string(), serde_json::Value::Object(info));
+        plan.push((name, tensor, nbytes));
+        offset = end;
+    }
+
+    let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header))
+        .map_err(|e| Error::msg(format!("failed serializing safetensors header: {}", e)))?;
+    let pad = (8 - (header_bytes.len() % 8)) % 8;
+    header_bytes.resize(header_bytes.len() + pad, b' ');
+
+    let file = File::create(path).map_err(|e| {
+        Error::msg(format!(
+            "cannot create safetensors {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
+    let mut writer = BufWriter::new(file);
+    writer
+        .write_all(&(header_bytes.len() as u64).to_le_bytes())
+        .and_then(|()| writer.write_all(&header_bytes))
+        .map_err(|e| {
+            Error::msg(format!(
+                "cannot write safetensors header {}: {}",
+                path.display(),
+                e
+            ))
+        })?;
+
+    for (name, tensor, expected_bytes) in plan {
+        let raw = tensor.to_raw_bytes()?;
+        if raw.len() != expected_bytes {
+            return Err(Error::msg(format!(
+                "safetensors byte length mismatch for '{}': got {}, expected {}",
+                name,
+                raw.len(),
+                expected_bytes
+            )));
+        }
+        writer.write_all(&raw).map_err(|e| {
+            Error::msg(format!(
+                "cannot write safetensors tensor '{}' to {}: {}",
+                name,
+                path.display(),
+                e
+            ))
+        })?;
+    }
+    writer.flush().map_err(|e| {
+        Error::msg(format!(
+            "cannot flush safetensors {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
+    Ok(())
+}
+
 fn save_impl<M: Module>(
     tree: &M,
     metadata: Option<HashMap<String, String>>,
     path: &Path,
 ) -> Result<()> {
     let named = named_leaves(tree);
-    let mut owned: Vec<(String, StDtype, Vec<usize>, Vec<u8>)> = Vec::with_capacity(named.len());
-    for (name, tensor) in named {
-        tensor.check()?;
-        let dtype = tensor.dtype();
-        let st_dtype = to_st_dtype(dtype)?;
-        let raw = tensor.to_raw_bytes()?;
-        owned.push((name, st_dtype, tensor.shape(), raw));
-    }
-
-    let mut views: Vec<(&str, TensorView<'_>)> = Vec::with_capacity(owned.len());
-    for (name, dtype, shape, bytes) in &owned {
-        let view = TensorView::new(*dtype, shape.clone(), bytes)
-            .map_err(|e| Error::msg(format!("safetensors view error for '{}': {}", name, e)))?;
-        views.push((name.as_str(), view));
-    }
-
-    safetensors::serialize_to_file(views, metadata, path).map_err(|e| {
-        Error::msg(format!(
-            "cannot write safetensors {}: {}",
-            path.display(),
-            e
-        ))
-    })?;
-    Ok(())
+    save_streaming(
+        named.iter().map(|(name, tensor)| (name.as_str(), tensor)),
+        metadata,
+        path,
+    )
 }
 
 pub fn save_map(tensors: &BTreeMap<String, Tensor>, path: impl AsRef<Path>) -> Result<()> {
@@ -316,32 +405,24 @@ pub fn save_map_with_metadata(
     metadata: Option<HashMap<String, String>>,
     path: impl AsRef<Path>,
 ) -> Result<()> {
-    let mut owned: Vec<(String, StDtype, Vec<usize>, Vec<u8>)> = Vec::with_capacity(tensors.len());
-    for (name, tensor) in tensors {
-        tensor.check()?;
-        let st_dtype = to_st_dtype(tensor.dtype())?;
-        let raw = tensor.to_raw_bytes()?;
-        owned.push((name.clone(), st_dtype, tensor.shape(), raw));
-    }
-    let mut views: Vec<(&str, TensorView<'_>)> = Vec::with_capacity(owned.len());
-    for (name, dtype, shape, bytes) in &owned {
-        let view = TensorView::new(*dtype, shape.clone(), bytes)
-            .map_err(|e| Error::msg(format!("safetensors view error for '{}': {}", name, e)))?;
-        views.push((name.as_str(), view));
-    }
-    safetensors::serialize_to_file(views, metadata, path.as_ref()).map_err(|e| {
-        Error::msg(format!(
-            "cannot write safetensors {}: {}",
-            path.as_ref().display(),
-            e
-        ))
-    })?;
-    Ok(())
+    save_streaming(
+        tensors.iter().map(|(name, tensor)| (name.as_str(), tensor)),
+        metadata,
+        path.as_ref(),
+    )
+}
+
+struct WeightEntry {
+    shard_idx: usize,
+    dtype: StDtype,
+    shape: Vec<usize>,
+    data_start: usize,
+    data_end: usize,
 }
 
 struct WeightSource {
     shards: Vec<MmapFile>,
-    index: BTreeMap<String, usize>,
+    index: BTreeMap<String, WeightEntry>,
 }
 
 #[derive(Clone)]
@@ -349,6 +430,7 @@ pub struct WeightLoader {
     source: Rc<WeightSource>,
     prefix: String,
     target_dtype: Option<Dtype>,
+    device_idx: usize,
 }
 
 impl fmt::Debug for WeightLoader {
@@ -357,6 +439,7 @@ impl fmt::Debug for WeightLoader {
             .field("prefix", &self.prefix)
             .field("num_tensors", &self.source.index.len())
             .field("target_dtype", &self.target_dtype)
+            .field("device_idx", &self.device_idx)
             .finish()
     }
 }
@@ -371,15 +454,46 @@ impl WeightLoader {
         let mut index = BTreeMap::new();
         for (shard_idx, path) in paths.iter().enumerate() {
             let mapped = MmapFile::open(path)?;
-            let (_, meta) = SafeTensors::read_metadata(&mapped).map_err(|e| {
+            let (header_size, meta) = SafeTensors::read_metadata(&mapped).map_err(|e| {
                 Error::msg(format!(
                     "invalid safetensors header in {}: {}",
                     path.display(),
                     e
                 ))
             })?;
-            for name in meta.tensors().keys() {
-                index.insert(name.clone(), shard_idx);
+            let data_base = header_size.checked_add(8).ok_or_else(|| {
+                Error::msg(format!(
+                    "safetensors header size overflow in {}",
+                    path.display()
+                ))
+            })?;
+            for (name, info) in meta.tensors() {
+                let (rel_start, rel_end) = info.data_offsets;
+                let data_start = data_base
+                    .checked_add(rel_start)
+                    .ok_or_else(|| Error::msg(format!("offset overflow for tensor '{}'", name)))?;
+                let data_end = data_base
+                    .checked_add(rel_end)
+                    .ok_or_else(|| Error::msg(format!("offset overflow for tensor '{}'", name)))?;
+                if data_start > data_end || data_end > mapped.len() {
+                    return Err(Error::msg(format!(
+                        "tensor '{}' offsets {:?} out of bounds for {} ({} bytes)",
+                        name,
+                        info.data_offsets,
+                        path.display(),
+                        mapped.len()
+                    )));
+                }
+                index.insert(
+                    name.clone(),
+                    WeightEntry {
+                        shard_idx,
+                        dtype: info.dtype,
+                        shape: info.shape.clone(),
+                        data_start,
+                        data_end,
+                    },
+                );
             }
             shards.push(mapped);
         }
@@ -387,6 +501,7 @@ impl WeightLoader {
             source: Rc::new(WeightSource { shards, index }),
             prefix: String::new(),
             target_dtype: None,
+            device_idx: 0,
         })
     }
 
@@ -439,11 +554,18 @@ impl WeightLoader {
             source: Rc::clone(&self.source),
             prefix,
             target_dtype: self.target_dtype,
+            device_idx: self.device_idx,
         }
     }
 
     pub fn dtype(mut self, dtype: Dtype) -> Self {
         self.target_dtype = Some(dtype);
+        self
+    }
+
+    /// Uploads loaded tensors directly to `device_idx` without bouncing through device 0.
+    pub fn device(mut self, device_idx: usize) -> Self {
+        self.device_idx = device_idx;
         self
     }
 
@@ -476,22 +598,21 @@ impl WeightLoader {
 
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
         let key = self.full_key(name);
-        let &shard_idx = self.source.index.get(&key).ok_or_else(|| {
+        let entry = self.source.index.get(&key).ok_or_else(|| {
             Error::msg(format!(
                 "weight '{}' not found in safetensors checkpoint",
                 key
             ))
         })?;
-        let st = SafeTensors::deserialize(&self.source.shards[shard_idx])
-            .map_err(|e| Error::msg(format!("invalid safetensors shard: {}", e)))?;
-        let view = st
-            .tensor(&key)
-            .map_err(|e| Error::msg(format!("failed reading tensor '{}': {}", key, e)))?;
-        let src_dtype = map_st_dtype(view.dtype())?;
-        let mut t = Tensor::from_raw_bytes(view.data(), view.shape(), src_dtype)?;
+        let src_dtype = map_st_dtype(entry.dtype)?;
+        let bytes = &self.source.shards[entry.shard_idx][entry.data_start..entry.data_end];
+        let mut t = Tensor::from_raw_bytes_on(bytes, &entry.shape, src_dtype, self.device_idx)?;
         if let Some(dt) = self.target_dtype {
             if src_dtype.is_float() && dt != src_dtype {
                 t = t.to_dtype(dt);
+                if self.device_idx != 0 {
+                    t = t.to_device(self.device_idx)?;
+                }
             }
         }
         Ok(t)
@@ -516,10 +637,20 @@ impl WeightLoader {
             )));
         }
         let out_features = w_hf.shape()[0];
-        let w = w_hf.transpose();
+        let mut w = w_hf.transpose();
+        if self.device_idx != 0 {
+            w = w.to_device(self.device_idx)?;
+        }
         let b = match sub.tensor_or_none("bias")? {
             Some(b) => b,
-            None => Tensor::zeros(&[out_features]).to_dtype(w.dtype()),
+            None => {
+                let z = Tensor::zeros(&[out_features]).to_dtype(w.dtype());
+                if self.device_idx != 0 {
+                    z.to_device(self.device_idx)?
+                } else {
+                    z
+                }
+            }
         };
         Ok(Linear { w, b })
     }
@@ -535,7 +666,14 @@ impl WeightLoader {
         let gain = sub.tensor("weight")?;
         let bias = match sub.tensor_or_none("bias")? {
             Some(b) => b,
-            None => Tensor::zeros(&gain.shape()).to_dtype(gain.dtype()),
+            None => {
+                let z = Tensor::zeros(&gain.shape()).to_dtype(gain.dtype());
+                if self.device_idx != 0 {
+                    z.to_device(self.device_idx)?
+                } else {
+                    z
+                }
+            }
         };
         Ok(LayerNorm { gain, bias, eps })
     }

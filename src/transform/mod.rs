@@ -35,9 +35,92 @@ pub use sharding::{
     shard_map_on, with_sharding_constraint,
 };
 
+use std::collections::HashMap;
+use std::hash::Hash;
+
 use crate::error::Error;
 use crate::module::{Module, leaves, unflatten};
 use crate::tensor::Tensor;
+
+pub(crate) const DEFAULT_FN_CACHE_MAX: usize = 64;
+
+pub(crate) struct BoundedCache<K, V> {
+    max_entries: usize,
+    tick: u64,
+    entries: HashMap<K, (u64, V)>,
+}
+
+impl<K: Eq + Hash, V> BoundedCache<K, V> {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries.max(1);
+        while self.entries.len() > self.max_entries {
+            self.evict_oldest();
+        }
+    }
+
+    pub(crate) fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub(crate) fn touch_and_get(&mut self, key: &K) -> Option<&V> {
+        if self.entries.contains_key(key) {
+            self.tick = self.tick.wrapping_add(1);
+            let tick = self.tick;
+            if let Some((last, val)) = self.entries.get_mut(key) {
+                *last = tick;
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn insert(&mut self, key: K, val: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.evict_oldest();
+        }
+        self.entries.insert(key, (self.tick, val));
+    }
+
+    fn evict_oldest(&mut self) {
+        let mut oldest: Option<u64> = None;
+        for (t, _) in self.entries.values() {
+            if oldest.is_none_or(|cur| *t < cur) {
+                oldest = Some(*t);
+            }
+        }
+        if let Some(target_tick) = oldest {
+            let mut removed = false;
+            self.entries.retain(|_, (t, _)| {
+                if !removed && *t == target_tick {
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 pub(crate) fn module_error_like<M: Module>(template: &M, err: &Error) -> M {
     let ls = leaves(template);

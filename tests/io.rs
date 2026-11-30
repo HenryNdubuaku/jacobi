@@ -624,3 +624,70 @@ fn scoped_weight_loader_lora_posttrain_and_candle_hf_export() {
     let _ = std::fs::remove_dir_all(&base_dir);
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn streaming_safetensors_save_and_weight_loader_device() {
+    use std::collections::{BTreeMap, HashMap};
+
+    use_backend(Backend::Cpu).expect("CPU backend");
+    let path = std::env::temp_dir().join(format!(
+        "jacobi_stream_st_{}.safetensors",
+        std::process::id()
+    ));
+
+    let mut tensors = BTreeMap::new();
+    tensors.insert("f32".to_string(), Tensor::from_f32(&[1.25, -2.5], &[2]));
+    tensors.insert("f64".to_string(), Tensor::from_f64(&[3.5, 4.75], &[2]));
+    tensors.insert(
+        "bf16".to_string(),
+        Tensor::from_bf16(&[(1.5f32.to_bits() >> 16) as u16, 0x4000], &[2]).unwrap(),
+    );
+    tensors.insert(
+        "f16".to_string(),
+        Tensor::from_f16(&[0x3c00, 0xc000], &[2]).unwrap(),
+    );
+    tensors.insert("i8".to_string(), Tensor::from_i8(&[-7, 12], &[2]));
+    tensors.insert("i16".to_string(), Tensor::from_i16(&[-320, 512], &[2]));
+    tensors.insert("i32".to_string(), Tensor::from_i32(&[-100, 200], &[2]));
+    let big = (1i64 << 55) + 77;
+    tensors.insert("i64".to_string(), Tensor::from_i64(&[big, -big], &[2]));
+    tensors.insert("u8".to_string(), Tensor::from_u8(&[0, 255], &[2]));
+    tensors.insert("u32".to_string(), Tensor::from_u32(&[1, 999_999], &[2]));
+    tensors.insert("bool".to_string(), Tensor::from_bool(&[true, false], &[2]));
+
+    let mut meta = HashMap::new();
+    meta.insert("format".to_string(), "pt".to_string());
+    meta.insert("version".to_string(), "test".to_string());
+    jacobi::io::safetensors::save_map_with_metadata(&tensors, Some(meta), &path).unwrap();
+
+    let got_meta = jacobi::io::safetensors::read_metadata(&path).unwrap();
+    assert_eq!(got_meta.get("format").map(String::as_str), Some("pt"));
+    assert_eq!(got_meta.get("version").map(String::as_str), Some("test"));
+
+    let loader = WeightLoader::from_file(&path).unwrap().device(0);
+    assert_eq!(
+        loader.tensor("f32").unwrap().to_vec_f32().unwrap(),
+        vec![1.25, -2.5]
+    );
+    assert_eq!(
+        loader.tensor("f64").unwrap().to_vec_f64().unwrap(),
+        vec![3.5, 4.75]
+    );
+    assert_eq!(loader.tensor("bf16").unwrap().dtype(), Dtype::BF16);
+    assert_eq!(loader.tensor("f16").unwrap().dtype(), Dtype::F16);
+    assert_eq!(
+        loader.tensor("i64").unwrap().to_vec_i64().unwrap(),
+        vec![big, -big]
+    );
+    assert_eq!(
+        loader.tensor("i16").unwrap().to_vec_i32().unwrap(),
+        vec![-320, 512]
+    );
+    assert_eq!(
+        loader.tensor("bool").unwrap().to_vec_i32().unwrap(),
+        vec![1, 0]
+    );
+    assert_eq!(loader.tensor("f32").unwrap().device_index().unwrap(), 0);
+
+    let _ = std::fs::remove_file(&path);
+}

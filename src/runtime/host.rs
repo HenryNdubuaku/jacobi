@@ -3,10 +3,16 @@ use std::fmt;
 use crate::error::{Error, Result};
 use crate::ir::graph::Dtype;
 
-pub(super) fn slice_as_bytes<T>(s: &[T]) -> &[u8] {
-    // SAFETY: Crate-internal callers only pass slices of primitive numeric types with no padding;
-    // `s` is valid for `size_of_val(s)` bytes and `u8` has alignment 1.
+pub(crate) fn slice_as_bytes<T>(s: &[T]) -> &[u8] {
+    // SAFETY: Crate-internal callers only pass slices of primitive numeric or `bool` types with no
+    // padding; `s` is valid for `size_of_val(s)` bytes and `u8` has alignment 1.
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+}
+
+pub(crate) fn slice_as_bytes_mut<T>(s: &mut [T]) -> &mut [u8] {
+    // SAFETY: Crate-internal callers only pass mutable slices of initialized primitive numeric
+    // types (no padding, every bit pattern valid); `s` is exclusively borrowed for `size_of_val(s)` bytes.
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, std::mem::size_of_val(s)) }
 }
 
 pub(super) fn f16_to_f32(bits: u16) -> f32 {
@@ -277,6 +283,62 @@ impl HostTensor {
                 "expected i64 tensor, got {}",
                 self.dtype()
             ))),
+        }
+    }
+
+    pub fn into_vec_f32(self) -> Vec<f32> {
+        match self.data {
+            HostData::F32(v) => v,
+            HostData::F64(v) => v.into_iter().map(|x| x as f32).collect(),
+            HostData::I8(v) => v.into_iter().map(|x| x as f32).collect(),
+            HostData::I16(v) => v.into_iter().map(|x| x as f32).collect(),
+            HostData::I32(v) => v.into_iter().map(|x| x as f32).collect(),
+            HostData::I64(v) => v.into_iter().map(|x| x as f32).collect(),
+            HostData::U8(v) => v.into_iter().map(|x| x as f32).collect(),
+            HostData::U32(v) => v.into_iter().map(|x| x as f32).collect(),
+            HostData::Bool(v) => v.into_iter().map(|x| if x { 1.0 } else { 0.0 }).collect(),
+        }
+    }
+
+    pub fn into_vec_f64(self) -> Vec<f64> {
+        match self.data {
+            HostData::F32(v) => v.into_iter().map(|x| x as f64).collect(),
+            HostData::F64(v) => v,
+            HostData::I8(v) => v.into_iter().map(|x| x as f64).collect(),
+            HostData::I16(v) => v.into_iter().map(|x| x as f64).collect(),
+            HostData::I32(v) => v.into_iter().map(|x| x as f64).collect(),
+            HostData::I64(v) => v.into_iter().map(|x| x as f64).collect(),
+            HostData::U8(v) => v.into_iter().map(|x| x as f64).collect(),
+            HostData::U32(v) => v.into_iter().map(|x| x as f64).collect(),
+            HostData::Bool(v) => v.into_iter().map(|x| if x { 1.0 } else { 0.0 }).collect(),
+        }
+    }
+
+    pub fn into_vec_i32(self) -> Vec<i32> {
+        match self.data {
+            HostData::I32(v) => v,
+            HostData::F32(v) => v.into_iter().map(|x| x as i32).collect(),
+            HostData::F64(v) => v.into_iter().map(|x| x as i32).collect(),
+            HostData::I8(v) => v.into_iter().map(|x| x as i32).collect(),
+            HostData::I16(v) => v.into_iter().map(|x| x as i32).collect(),
+            HostData::I64(v) => v.into_iter().map(|x| x as i32).collect(),
+            HostData::U8(v) => v.into_iter().map(|x| x as i32).collect(),
+            HostData::U32(v) => v.into_iter().map(|x| x as i32).collect(),
+            HostData::Bool(v) => v.into_iter().map(i32::from).collect(),
+        }
+    }
+
+    pub fn into_vec_i64(self) -> Vec<i64> {
+        match self.data {
+            HostData::I64(v) => v,
+            HostData::F32(v) => v.into_iter().map(|x| x as i64).collect(),
+            HostData::F64(v) => v.into_iter().map(|x| x as i64).collect(),
+            HostData::I8(v) => v.into_iter().map(|x| x as i64).collect(),
+            HostData::I16(v) => v.into_iter().map(|x| x as i64).collect(),
+            HostData::I32(v) => v.into_iter().map(|x| x as i64).collect(),
+            HostData::U8(v) => v.into_iter().map(|x| x as i64).collect(),
+            HostData::U32(v) => v.into_iter().map(|x| x as i64).collect(),
+            HostData::Bool(v) => v.into_iter().map(i64::from).collect(),
         }
     }
 

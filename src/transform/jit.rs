@@ -1,9 +1,8 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use super::CloneViaLeaves;
+use super::{BoundedCache, CloneViaLeaves, DEFAULT_FN_CACHE_MAX};
 use crate::backend::pjrt::{Buffer, LoadedExecutable, PendingEvent};
 use crate::error::{Error, Result};
 use crate::ir::emit::build_module_for_target;
@@ -35,7 +34,6 @@ impl InputBuf {
 struct CompiledEntry<O> {
     executable: Option<Rc<LoadedExecutable>>,
     native_metal: Option<Rc<crate::backend::metal_native::MetalExecutable>>,
-    mlir: String,
     captured: Vec<ConcreteTensor>,
     donated: Vec<bool>,
     out_template: O,
@@ -68,6 +66,7 @@ impl<O: Module> PendingCall<O> {
         if let Some(ev) = self.event.take() {
             ev.wait()?;
         }
+        self._input_buffers.clear();
         if !self.debug_meta.is_empty() {
             let split_at = self.out_buffers.len().saturating_sub(self.debug_meta.len());
             let debug_bufs = self.out_buffers.split_off(split_at);
@@ -104,7 +103,7 @@ impl<O: Module> PendingCall<O> {
 pub struct JitFn<I, O, F> {
     engine: Option<Engine>,
     func: F,
-    cache: RefCell<HashMap<SigKey, CompiledEntry<O>>>,
+    cache: RefCell<BoundedCache<SigKey, CompiledEntry<O>>>,
     donate_buffers: bool,
     strict_donation: bool,
     donation_copy_count: std::cell::Cell<usize>,
@@ -122,7 +121,7 @@ where
     JitFn {
         engine: None,
         func,
-        cache: RefCell::new(HashMap::new()),
+        cache: RefCell::new(BoundedCache::new(DEFAULT_FN_CACHE_MAX)),
         donate_buffers: true,
         strict_donation: false,
         donation_copy_count: std::cell::Cell::new(0),
@@ -151,7 +150,7 @@ where
     JitFn {
         engine: Some(engine.clone()),
         func,
-        cache: RefCell::new(HashMap::new()),
+        cache: RefCell::new(BoundedCache::new(DEFAULT_FN_CACHE_MAX)),
         donate_buffers: true,
         strict_donation: false,
         donation_copy_count: std::cell::Cell::new(0),
@@ -190,6 +189,22 @@ where
         self
     }
 
+    /// Caps the number of signature-specialized entries cached by this `JitFn` (default `64`).
+    pub fn max_cache_entries(self, max_entries: usize) -> Self {
+        self.cache.borrow_mut().set_max_entries(max_entries);
+        self
+    }
+
+    /// Drops all cached executables and captured device buffers held by this `JitFn`.
+    pub fn clear_cache(&self) {
+        self.cache.borrow_mut().clear();
+    }
+
+    /// Number of compiled signature entries currently cached by this `JitFn`.
+    pub fn cache_len(&self) -> usize {
+        self.cache.borrow().len()
+    }
+
     fn resolve_engine(&self, in_leaves: &[Tensor]) -> Result<Engine> {
         if let Some(ref e) = self.engine {
             return Ok(e.clone());
@@ -201,7 +216,12 @@ where
         default_engine()
     }
 
-    fn get_or_compile(&self, engine: &Engine, input: &I) -> Result<SigKey> {
+    fn get_or_compile(
+        &self,
+        engine: &Engine,
+        input: &I,
+        need_mlir: bool,
+    ) -> Result<(SigKey, Option<String>)> {
         let in_leaves = leaves(input);
         for t in &in_leaves {
             t.check()?;
@@ -214,8 +234,9 @@ where
             self.autocast_dtype.or_else(active_autocast),
             sig,
         );
-        if self.cache.borrow().contains_key(&key) {
-            return Ok(key);
+        let already_cached = self.cache.borrow().contains_key(&key);
+        if already_cached && !need_mlir {
+            return Ok((key, None));
         }
 
         let (out_tree, trace) = with_new_trace(|| {
@@ -313,6 +334,9 @@ where
             &[],
             engine.emit_target(),
         );
+        if already_cached {
+            return Ok((key, Some(mlir)));
+        }
         let native_metal = if engine.is_metal() && !uses_rng && debug_meta.is_empty() {
             crate::backend::metal_native::try_compile(&trace.graph.nodes, &param_ids, &out_vals)
                 .map(Rc::new)
@@ -331,7 +355,6 @@ where
             CompiledEntry {
                 executable,
                 native_metal,
-                mlir,
                 captured,
                 donated,
                 out_template,
@@ -340,19 +363,19 @@ where
                 debug_meta,
             },
         );
-        Ok(key)
+        Ok((key, need_mlir.then_some(mlir)))
     }
 
     pub fn call_async(&self, input: I) -> Result<PendingCall<O>> {
         let in_leaves_check = leaves(&input);
         let engine = self.resolve_engine(&in_leaves_check)?;
-        let key = self.get_or_compile(&engine, &input)?;
+        let (key, _) = self.get_or_compile(&engine, &input, false)?;
         drop(in_leaves_check);
         let in_leaves = leaves(&input);
         drop(input);
 
-        let cache = self.cache.borrow();
-        let entry = cache.get(&key).unwrap();
+        let mut cache = self.cache.borrow_mut();
+        let entry = cache.touch_and_get(&key).unwrap();
         let mut buffers = Vec::with_capacity(
             in_leaves.len() + entry.captured.len() + usize::from(entry.uses_rng),
         );
@@ -403,8 +426,8 @@ where
     pub fn compile_for(&self, example: &I) -> Result<String> {
         let in_leaves = leaves(example);
         let engine = self.resolve_engine(&in_leaves)?;
-        let key = self.get_or_compile(&engine, example)?;
-        Ok(self.cache.borrow().get(&key).unwrap().mlir.clone())
+        let (_, mlir) = self.get_or_compile(&engine, example, true)?;
+        Ok(mlir.unwrap_or_default())
     }
 
     pub fn mlir(&self, example: &I) -> Result<String> {

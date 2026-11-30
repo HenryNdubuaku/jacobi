@@ -1,5 +1,6 @@
 use super::host::{
     HostData, HostTensor, f4e2m1fn_to_f32, f8e4m3fn_to_f32, f16_to_f32, slice_as_bytes,
+    slice_as_bytes_mut,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -709,12 +710,7 @@ impl Engine {
             HostData::I64(v) => (BufferType::S64, slice_as_bytes(v)),
             HostData::U8(v) => (BufferType::U8, slice_as_bytes(v)),
             HostData::U32(v) => (BufferType::U32, slice_as_bytes(v)),
-            HostData::Bool(v) => {
-                let raw: Vec<u8> = v.iter().map(|&b| b as u8).collect();
-                return client
-                    .buffer_from_host_on_device(&raw, BufferType::Pred, &dims, device_idx)
-                    .map_err(|e| Error::msg(format!("host-to-device transfer failed: {}", e)));
-            }
+            HostData::Bool(v) => (BufferType::Pred, slice_as_bytes(v)),
         };
         client
             .buffer_from_host_on_device(bytes, ty, &dims, device_idx)
@@ -776,9 +772,50 @@ impl Engine {
     }
 
     pub fn duplicate(&self, buffer: &Buffer) -> Result<Buffer> {
+        if !self.is_metal() {
+            if let Ok(dup) = self.duplicate_on_device(buffer) {
+                return Ok(dup);
+            }
+        }
         buffer
             .duplicate()
             .map_err(|e| Error::msg(format!("cannot duplicate device buffer: {}", e)))
+    }
+
+    fn duplicate_on_device(&self, buffer: &Buffer) -> Result<Buffer> {
+        let ty = buffer.element_type()?;
+        let dims = buffer.dims()?;
+        let dev_idx = buffer.device_index()?;
+        let mlir_ty = match ty {
+            BufferType::F32 => "f32",
+            BufferType::F64 => "f64",
+            BufferType::BF16 => "bf16",
+            BufferType::F16 => "f16",
+            BufferType::F8E4M3FN => "f8E4M3FN",
+            BufferType::F8E5M2 => "f8E5M2",
+            BufferType::F4E2M1FN => "f4E2M1FN",
+            BufferType::Pred => "i1",
+            BufferType::S8 => "i8",
+            BufferType::S16 => "i16",
+            BufferType::S32 => "i32",
+            BufferType::S64 => "i64",
+            BufferType::U8 => "ui8",
+            BufferType::U32 => "ui32",
+        };
+        let tensor_ty = if dims.is_empty() {
+            format!("tensor<{}>", mlir_ty)
+        } else {
+            let dstr: Vec<String> = dims.iter().map(|d| d.to_string()).collect();
+            format!("tensor<{}x{}>", dstr.join("x"), mlir_ty)
+        };
+        let mlir = format!(
+            "module {{\n  func.func @main(%arg0: {t}) -> ({t}) {{\n    %0 = stablehlo.optimization_barrier %arg0 : {t}\n    return %0 : {t}\n  }}\n}}\n",
+            t = tensor_ty
+        );
+        let exec = self.compile_ephemeral(&mlir)?;
+        let mut outs = exec.execute_on_device(&[buffer], dev_idx)?;
+        outs.pop()
+            .ok_or_else(|| Error::msg("on-device duplicate returned no output buffer"))
     }
 
     pub fn download_raw(&self, buffer: &Buffer) -> Result<(Dtype, Vec<usize>, Vec<u8>)> {
@@ -805,8 +842,46 @@ impl Engine {
     }
 
     pub fn download(&self, buffer: &Buffer) -> Result<HostTensor> {
-        let (ty, shape, raw) = buffer
-            .to_host_bytes()
+        let ty = buffer
+            .element_type()
+            .map_err(|e| Error::msg(format!("device-to-host transfer failed: {}", e)))?;
+        let shape = buffer
+            .dims()
+            .map_err(|e| Error::msg(format!("device-to-host transfer failed: {}", e)))?;
+        let nbytes = buffer
+            .host_byte_size()
+            .map_err(|e| Error::msg(format!("device-to-host transfer failed: {}", e)))?;
+        let count: usize = shape.iter().product();
+
+        macro_rules! download_typed {
+            ($elem:ty, $ctor:ident) => {{
+                if nbytes == count * std::mem::size_of::<$elem>() {
+                    let mut vals = vec![0 as $elem; count];
+                    buffer
+                        .to_host_into(slice_as_bytes_mut(&mut vals))
+                        .map_err(|e| {
+                            Error::msg(format!("device-to-host transfer failed: {}", e))
+                        })?;
+                    return HostTensor::$ctor(vals, shape);
+                }
+            }};
+        }
+
+        match ty {
+            BufferType::F32 => download_typed!(f32, from_f32),
+            BufferType::F64 => download_typed!(f64, from_f64),
+            BufferType::S8 => download_typed!(i8, from_i8),
+            BufferType::S16 => download_typed!(i16, from_i16),
+            BufferType::S32 => download_typed!(i32, from_i32),
+            BufferType::S64 => download_typed!(i64, from_i64),
+            BufferType::U8 => download_typed!(u8, from_u8),
+            BufferType::U32 => download_typed!(u32, from_u32),
+            _ => {}
+        }
+
+        let mut raw = vec![0u8; nbytes];
+        buffer
+            .to_host_into(&mut raw)
             .map_err(|e| Error::msg(format!("device-to-host transfer failed: {}", e)))?;
         match ty {
             BufferType::F32 => {
@@ -889,7 +964,6 @@ impl Engine {
                 HostTensor::from_f32(vals, shape)
             }
             BufferType::F4E2M1FN => {
-                let count: usize = shape.iter().product();
                 let vals: Vec<f32> = if raw.len() >= count {
                     raw.into_iter().take(count).map(f4e2m1fn_to_f32).collect()
                 } else {

@@ -272,6 +272,67 @@ impl LoadedExecutable {
         Ok(buffers)
     }
 
+    pub fn execute_on_device(&self, inputs: &[&Buffer], device_idx: usize) -> Result<Vec<Buffer>> {
+        let devs = self.client.addressable_devices()?;
+        let dev = *devs.get(device_idx).ok_or_else(|| {
+            Error::msg(format!(
+                "device index {} out of range ({} addressable devices)",
+                device_idx,
+                devs.len()
+            ))
+        })?;
+        let num_outputs = self.num_outputs;
+        let arg_ptrs: Vec<*mut PJRT_Buffer> = inputs.iter().map(|b| b.ptr).collect();
+        let arg_lists: [*const *mut PJRT_Buffer; 1] = [arg_ptrs.as_ptr()];
+        let mut out_ptrs: Vec<*mut PJRT_Buffer> = vec![ptr::null_mut(); num_outputs];
+        let out_lists: [*mut *mut PJRT_Buffer; 1] = [out_ptrs.as_mut_ptr()];
+        let mut complete_events: [*mut PJRT_Event; 1] = [ptr::null_mut()];
+
+        // SAFETY: `self.ptr`, `dev`, and all input `PJRT_Buffer` handles are live; pointer arrays
+        // and zeroed `PJRT_ExecuteOptions` outlive `exec_fn`; the completion event is awaited and
+        // every output buffer is wrapped in an owning `Buffer`.
+        unsafe {
+            let exec_fn = self
+                .client
+                .api()
+                .raw()
+                .PJRT_LoadedExecutable_Execute
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_LoadedExecutable_Execute"))?;
+            let mut options: PJRT_ExecuteOptions = std::mem::zeroed();
+            options.struct_size = std::mem::size_of::<PJRT_ExecuteOptions>();
+
+            let mut args = PJRT_LoadedExecutable_Execute_Args {
+                struct_size: std::mem::size_of::<PJRT_LoadedExecutable_Execute_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: self.ptr,
+                options: &mut options,
+                argument_lists: arg_lists.as_ptr(),
+                num_devices: 1,
+                num_args: arg_ptrs.len(),
+                output_lists: out_lists.as_ptr(),
+                device_complete_events: complete_events.as_mut_ptr(),
+                execute_device: dev,
+            };
+            self.client.api().check_err(exec_fn(&mut args))?;
+            if !complete_events[0].is_null() {
+                self.client.api().await_event(complete_events[0])?;
+            }
+            let mut buffers = Vec::with_capacity(num_outputs);
+            for p in out_ptrs {
+                if !p.is_null() {
+                    buffers.push(Buffer {
+                        client: self.client.clone(),
+                        ptr: p,
+                    });
+                }
+            }
+            if buffers.len() != num_outputs {
+                return Err(Error::msg("PJRT execution returned null output buffer"));
+            }
+            Ok(buffers)
+        }
+    }
+
     pub fn execute_multi(&self, per_device_inputs: &[Vec<&Buffer>]) -> Result<Vec<Vec<Buffer>>> {
         let num_devices = per_device_inputs.len();
         if num_devices == 0 {
@@ -592,11 +653,8 @@ impl Buffer {
         }
     }
 
-    pub fn to_host_bytes(&self) -> Result<(BufferType, Vec<usize>, Vec<u8>)> {
-        let ty = self.element_type()?;
-        let dims = self.dims()?;
-        // SAFETY: `self.ptr` is a live `PJRT_Buffer`; the first call queries `args.dst_size`,
-        // `buf` is allocated to that exact byte size, and `await_event` completes before returning `buf`.
+    pub fn host_byte_size(&self) -> Result<usize> {
+        // SAFETY: `self.ptr` is a live `PJRT_Buffer`; querying with `dst = null` fills `dst_size`.
         unsafe {
             let f = self
                 .client
@@ -604,7 +662,6 @@ impl Buffer {
                 .raw()
                 .PJRT_Buffer_ToHostBuffer
                 .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Buffer_ToHostBuffer"))?;
-
             let mut args = PJRT_Buffer_ToHostBuffer_Args {
                 struct_size: std::mem::size_of::<PJRT_Buffer_ToHostBuffer_Args>(),
                 extension_start: ptr::null_mut(),
@@ -615,12 +672,41 @@ impl Buffer {
                 event: ptr::null_mut(),
             };
             self.client.api().check_err(f(&mut args))?;
-            let mut buf = vec![0u8; args.dst_size];
-            args.dst = buf.as_mut_ptr() as *mut c_void;
-            args.event = ptr::null_mut();
+            Ok(args.dst_size)
+        }
+    }
+
+    pub fn to_host_into(&self, dst: &mut [u8]) -> Result<()> {
+        // SAFETY: `self.ptr` is a live `PJRT_Buffer`, `dst` is writable for `dst.len()` bytes,
+        // and `await_event` completes before returning so PJRT finishes writing before `dst` moves.
+        unsafe {
+            let f = self
+                .client
+                .api()
+                .raw()
+                .PJRT_Buffer_ToHostBuffer
+                .ok_or_else(|| Error::msg("PJRT plugin missing PJRT_Buffer_ToHostBuffer"))?;
+            let mut args = PJRT_Buffer_ToHostBuffer_Args {
+                struct_size: std::mem::size_of::<PJRT_Buffer_ToHostBuffer_Args>(),
+                extension_start: ptr::null_mut(),
+                src: self.ptr,
+                host_layout: ptr::null_mut(),
+                dst: dst.as_mut_ptr() as *mut c_void,
+                dst_size: dst.len(),
+                event: ptr::null_mut(),
+            };
             self.client.api().check_err(f(&mut args))?;
             self.client.api().await_event(args.event)?;
-            Ok((ty, dims, buf))
+            Ok(())
         }
+    }
+
+    pub fn to_host_bytes(&self) -> Result<(BufferType, Vec<usize>, Vec<u8>)> {
+        let ty = self.element_type()?;
+        let dims = self.dims()?;
+        let size = self.host_byte_size()?;
+        let mut buf = vec![0u8; size];
+        self.to_host_into(&mut buf)?;
+        Ok((ty, dims, buf))
     }
 }

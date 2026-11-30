@@ -1189,3 +1189,67 @@ fn prefetcher_parallel_and_staged() {
     let expected_staged: Vec<(usize, usize)> = (6..15).map(|s| (usize::from(s >= 10), s)).collect();
     assert_eq!(staged_out, expected_staged);
 }
+
+#[test]
+fn prefetcher_parallel_bounds_in_flight_window() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let release_zero = Arc::new(AtomicBool::new(false));
+    let max_started = Arc::new(AtomicUsize::new(0));
+    let rel_c = Arc::clone(&release_zero);
+    let max_c = Arc::clone(&max_started);
+
+    let mut pf = Prefetcher::parallel(0, 200, 4, 6, move |step| {
+        max_c.fetch_max(step, Ordering::SeqCst);
+        if step == 0 {
+            while !rel_c.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        step
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let observed_max = max_started.load(Ordering::SeqCst);
+    assert!(
+        observed_max < 6,
+        "workers must not run past bounded window 6 while step 0 is stalled, saw step {observed_max}"
+    );
+
+    release_zero.store(true, Ordering::Release);
+    let out: Vec<usize> = pf.by_ref().collect();
+    assert_eq!(out, (0..200).collect::<Vec<_>>());
+}
+
+#[test]
+fn jit_bounded_cache_clear_on_device_duplicate_and_exact_i64() -> Result<()> {
+    init_cpu();
+
+    let f = jit(|x: Tensor| &x * 2.0 + 1.0).max_cache_entries(2);
+    let _ = f.call(Tensor::from_f32(&[1.0], &[1]))?;
+    let _ = f.call(Tensor::from_f32(&[1.0, 2.0], &[2]))?;
+    assert_eq!(f.cache_len(), 2);
+    let _ = f.call(Tensor::from_f32(&[1.0, 2.0, 3.0], &[3]))?;
+    assert_eq!(f.cache_len(), 2, "LRU cache must stay bounded at 2");
+    let mlir = f.mlir(&Tensor::spec(&[3], Dtype::F32))?;
+    assert!(mlir.contains("func.func @main"));
+    f.clear_cache();
+    assert_eq!(f.cache_len(), 0);
+
+    // Non-strict donation with a live clone duplicates on-device without corrupting the clone
+    let live = Tensor::from_f32(&[10.0, 20.0, 30.0], &[3]);
+    let same_dev = live.to_device(0)?;
+    assert_eq!(same_dev.device_index()?, 0);
+    let out = f.call(same_dev)?;
+    assert_eq!(f.donation_copies(), 1);
+    assert_close(&live.to_vec_f32()?, &[10.0, 20.0, 30.0], 1e-6);
+    assert_close(&out.to_vec_f32()?, &[21.0, 41.0, 61.0], 1e-6);
+
+    // Exact i64 round-trip beyond 2^53 without f64 truncation
+    let big = (1i64 << 55) + 12345;
+    let t_i64 = Tensor::from_i64(&[big, -big, 42], &[3]);
+    assert_eq!(t_i64.to_vec_i64()?, vec![big, -big, 42]);
+    assert_eq!(t_i64.to_host()?.into_vec_i64(), vec![big, -big, 42]);
+    Ok(())
+}

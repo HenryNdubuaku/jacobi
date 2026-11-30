@@ -185,8 +185,15 @@ impl Tensor {
     }
 
     /// Copies this tensor to device `device_idx` on the same [`Engine`].
+    ///
+    /// Returns a zero-copy handle when the tensor is already resident on `device_idx`.
     pub fn to_device(&self, device_idx: usize) -> Result<Tensor> {
         let c = self.materialize()?;
+        if c.buffer.device_index().ok() == Some(device_idx) {
+            return Ok(Self {
+                inner: TensorInner::Concrete(c),
+            });
+        }
         let buf = c.engine.copy_to_device(&c.buffer, device_idx)?;
         Ok(Self::from_device_buffer(
             c.engine.clone(),
@@ -316,32 +323,72 @@ impl Tensor {
         ))
     }
 
-    /// Creates an `f32` tensor from row-major `data` and `shape`.
-    pub fn from_f32(data: &[f32], shape: &[usize]) -> Self {
-        match HostTensor::from_f32(data.to_vec(), shape.to_vec()) {
-            Ok(host) => Self::from_host(&host),
+    fn check_slice_len(len: usize, shape: &[usize]) -> Result<()> {
+        let expected: usize = shape.iter().product();
+        if len != expected {
+            return Err(Error::msg(format!(
+                "data length {} does not match shape {:?} ({} elements)",
+                len, shape, expected
+            )));
+        }
+        Ok(())
+    }
+
+    fn from_typed_slice_on<T: Copy>(
+        data: &[T],
+        shape: &[usize],
+        dtype: Dtype,
+        device_idx: usize,
+    ) -> Result<Self> {
+        Self::check_slice_len(data.len(), shape)?;
+        let bytes = crate::runtime::slice_as_bytes(data);
+        Self::from_raw_bytes_on(bytes, shape, dtype, device_idx)
+    }
+
+    fn from_typed_slice<T: Copy>(
+        data: &[T],
+        shape: &[usize],
+        dtype: Dtype,
+        to_f64: impl Fn(T) -> f64,
+    ) -> Self {
+        if let Err(e) = Self::check_slice_len(data.len(), shape) {
+            return Self::from_error(e);
+        }
+        if is_tracing() {
+            let vals: Vec<f64> = data.iter().map(|&v| to_f64(v)).collect();
+            let shape_vec = shape.to_vec();
+            return with_active_trace(|tr| {
+                let val = tr
+                    .graph
+                    .emit(OpKind::DenseConst(vals), vec![], shape_vec, dtype);
+                tr.wrap(BVal { val, bdims: 0 })
+            })
+            .unwrap();
+        }
+        match Self::from_typed_slice_on(data, shape, dtype, 0) {
+            Ok(t) => t,
             Err(e) => Self::from_error(e),
         }
     }
 
-    /// Creates an `f32` tensor directly on `device_idx`.
+    /// Creates an `f32` tensor from row-major `data` and `shape`.
+    pub fn from_f32(data: &[f32], shape: &[usize]) -> Self {
+        Self::from_typed_slice(data, shape, Dtype::F32, |v| v as f64)
+    }
+
+    /// Creates an `f32` tensor directly on `device_idx` without copying the host slice.
     pub fn from_f32_on(data: &[f32], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let host = HostTensor::from_f32(data.to_vec(), shape.to_vec())?;
-        Self::from_host_on(&host, device_idx)
+        Self::from_typed_slice_on(data, shape, Dtype::F32, device_idx)
     }
 
     /// Creates an `f64` tensor from row-major `data` and `shape`.
     pub fn from_f64(data: &[f64], shape: &[usize]) -> Self {
-        match HostTensor::from_f64(data.to_vec(), shape.to_vec()) {
-            Ok(host) => Self::from_host(&host),
-            Err(e) => Self::from_error(e),
-        }
+        Self::from_typed_slice(data, shape, Dtype::F64, |v| v)
     }
 
-    /// Creates an `f64` tensor directly on `device_idx`.
+    /// Creates an `f64` tensor directly on `device_idx` without copying the host slice.
     pub fn from_f64_on(data: &[f64], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let host = HostTensor::from_f64(data.to_vec(), shape.to_vec())?;
-        Self::from_host_on(&host, device_idx)
+        Self::from_typed_slice_on(data, shape, Dtype::F64, device_idx)
     }
 
     /// Creates an `F16` tensor from raw IEEE-754 half-precision bit patterns (`u16`).
@@ -351,11 +398,24 @@ impl Tensor {
 
     /// Creates an `F16` tensor directly on `device_idx` from raw `u16` bit patterns.
     pub fn from_f16_on(bits: &[u16], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let mut raw = Vec::with_capacity(bits.len() * 2);
-        for &b in bits {
-            raw.extend_from_slice(&b.to_le_bytes());
+        Self::check_slice_len(bits.len(), shape)?;
+        #[cfg(target_endian = "little")]
+        {
+            Self::from_raw_bytes_on(
+                crate::runtime::slice_as_bytes(bits),
+                shape,
+                Dtype::F16,
+                device_idx,
+            )
         }
-        Self::from_raw_bytes_on(&raw, shape, Dtype::F16, device_idx)
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut raw = Vec::with_capacity(bits.len() * 2);
+            for &b in bits {
+                raw.extend_from_slice(&b.to_le_bytes());
+            }
+            Self::from_raw_bytes_on(&raw, shape, Dtype::F16, device_idx)
+        }
     }
 
     /// Creates a `BF16` tensor from raw bfloat16 bit patterns (`u16`).
@@ -365,134 +425,119 @@ impl Tensor {
 
     /// Creates a `BF16` tensor directly on `device_idx` from raw `u16` bit patterns.
     pub fn from_bf16_on(bits: &[u16], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let mut raw = Vec::with_capacity(bits.len() * 2);
-        for &b in bits {
-            raw.extend_from_slice(&b.to_le_bytes());
+        Self::check_slice_len(bits.len(), shape)?;
+        #[cfg(target_endian = "little")]
+        {
+            Self::from_raw_bytes_on(
+                crate::runtime::slice_as_bytes(bits),
+                shape,
+                Dtype::BF16,
+                device_idx,
+            )
         }
-        Self::from_raw_bytes_on(&raw, shape, Dtype::BF16, device_idx)
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut raw = Vec::with_capacity(bits.len() * 2);
+            for &b in bits {
+                raw.extend_from_slice(&b.to_le_bytes());
+            }
+            Self::from_raw_bytes_on(&raw, shape, Dtype::BF16, device_idx)
+        }
     }
 
     /// Creates an `i8` tensor from row-major `data` and `shape`.
     pub fn from_i8(data: &[i8], shape: &[usize]) -> Self {
-        match HostTensor::from_i8(data.to_vec(), shape.to_vec()) {
-            Ok(host) => Self::from_host(&host),
-            Err(e) => Self::from_error(e),
-        }
+        Self::from_typed_slice(data, shape, Dtype::I8, |v| v as f64)
     }
 
-    /// Creates an `i8` tensor directly on `device_idx`.
+    /// Creates an `i8` tensor directly on `device_idx` without copying the host slice.
     pub fn from_i8_on(data: &[i8], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let host = HostTensor::from_i8(data.to_vec(), shape.to_vec())?;
-        Self::from_host_on(&host, device_idx)
+        Self::from_typed_slice_on(data, shape, Dtype::I8, device_idx)
     }
 
     /// Creates an `i16` tensor from row-major `data` and `shape`.
     pub fn from_i16(data: &[i16], shape: &[usize]) -> Self {
-        match HostTensor::from_i16(data.to_vec(), shape.to_vec()) {
-            Ok(host) => Self::from_host(&host),
-            Err(e) => Self::from_error(e),
-        }
+        Self::from_typed_slice(data, shape, Dtype::I16, |v| v as f64)
     }
 
-    /// Creates an `i16` tensor directly on `device_idx`.
+    /// Creates an `i16` tensor directly on `device_idx` without copying the host slice.
     pub fn from_i16_on(data: &[i16], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let host = HostTensor::from_i16(data.to_vec(), shape.to_vec())?;
-        Self::from_host_on(&host, device_idx)
+        Self::from_typed_slice_on(data, shape, Dtype::I16, device_idx)
     }
 
     /// Creates an `i32` tensor from row-major `data` and `shape`.
     pub fn from_i32(data: &[i32], shape: &[usize]) -> Self {
-        match HostTensor::from_i32(data.to_vec(), shape.to_vec()) {
-            Ok(host) => Self::from_host(&host),
-            Err(e) => Self::from_error(e),
-        }
+        Self::from_typed_slice(data, shape, Dtype::I32, |v| v as f64)
     }
 
-    /// Creates an `i32` tensor directly on `device_idx`.
+    /// Creates an `i32` tensor directly on `device_idx` without copying the host slice.
     pub fn from_i32_on(data: &[i32], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let host = HostTensor::from_i32(data.to_vec(), shape.to_vec())?;
-        Self::from_host_on(&host, device_idx)
+        Self::from_typed_slice_on(data, shape, Dtype::I32, device_idx)
     }
 
     /// Creates an `i64` tensor from row-major `data` and `shape`.
     pub fn from_i64(data: &[i64], shape: &[usize]) -> Self {
-        match HostTensor::from_i64(data.to_vec(), shape.to_vec()) {
-            Ok(host) => Self::from_host(&host),
-            Err(e) => Self::from_error(e),
-        }
+        Self::from_typed_slice(data, shape, Dtype::I64, |v| v as f64)
     }
 
-    /// Creates an `i64` tensor directly on `device_idx`.
+    /// Creates an `i64` tensor directly on `device_idx` without copying the host slice.
     pub fn from_i64_on(data: &[i64], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let host = HostTensor::from_i64(data.to_vec(), shape.to_vec())?;
-        Self::from_host_on(&host, device_idx)
+        Self::from_typed_slice_on(data, shape, Dtype::I64, device_idx)
     }
 
     /// Creates a `u8` tensor from row-major `data` and `shape`.
     pub fn from_u8(data: &[u8], shape: &[usize]) -> Self {
-        match HostTensor::from_u8(data.to_vec(), shape.to_vec()) {
-            Ok(host) => Self::from_host(&host),
-            Err(e) => Self::from_error(e),
-        }
+        Self::from_typed_slice(data, shape, Dtype::U8, |v| v as f64)
     }
 
-    /// Creates a `u8` tensor directly on `device_idx`.
+    /// Creates a `u8` tensor directly on `device_idx` without copying the host slice.
     pub fn from_u8_on(data: &[u8], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let host = HostTensor::from_u8(data.to_vec(), shape.to_vec())?;
-        Self::from_host_on(&host, device_idx)
+        Self::from_typed_slice_on(data, shape, Dtype::U8, device_idx)
     }
 
     /// Creates a `u32` tensor from row-major `data` and `shape`.
     pub fn from_u32(data: &[u32], shape: &[usize]) -> Self {
-        match HostTensor::from_u32(data.to_vec(), shape.to_vec()) {
-            Ok(host) => Self::from_host(&host),
-            Err(e) => Self::from_error(e),
-        }
+        Self::from_typed_slice(data, shape, Dtype::U32, |v| v as f64)
     }
 
-    /// Creates a `u32` tensor directly on `device_idx`.
+    /// Creates a `u32` tensor directly on `device_idx` without copying the host slice.
     pub fn from_u32_on(data: &[u32], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let host = HostTensor::from_u32(data.to_vec(), shape.to_vec())?;
-        Self::from_host_on(&host, device_idx)
+        Self::from_typed_slice_on(data, shape, Dtype::U32, device_idx)
     }
 
     /// Creates a boolean (`I1`) tensor from row-major `data` and `shape`.
     pub fn from_bool(data: &[bool], shape: &[usize]) -> Self {
-        match HostTensor::from_bool(data.to_vec(), shape.to_vec()) {
-            Ok(host) => Self::from_host(&host),
-            Err(e) => Self::from_error(e),
-        }
+        Self::from_typed_slice(data, shape, Dtype::I1, |v| if v { 1.0 } else { 0.0 })
     }
 
-    /// Creates a boolean (`I1`) tensor directly on `device_idx`.
+    /// Creates a boolean (`I1`) tensor directly on `device_idx` without copying the host slice.
     pub fn from_bool_on(data: &[bool], shape: &[usize], device_idx: usize) -> Result<Self> {
-        let host = HostTensor::from_bool(data.to_vec(), shape.to_vec())?;
-        Self::from_host_on(&host, device_idx)
+        Self::from_typed_slice_on(data, shape, Dtype::I1, device_idx)
     }
 
     /// Creates a 0D `f32` scalar tensor from `value`.
     pub fn scalar(value: f64) -> Self {
-        Self::from_host(&HostTensor::scalar_f32(value as f32))
+        Self::from_f32(&[value as f32], &[])
     }
 
     /// Creates a 0D `f32` scalar tensor.
     pub fn scalar_f32(value: f32) -> Self {
-        Self::from_host(&HostTensor::scalar_f32(value))
+        Self::from_f32(&[value], &[])
     }
 
     /// Creates a 0D `f64` scalar tensor.
     pub fn scalar_f64(value: f64) -> Self {
-        Self::from_host(&HostTensor::scalar_f64(value))
+        Self::from_f64(&[value], &[])
     }
 
     /// Creates a 0D `i32` scalar tensor.
     pub fn scalar_i32(value: i32) -> Self {
-        Self::from_host(&HostTensor::scalar_i32(value))
+        Self::from_i32(&[value], &[])
     }
 
     /// Creates a 0D `i64` scalar tensor.
     pub fn scalar_i64(value: i64) -> Self {
-        Self::from_host(&HostTensor::scalar_i64(value))
+        Self::from_i64(&[value], &[])
     }
 
     /// Emits a 0D constant tensor of `dtype` without a host upload.
@@ -775,32 +820,22 @@ impl Tensor {
 
     /// Downloads elements to a flat host `Vec<f32>`.
     pub fn to_vec_f32(&self) -> Result<Vec<f32>> {
-        Ok(self.to_host()?.to_vec_f32())
+        Ok(self.to_host()?.into_vec_f32())
     }
 
     /// Downloads elements to a flat host `Vec<f64>`.
     pub fn to_vec_f64(&self) -> Result<Vec<f64>> {
-        Ok(self.to_host()?.to_vec_f64())
+        Ok(self.to_host()?.into_vec_f64())
     }
 
     /// Downloads elements to a flat host `Vec<i32>`.
     pub fn to_vec_i32(&self) -> Result<Vec<i32>> {
-        Ok(self
-            .to_host()?
-            .to_vec_f64()
-            .into_iter()
-            .map(|v| v as i32)
-            .collect())
+        Ok(self.to_host()?.into_vec_i32())
     }
 
     /// Downloads elements to a flat host `Vec<i64>`.
     pub fn to_vec_i64(&self) -> Result<Vec<i64>> {
-        Ok(self
-            .to_host()?
-            .to_vec_f64()
-            .into_iter()
-            .map(|v| v as i64)
-            .collect())
+        Ok(self.to_host()?.into_vec_i64())
     }
 
     /// Extracts a single scalar element as `i32`.

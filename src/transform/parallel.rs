@@ -1,9 +1,8 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use super::CloneViaLeaves;
+use super::{BoundedCache, CloneViaLeaves, DEFAULT_FN_CACHE_MAX};
 use crate::backend::pjrt::{Buffer, LoadedExecutable};
 use crate::error::{Error, Result};
 use crate::ir::emit::build_module_for_target;
@@ -40,7 +39,6 @@ impl InputBuf {
 
 struct CompiledPmapEntry<O> {
     executable: Rc<LoadedExecutable>,
-    mlir: String,
 
     captured_per_device: Vec<Vec<Rc<Buffer>>>,
     donated: Vec<bool>,
@@ -53,9 +51,11 @@ struct CompiledPmapEntry<O> {
 pub struct PmapFn<I, O, F> {
     engine: Option<Engine>,
     func: F,
-    cache: RefCell<HashMap<PmapSigKey, CompiledPmapEntry<O>>>,
+    cache: RefCell<BoundedCache<PmapSigKey, CompiledPmapEntry<O>>>,
     num_devices_override: Option<usize>,
     donate_buffers: bool,
+    strict_donation: bool,
+    donation_copy_count: Cell<usize>,
     autocast_dtype: Option<Dtype>,
     _marker: PhantomData<fn(I) -> O>,
 }
@@ -69,9 +69,11 @@ where
     PmapFn {
         engine: None,
         func,
-        cache: RefCell::new(HashMap::new()),
+        cache: RefCell::new(BoundedCache::new(DEFAULT_FN_CACHE_MAX)),
         num_devices_override: None,
         donate_buffers: true,
+        strict_donation: false,
+        donation_copy_count: Cell::new(0),
         autocast_dtype: None,
         _marker: PhantomData,
     }
@@ -86,9 +88,11 @@ where
     PmapFn {
         engine: Some(engine.clone()),
         func,
-        cache: RefCell::new(HashMap::new()),
+        cache: RefCell::new(BoundedCache::new(DEFAULT_FN_CACHE_MAX)),
         num_devices_override: None,
         donate_buffers: true,
+        strict_donation: false,
+        donation_copy_count: Cell::new(0),
         autocast_dtype: None,
         _marker: PhantomData,
     }
@@ -110,9 +114,36 @@ where
         self
     }
 
+    /// Require donated per-device input buffers to have a unique reference count (`Rc::strong_count == 1`).
+    pub fn donate_strict(mut self, enabled: bool) -> Self {
+        self.strict_donation = enabled;
+        self
+    }
+
+    /// Number of times a donated input buffer had to be duplicated because another clone was live.
+    pub fn donation_copies(&self) -> usize {
+        self.donation_copy_count.get()
+    }
+
     pub fn autocast(mut self, dtype: Dtype) -> Self {
         self.autocast_dtype = Some(dtype);
         self
+    }
+
+    /// Caps the number of signature-specialized entries cached by this `PmapFn` (default `64`).
+    pub fn max_cache_entries(self, max_entries: usize) -> Self {
+        self.cache.borrow_mut().set_max_entries(max_entries);
+        self
+    }
+
+    /// Drops all cached executables and captured per-device buffers held by this `PmapFn`.
+    pub fn clear_cache(&self) {
+        self.cache.borrow_mut().clear();
+    }
+
+    /// Number of compiled signature entries currently cached by this `PmapFn`.
+    pub fn cache_len(&self) -> usize {
+        self.cache.borrow().len()
     }
 
     fn resolve_engine(&self, sample_leaves: &[Tensor]) -> Result<Engine> {
@@ -126,7 +157,13 @@ where
         default_engine()
     }
 
-    fn get_or_compile(&self, engine: &Engine, n_devs: usize, example: &I) -> Result<PmapSigKey> {
+    fn get_or_compile(
+        &self,
+        engine: &Engine,
+        n_devs: usize,
+        example: &I,
+        need_mlir: bool,
+    ) -> Result<(PmapSigKey, Option<String>)> {
         let in_leaves = leaves(example);
         for t in &in_leaves {
             t.check()?;
@@ -140,8 +177,9 @@ where
             self.autocast_dtype.or_else(active_autocast),
             sig,
         );
-        if self.cache.borrow().contains_key(&key) {
-            return Ok(key);
+        let already_cached = self.cache.borrow().contains_key(&key);
+        if already_cached && !need_mlir {
+            return Ok((key, None));
         }
 
         let (out_tree, trace) = with_new_trace(|| {
@@ -238,6 +276,9 @@ where
             &[],
             engine.emit_target(),
         );
+        if already_cached {
+            return Ok((key, Some(mlir)));
+        }
         let executable = engine.compile_with_options(&mlir, n_devs, 1, false)?;
 
         let captured_outer: Vec<ConcreteTensor> =
@@ -259,7 +300,6 @@ where
             key.clone(),
             CompiledPmapEntry {
                 executable,
-                mlir,
                 captured_per_device,
                 donated,
                 out_template,
@@ -268,7 +308,7 @@ where
                 debug_meta,
             },
         );
-        Ok(key)
+        Ok((key, need_mlir.then_some(mlir)))
     }
 
     pub fn call(&self, inputs: Vec<I>) -> Result<Vec<O>> {
@@ -294,7 +334,7 @@ where
             )));
         }
 
-        let key = self.get_or_compile(&engine, expected_devs, &inputs[0])?;
+        let (key, _) = self.get_or_compile(&engine, expected_devs, &inputs[0], false)?;
         drop(first_leaves);
 
         let expected_sig = &key.4;
@@ -326,8 +366,8 @@ where
             all_dev_leaves.push(ls);
         }
 
-        let cache = self.cache.borrow();
-        let entry = cache.get(&key).unwrap();
+        let mut cache = self.cache.borrow_mut();
+        let entry = cache.touch_and_get(&key).unwrap();
 
         let mut rng_keys_per_dev: Vec<Option<Buffer>> = Vec::with_capacity(expected_devs);
         if entry.uses_rng {
@@ -362,7 +402,13 @@ where
                 let on_dev = t.device_index().unwrap_or(usize::MAX) == d;
                 if entry.donated[i] {
                     if on_dev {
-                        dev_bufs.push(InputBuf::Owned(t.take_or_duplicate_buffer(&engine)?));
+                        let (buf, copied) =
+                            t.take_or_duplicate_buffer_checked(&engine, self.strict_donation)?;
+                        if copied {
+                            self.donation_copy_count
+                                .set(self.donation_copy_count.get() + 1);
+                        }
+                        dev_bufs.push(InputBuf::Owned(buf));
                     } else {
                         let shared = t.share_buffer(&engine)?;
                         dev_bufs.push(InputBuf::Owned(engine.copy_to_device(&shared, d)?));
@@ -436,8 +482,8 @@ where
         let n_devs = self
             .num_devices_override
             .unwrap_or_else(|| engine.num_devices().unwrap_or(1));
-        let key = self.get_or_compile(&engine, n_devs, example)?;
-        Ok(self.cache.borrow().get(&key).unwrap().mlir.clone())
+        let (_, mlir) = self.get_or_compile(&engine, n_devs, example, true)?;
+        Ok(mlir.unwrap_or_default())
     }
 
     /// Executes the compiled `pmap` program on a typed [`super::sharding::Sharded`] handle.

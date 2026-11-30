@@ -1,12 +1,12 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use super::CloneViaLeaves;
 use super::parallel::{
     active_group_size, all_gather_in_group, all_reduce_tensor, all_to_all_in_group,
 };
+use super::{BoundedCache, CloneViaLeaves, DEFAULT_FN_CACHE_MAX};
 use crate::backend::pjrt::{Buffer, LoadedExecutable};
 use crate::error::{Error, Result};
 use crate::ir::emit::build_module_for_target;
@@ -631,7 +631,6 @@ impl InputBuf {
 
 struct CompiledShardMapEntry<O> {
     executable: Rc<LoadedExecutable>,
-    mlir: String,
     captured_per_device: Vec<Vec<Rc<Buffer>>>,
     donated: Vec<bool>,
     out_template: O,
@@ -646,8 +645,10 @@ pub struct ShardMapFn<I, O, F> {
     in_specs: Vec<PartitionSpec>,
     out_specs: Vec<PartitionSpec>,
     func: F,
-    cache: RefCell<HashMap<ShardSigKey, CompiledShardMapEntry<O>>>,
+    cache: RefCell<BoundedCache<ShardSigKey, CompiledShardMapEntry<O>>>,
     donate_buffers: bool,
+    strict_donation: bool,
+    donation_copy_count: Cell<usize>,
     autocast_dtype: Option<Dtype>,
     _marker: PhantomData<fn(I) -> O>,
 }
@@ -669,8 +670,10 @@ where
         in_specs,
         out_specs,
         func,
-        cache: RefCell::new(HashMap::new()),
+        cache: RefCell::new(BoundedCache::new(DEFAULT_FN_CACHE_MAX)),
         donate_buffers: true,
+        strict_donation: false,
+        donation_copy_count: Cell::new(0),
         autocast_dtype: None,
         _marker: PhantomData,
     }
@@ -694,8 +697,10 @@ where
         in_specs,
         out_specs,
         func,
-        cache: RefCell::new(HashMap::new()),
+        cache: RefCell::new(BoundedCache::new(DEFAULT_FN_CACHE_MAX)),
         donate_buffers: true,
+        strict_donation: false,
+        donation_copy_count: Cell::new(0),
         autocast_dtype: None,
         _marker: PhantomData,
     }
@@ -730,9 +735,36 @@ where
         self
     }
 
+    /// Require donated per-device input buffers to have a unique reference count (`Rc::strong_count == 1`).
+    pub fn donate_strict(mut self, enabled: bool) -> Self {
+        self.strict_donation = enabled;
+        self
+    }
+
+    /// Number of times a donated input buffer had to be duplicated because another clone was live.
+    pub fn donation_copies(&self) -> usize {
+        self.donation_copy_count.get()
+    }
+
     pub fn autocast(mut self, dtype: Dtype) -> Self {
         self.autocast_dtype = Some(dtype);
         self
+    }
+
+    /// Caps the number of signature-specialized entries cached by this `ShardMapFn` (default `64`).
+    pub fn max_cache_entries(self, max_entries: usize) -> Self {
+        self.cache.borrow_mut().set_max_entries(max_entries);
+        self
+    }
+
+    /// Drops all cached executables and captured per-device buffers held by this `ShardMapFn`.
+    pub fn clear_cache(&self) {
+        self.cache.borrow_mut().clear();
+    }
+
+    /// Number of compiled signature entries currently cached by this `ShardMapFn`.
+    pub fn cache_len(&self) -> usize {
+        self.cache.borrow().len()
     }
 
     pub fn mesh(&self) -> &Mesh {
@@ -778,7 +810,12 @@ where
         }
     }
 
-    fn get_or_compile_local(&self, engine: &Engine, local_example: &I) -> Result<ShardSigKey> {
+    fn get_or_compile_local(
+        &self,
+        engine: &Engine,
+        local_example: &I,
+        need_mlir: bool,
+    ) -> Result<(ShardSigKey, Option<String>)> {
         let n_devs = self.mesh.size();
         let (local_n, multi_host) = self.local_device_count(engine)?;
         let in_leaves = leaves(local_example);
@@ -793,8 +830,9 @@ where
             self.autocast_dtype.or_else(active_autocast),
             sig,
         );
-        if self.cache.borrow().contains_key(&key) {
-            return Ok(key);
+        let already_cached = self.cache.borrow().contains_key(&key);
+        if already_cached && !need_mlir {
+            return Ok((key, None));
         }
 
         let axis_groups = self.mesh.all_axis_groups();
@@ -900,6 +938,9 @@ where
             &[],
             engine.emit_target(),
         );
+        if already_cached {
+            return Ok((key, Some(mlir)));
+        }
         let executable = engine.compile_with_options(&mlir, n_devs, 1, false)?;
 
         let captured_outer: Vec<ConcreteTensor> =
@@ -926,7 +967,6 @@ where
             key.clone(),
             CompiledShardMapEntry {
                 executable,
-                mlir,
                 captured_per_device,
                 donated,
                 out_template,
@@ -935,7 +975,7 @@ where
                 debug_meta,
             },
         );
-        Ok(key)
+        Ok((key, need_mlir.then_some(mlir)))
     }
 
     pub fn call_sharded(&self, inputs: Vec<I>) -> Result<Vec<O>> {
@@ -955,7 +995,7 @@ where
                 inputs.len()
             )));
         }
-        let key = self.get_or_compile_local(&engine, &inputs[0])?;
+        let (key, _) = self.get_or_compile_local(&engine, &inputs[0], false)?;
         drop(first_leaves);
 
         let expected_sig = &key.3;
@@ -987,8 +1027,8 @@ where
             all_dev_leaves.push(ls);
         }
 
-        let cache = self.cache.borrow();
-        let entry = cache.get(&key).unwrap();
+        let mut cache = self.cache.borrow_mut();
+        let entry = cache.touch_and_get(&key).unwrap();
 
         let proc_offset = if multi_host {
             engine.process_index() * local_n
@@ -1039,7 +1079,13 @@ where
                 let on_dev = t.device_index().unwrap_or(usize::MAX) == dev_id;
                 if entry.donated[i] {
                     if on_dev {
-                        dev_bufs.push(InputBuf::Owned(t.take_or_duplicate_buffer(&engine)?));
+                        let (buf, copied) =
+                            t.take_or_duplicate_buffer_checked(&engine, self.strict_donation)?;
+                        if copied {
+                            self.donation_copy_count
+                                .set(self.donation_copy_count.get() + 1);
+                        }
+                        dev_bufs.push(InputBuf::Owned(buf));
                     } else {
                         let shared = t.share_buffer(&engine)?;
                         dev_bufs.push(InputBuf::Owned(engine.copy_to_device(&shared, dev_id)?));
@@ -1158,8 +1204,8 @@ where
             local_specs.push(Tensor::spec(&loc, leaf.dtype()));
         }
         let local_example = unflatten(global_example, &local_specs)?;
-        let key = self.get_or_compile_local(&engine, &local_example)?;
-        Ok(self.cache.borrow().get(&key).unwrap().mlir.clone())
+        let (_, mlir) = self.get_or_compile_local(&engine, &local_example, true)?;
+        Ok(mlir.unwrap_or_default())
     }
 
     pub fn mlir(&self, global_example: &I) -> Result<String> {

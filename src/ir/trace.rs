@@ -279,6 +279,7 @@ impl ActiveTrace {
 }
 
 const DEFAULT_LAZY_MAX_NODES: usize = 128;
+const DEFAULT_LAZY_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 fn lazy_max_nodes() -> usize {
     static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -289,6 +290,25 @@ fn lazy_max_nodes() -> usize {
             .map(|n| n.max(1))
             .unwrap_or(DEFAULT_LAZY_MAX_NODES)
     })
+}
+
+fn lazy_max_bytes() -> usize {
+    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("JACOBI_LAZY_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.max(1))
+            .unwrap_or(DEFAULT_LAZY_MAX_BYTES)
+    })
+}
+
+fn tensor_byte_size(shape: &[usize], dtype: Dtype) -> usize {
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .unwrap_or(usize::MAX)
+        .saturating_mul(dtype.byte_size())
 }
 
 fn upload_scalar_arg(
@@ -320,6 +340,7 @@ struct LazyGraph {
         &'static std::panic::Location<'static>,
         Weak<RefCell<LazySlot>>,
     )>,
+    pending_bytes: usize,
 }
 
 thread_local! {
@@ -761,11 +782,14 @@ pub fn trace_or_eager(
     };
 
     let max_nodes = lazy_max_nodes();
+    let max_bytes = lazy_max_bytes();
 
     let need_pre_flush = LAZY_STATE.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .is_some_and(|lg| lg.engine != engine || lg.trace.graph.nodes.len() >= max_nodes)
+        cell.borrow().as_ref().is_some_and(|lg| {
+            lg.engine != engine
+                || lg.trace.graph.nodes.len() >= max_nodes
+                || lg.pending_bytes >= max_bytes
+        })
     });
     if need_pre_flush {
         flush_lazy_graph();
@@ -777,6 +801,7 @@ pub fn trace_or_eager(
             engine: engine.clone(),
             trace: ActiveTrace::new_lazy(),
             handles: Vec::new(),
+            pending_bytes: 0,
         });
 
     let prev_nodes = lazy.trace.graph.nodes.len();
@@ -828,13 +853,24 @@ pub fn trace_or_eager(
     let out_val = bval.val;
     let shape = out_val.shape.clone();
     let dtype = out_val.dtype;
+    let added_cap_bytes: usize = trace.captured[prev_caps..]
+        .iter()
+        .map(|(_, c)| tensor_byte_size(&c.shape, c.dtype))
+        .fold(0usize, usize::saturating_add);
+    let out_bytes = tensor_byte_size(&shape, dtype);
+    lazy.pending_bytes = lazy
+        .pending_bytes
+        .saturating_add(added_cap_bytes)
+        .saturating_add(out_bytes);
     let graph_id = trace.trace_id;
     let slot = Rc::new(RefCell::new(LazySlot::Pending {
         graph_id,
         val: out_val,
     }));
     lazy.handles.push((loc, Rc::downgrade(&slot)));
-    let should_flush_now = debug_nans_enabled() || trace.graph.nodes.len() >= max_nodes;
+    let should_flush_now = debug_nans_enabled()
+        || trace.graph.nodes.len() >= max_nodes
+        || lazy.pending_bytes >= max_bytes;
     lazy.trace = trace;
     LAZY_STATE.with(|cell| {
         *cell.borrow_mut() = Some(lazy);

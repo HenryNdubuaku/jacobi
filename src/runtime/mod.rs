@@ -15,4 +15,5 @@ pub use engine::{
     memory_stats_on, num_devices, num_global_devices, num_processes, process_index, set_engine,
     use_backend,
 };
+pub(crate) use host::slice_as_bytes;
 pub use host::{HostData, HostTensor};

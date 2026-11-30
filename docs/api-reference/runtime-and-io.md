@@ -39,7 +39,7 @@ Reference for `jacobi::runtime`, `jacobi::ffi`, `jacobi::hub`, `jacobi::io`, and
 | API | Description |
 | --- | --- |
 | `hub::weights(repo)` / `hub::weights_revision(repo, rev)` | Open a lazy memory-mapped `WeightLoader` for single or sharded Hugging Face `.safetensors` checkpoints |
-| `WeightLoader` | Scoped loader with `.pp(segment)`, `.dtype(Dtype)`, `.tensor(name)`, `.linear(in_f, out_f)`, `.rms_norm(dim)`, `.layer_norm(dim)`, `.embedding(v, d)`, `.contains(key)`, `.keys()` |
+| `WeightLoader` | Scoped loader with `.pp(segment)`, `.dtype(Dtype)`, `.device(device_idx)`, `.tensor(name)`, `.linear(in_f, out_f)`, `.rms_norm(dim)`, `.layer_norm(dim)`, `.embedding(v, d)`, `.contains(key)`, `.keys()` |
 | `HfExporter` | Export weights or merged LoRA checkpoints to `.safetensors` and Hugging Face/Candle/vLLM directories (`.dtype`, `.add_tensor`, `.add_linear`, `.add_lora_merged`, `.add_rms_norm`, `.add_layer_norm`, `.add_embedding`, `.save_safetensors`, `.save_dir(dir, base_repo)`) |
 | `Tokenizer` | `Tokenizer::from_pretrained(repo)`, `from_file(path)`, `from_bytes(bytes)`, `.encode(text)`, `.encode_tensor(text)`, `.decode(&ids)`, `.decode_tensor(&t)` |
 | Hub & Datasets | `hub::download(repo, file)`, `hub::dataset_file(repo, file)`, `hub::load_config(repo)`, `hub::load_safetensors(repo)`, `hub::load_into(&model, repo)`, `hub::load_dataset(repo, config, split)` |
