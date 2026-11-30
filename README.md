@@ -40,10 +40,9 @@ Gradually testing all optimisation I stacked up over time and merging in, the gi
 
 ## Production Training
 
-- Pretrain on [`PleIAs/SYNTH`](https://huggingface.co/datasets/PleIAs/SYNTH) next-token cross-entropy at 4,096 context in FP8.
-- `Cost / 1T` uses `$5.00/GPU-hr` (B200) and `$3.50/GPU-hr` (H200).
+See [docs/examples/benchmark.md](docs/examples/benchmark.md) for the full benchmark setup, methodology, and reproducible commands.
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch | Peak RAM (dev0 x N) | Throughput | Cost / 1T |
+| Model | Hardware | Parallelism | Mode | Precision | Batch | Peak RAM (dev0 x N) | Throughput | Cost / 1T ($5 B200, $3.5 H200) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward/Prefill | FP8 | 16 | 22 GB | 154,127 tok/s | $9k |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 155 GB | 35,021 tok/s | $40k |
@@ -61,7 +60,7 @@ Jacobi ships (`EfficientAdamW`) for memory- and communication-bound training (su
 It works well when HBM capacity or inter-node gradient sync is the bottleneck, but on smaller models or compute-bound dense runs where full `AdamW` already fits in memory, 
 projection overhead slows steps down and low-rank updates can lag full-rank `AdamW` over long horizons.
 
-| Model & Hardware | Optimizer | State / GPU | Peak HBM / GPU | Throughput | 15-Step CE Loss |
+| Model & Hardware | Optimizer | State / GPU | Peak HBM / GPU | Throughput | 15-Step CE Loss (PleIAs/SYNTH) |
 | --- | --- | --- | --- | --- | --- |
 | DeepSeek-V4-Flash 16L (106B, 16x H200 DP=2 x EP=8, batch 64) | Full AdamW | 62.56 GB | 120.00 GB | 57,865 tok/s | 12.59 -> 8.15 |
 | DeepSeek-V4-Flash 16L (106B, 16x H200 DP=2 x EP=8, batch 64) | Rank-32 EfficientAdamW (gap=50, scale=2.5) | **0.60 GB** (99.0% saved) | **58.88 GB** | **140,018 tok/s** (2.42x) | **12.59 -> 7.76** |
