@@ -439,6 +439,15 @@ where
         let key = self.get_or_compile(&engine, n_devs, example)?;
         Ok(self.cache.borrow().get(&key).unwrap().mlir.clone())
     }
+
+    /// Executes the compiled `pmap` program on a typed [`super::sharding::Sharded`] handle.
+    pub fn call_sharded(
+        &self,
+        inputs: super::sharding::Sharded<I>,
+    ) -> Result<super::sharding::Sharded<O>> {
+        let out = self.call(inputs.into_shards())?;
+        super::sharding::Sharded::from_shards(out)
+    }
 }
 
 pub fn replicate<M: Module>(value: &M) -> Result<Vec<M>> {

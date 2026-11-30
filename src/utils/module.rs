@@ -89,6 +89,11 @@ pub trait Module: Sized {
         self.to_dtype(crate::ir::graph::Dtype::F32)
     }
 
+    /// Copies all tensor leaves of `self` to `device_idx` on the same engine.
+    fn to_device(&self, device_idx: usize) -> Result<Self> {
+        to_device(self, device_idx)
+    }
+
     /// Saves all named tensor leaves to a `.safetensors` file at `path`.
     fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         crate::io::safetensors::save(self, path)
@@ -375,6 +380,16 @@ pub fn module_zip_map<M: Module>(
     }
     let mapped: Vec<Tensor> = la.iter().zip(&lb).map(|(x, y)| f(x, y)).collect();
     unflatten(a, &mapped)
+}
+
+/// Moves every tensor leaf of `m` to device `device_idx`, preserving module structure.
+pub fn to_device<M: Module>(m: &M, device_idx: usize) -> Result<M> {
+    let ls = leaves(m);
+    let mut moved = Vec::with_capacity(ls.len());
+    for t in &ls {
+        moved.push(t.to_device(device_idx)?);
+    }
+    unflatten(m, &moved)
 }
 
 /// Inverse mapping returned by [`ravel_module`] that unpacks a flat 1D vector back into `M`.

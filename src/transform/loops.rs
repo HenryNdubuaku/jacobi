@@ -57,6 +57,101 @@ where
     scan_traced(xs, init, &body)
 }
 
+/// Applies `f` across axis 0 of `inputs` in chunks of at most `chunk_size`, concatenating outputs
+/// along axis 0 and checkpointing each chunk during reverse-mode differentiation.
+///
+/// Peak activation memory during `grad` scales with `chunk_size` rather than the full leading
+/// dimension `n`. All tensor leaves of `inputs` must have rank >= 1 and share the same leading
+/// dimension `n`; every tensor leaf produced by `f` must likewise have rank >= 1 with leading
+/// dimension matching the chunk size passed into `f`.
+pub fn map_chunks<I: Module, O: Module>(chunk_size: usize, inputs: &I, f: impl Fn(I) -> O) -> O {
+    if !is_tracing() {
+        let inp = inputs.clone_via_leaves();
+        return match eval(|| map_chunks_traced(chunk_size, &inp, &f)) {
+            Ok(out) => out,
+            Err(e) => {
+                let tpl = f(inputs.clone_via_leaves());
+                module_error_like(&tpl, &e)
+            }
+        };
+    }
+    map_chunks_traced(chunk_size, inputs, &f)
+}
+
+fn map_chunks_traced<I: Module, O: Module>(chunk_size: usize, inputs: &I, f: &dyn Fn(I) -> O) -> O {
+    let record_err = |err: Error| -> O {
+        with_active_trace(|tr| tr.record_error(err.clone()));
+        let tpl = f(inputs.clone_via_leaves());
+        module_error_like(&tpl, &err)
+    };
+    if chunk_size == 0 {
+        return record_err(Error::msg("map_chunks requires chunk_size >= 1"));
+    }
+    let in_leaves = leaves(inputs);
+    let n = match in_leaves.first() {
+        Some(t) if !t.shape().is_empty() => t.shape()[0],
+        _ => {
+            return record_err(Error::msg(
+                "map_chunks requires at least one tensor leaf with rank >= 1",
+            ));
+        }
+    };
+    for t in &in_leaves {
+        if t.shape().first().copied() != Some(n) {
+            return record_err(Error::msg(format!(
+                "map_chunks inputs must share leading length {}, got {:?}",
+                n,
+                t.shape()
+            )));
+        }
+    }
+    if n <= chunk_size {
+        return f(inputs.clone_via_leaves());
+    }
+
+    let num_chunks = n.div_ceil(chunk_size);
+    let mut chunk_outputs: Vec<Vec<Tensor>> = Vec::with_capacity(num_chunks);
+    let mut template_out: Option<O> = None;
+
+    for c in 0..num_chunks {
+        let start = c * chunk_size;
+        let end = (start + chunk_size).min(n);
+        let cur_len = end - start;
+        let chunk_leaves: Vec<Tensor> = in_leaves
+            .iter()
+            .map(|t| t.slice_axis(0, start, end))
+            .collect();
+        let chunk_in = unflatten(inputs, &chunk_leaves).expect("map_chunks input unflatten");
+        let out = crate::transform::checkpoint(f, &chunk_in);
+        let out_leaves = leaves(&out);
+        for (leaf_idx, ot) in out_leaves.iter().enumerate() {
+            if ot.shape().first().copied() != Some(cur_len) {
+                let err = Error::msg(format!(
+                    "map_chunks output leaf {} has shape {:?}, expected leading dimension {}",
+                    leaf_idx,
+                    ot.shape(),
+                    cur_len
+                ));
+                with_active_trace(|tr| tr.record_error(err.clone()));
+                return module_error_like(&out, &err);
+            }
+        }
+        if template_out.is_none() {
+            template_out = Some(out);
+        }
+        chunk_outputs.push(out_leaves);
+    }
+
+    let tpl = template_out.expect("num_chunks >= 2");
+    let num_out_leaves = chunk_outputs[0].len();
+    let mut merged = Vec::with_capacity(num_out_leaves);
+    for leaf_idx in 0..num_out_leaves {
+        let parts: Vec<&Tensor> = chunk_outputs.iter().map(|co| &co[leaf_idx]).collect();
+        merged.push(Tensor::concat(&parts, 0));
+    }
+    unflatten(&tpl, &merged).expect("map_chunks output unflatten")
+}
+
 fn scan_traced<S, X, Y>(xs: &X, init: S, body: &dyn Fn(S, X) -> (S, Y)) -> (S, Y)
 where
     S: Module,

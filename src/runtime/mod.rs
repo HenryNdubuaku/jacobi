@@ -8,7 +8,7 @@ mod data;
 mod engine;
 mod host;
 
-pub use data::{DataLoader, Dataset, Prefetcher};
+pub use data::{DataLoader, Dataset, Prefetcher, StageFactory, StageStream};
 pub use engine::{
     Backend, DeviceInfo, Engine, EngineConfig, MemoryStats, all_memory_stats, backend_name,
     default_engine, devices, fnv64, init_distributed, installed_accelerator, memory_stats,

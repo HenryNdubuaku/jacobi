@@ -61,6 +61,59 @@ impl Tensor {
         })
     }
 
+    /// Gathers slices from `self` along `axis` at positions given by `indices`.
+    ///
+    /// For `self` of shape `[d_0, ..., d_{axis-1}, d_{axis}, d_{axis+1}, ..., d_{r-1}]` and
+    /// `indices` of shape `[i_0, ..., i_{k-1}]`, the output has shape
+    /// `[d_0, ..., d_{axis-1}, i_0, ..., i_{k-1}, d_{axis+1}, ..., d_{r-1}]`.
+    /// Supports reverse-mode differentiation through `self`.
+    #[track_caller]
+    pub fn take_axis(&self, indices: &Tensor, axis: usize) -> Self {
+        if let Err(e) = self.check().and_then(|()| indices.check()) {
+            return Self::from_error(e.with_location(std::panic::Location::caller()));
+        }
+        let rank = self.ndim();
+        if axis >= rank {
+            return Self::from_error(
+                Error::msg(format!(
+                    "take_axis {} out of range for shape {:?}",
+                    axis,
+                    self.shape()
+                ))
+                .with_location(std::panic::Location::caller()),
+            );
+        }
+        if axis == 0 {
+            return self.take(indices);
+        }
+        let mut perm_in = Vec::with_capacity(rank);
+        perm_in.push(axis);
+        for d in 0..rank {
+            if d != axis {
+                perm_in.push(d);
+            }
+        }
+        let moved = self.permute(&perm_in);
+        let gathered = moved.take(indices);
+        let idx_rank = indices.ndim();
+        let out_rank = rank - 1 + idx_rank;
+        let mut perm_out = Vec::with_capacity(out_rank);
+        for d in 0..axis {
+            perm_out.push(idx_rank + d);
+        }
+        for d in 0..idx_rank {
+            perm_out.push(d);
+        }
+        for d in axis..(rank - 1) {
+            perm_out.push(idx_rank + d);
+        }
+        if perm_out.iter().enumerate().all(|(i, &p)| i == p) {
+            gathered
+        } else {
+            gathered.permute(&perm_out)
+        }
+    }
+
     #[track_caller]
     pub fn index(&self, idx: isize) -> Self {
         let eng = match find_engine(&[self]) {
@@ -229,6 +282,20 @@ impl Tensor {
                 bdims: v.bdims,
             })
         })
+    }
+
+    /// Returns the ascending indices that stably sort a 1D tensor, preserving original order on ties.
+    ///
+    /// Lowered via `stablehlo.sort` with `is_stable = true`.
+    pub fn argsort_stable(&self) -> Self {
+        self.argsort()
+    }
+
+    /// Returns the ascending indices that stably sort `self` along `axis`, preserving original order on ties.
+    ///
+    /// Lowered via `stablehlo.sort` with `is_stable = true`.
+    pub fn argsort_stable_axis(&self, axis: usize) -> Self {
+        self.argsort_axis(axis)
     }
 
     pub fn top_k(&self, k: usize) -> (Self, Self) {

@@ -282,10 +282,32 @@ impl Tensor {
         }
     }
 
+    /// Uploads a [`HostTensor`] directly to `device_idx` on the default engine without bouncing through device 0.
+    pub fn from_host_on(host: &HostTensor, device_idx: usize) -> Result<Self> {
+        let engine = crate::runtime::default_engine()?;
+        let buf = engine.upload_on_device(host, device_idx)?;
+        Ok(Self::from_device_buffer(
+            engine,
+            buf,
+            host.shape().to_vec(),
+            host.dtype(),
+        ))
+    }
+
     /// Uploads raw little-endian `bytes` with explicit `shape` and `dtype` to the default engine.
     pub fn from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Self> {
+        Self::from_raw_bytes_on(bytes, shape, dtype, 0)
+    }
+
+    /// Uploads raw little-endian `bytes` with explicit `shape` and `dtype` directly to `device_idx`.
+    pub fn from_raw_bytes_on(
+        bytes: &[u8],
+        shape: &[usize],
+        dtype: Dtype,
+        device_idx: usize,
+    ) -> Result<Self> {
         let engine = crate::runtime::default_engine()?;
-        let buffer = engine.upload_raw(bytes, shape, dtype)?;
+        let buffer = engine.upload_raw_on_device(bytes, shape, dtype, device_idx)?;
         Ok(Self::from_device_buffer(
             engine,
             buffer,
@@ -302,12 +324,52 @@ impl Tensor {
         }
     }
 
+    /// Creates an `f32` tensor directly on `device_idx`.
+    pub fn from_f32_on(data: &[f32], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let host = HostTensor::from_f32(data.to_vec(), shape.to_vec())?;
+        Self::from_host_on(&host, device_idx)
+    }
+
     /// Creates an `f64` tensor from row-major `data` and `shape`.
     pub fn from_f64(data: &[f64], shape: &[usize]) -> Self {
         match HostTensor::from_f64(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
             Err(e) => Self::from_error(e),
         }
+    }
+
+    /// Creates an `f64` tensor directly on `device_idx`.
+    pub fn from_f64_on(data: &[f64], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let host = HostTensor::from_f64(data.to_vec(), shape.to_vec())?;
+        Self::from_host_on(&host, device_idx)
+    }
+
+    /// Creates an `F16` tensor from raw IEEE-754 half-precision bit patterns (`u16`).
+    pub fn from_f16(bits: &[u16], shape: &[usize]) -> Result<Self> {
+        Self::from_f16_on(bits, shape, 0)
+    }
+
+    /// Creates an `F16` tensor directly on `device_idx` from raw `u16` bit patterns.
+    pub fn from_f16_on(bits: &[u16], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let mut raw = Vec::with_capacity(bits.len() * 2);
+        for &b in bits {
+            raw.extend_from_slice(&b.to_le_bytes());
+        }
+        Self::from_raw_bytes_on(&raw, shape, Dtype::F16, device_idx)
+    }
+
+    /// Creates a `BF16` tensor from raw bfloat16 bit patterns (`u16`).
+    pub fn from_bf16(bits: &[u16], shape: &[usize]) -> Result<Self> {
+        Self::from_bf16_on(bits, shape, 0)
+    }
+
+    /// Creates a `BF16` tensor directly on `device_idx` from raw `u16` bit patterns.
+    pub fn from_bf16_on(bits: &[u16], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let mut raw = Vec::with_capacity(bits.len() * 2);
+        for &b in bits {
+            raw.extend_from_slice(&b.to_le_bytes());
+        }
+        Self::from_raw_bytes_on(&raw, shape, Dtype::BF16, device_idx)
     }
 
     /// Creates an `i8` tensor from row-major `data` and `shape`.
@@ -318,12 +380,24 @@ impl Tensor {
         }
     }
 
+    /// Creates an `i8` tensor directly on `device_idx`.
+    pub fn from_i8_on(data: &[i8], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let host = HostTensor::from_i8(data.to_vec(), shape.to_vec())?;
+        Self::from_host_on(&host, device_idx)
+    }
+
     /// Creates an `i16` tensor from row-major `data` and `shape`.
     pub fn from_i16(data: &[i16], shape: &[usize]) -> Self {
         match HostTensor::from_i16(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
             Err(e) => Self::from_error(e),
         }
+    }
+
+    /// Creates an `i16` tensor directly on `device_idx`.
+    pub fn from_i16_on(data: &[i16], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let host = HostTensor::from_i16(data.to_vec(), shape.to_vec())?;
+        Self::from_host_on(&host, device_idx)
     }
 
     /// Creates an `i32` tensor from row-major `data` and `shape`.
@@ -334,12 +408,24 @@ impl Tensor {
         }
     }
 
+    /// Creates an `i32` tensor directly on `device_idx`.
+    pub fn from_i32_on(data: &[i32], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let host = HostTensor::from_i32(data.to_vec(), shape.to_vec())?;
+        Self::from_host_on(&host, device_idx)
+    }
+
     /// Creates an `i64` tensor from row-major `data` and `shape`.
     pub fn from_i64(data: &[i64], shape: &[usize]) -> Self {
         match HostTensor::from_i64(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
             Err(e) => Self::from_error(e),
         }
+    }
+
+    /// Creates an `i64` tensor directly on `device_idx`.
+    pub fn from_i64_on(data: &[i64], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let host = HostTensor::from_i64(data.to_vec(), shape.to_vec())?;
+        Self::from_host_on(&host, device_idx)
     }
 
     /// Creates a `u8` tensor from row-major `data` and `shape`.
@@ -350,6 +436,12 @@ impl Tensor {
         }
     }
 
+    /// Creates a `u8` tensor directly on `device_idx`.
+    pub fn from_u8_on(data: &[u8], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let host = HostTensor::from_u8(data.to_vec(), shape.to_vec())?;
+        Self::from_host_on(&host, device_idx)
+    }
+
     /// Creates a `u32` tensor from row-major `data` and `shape`.
     pub fn from_u32(data: &[u32], shape: &[usize]) -> Self {
         match HostTensor::from_u32(data.to_vec(), shape.to_vec()) {
@@ -358,12 +450,24 @@ impl Tensor {
         }
     }
 
+    /// Creates a `u32` tensor directly on `device_idx`.
+    pub fn from_u32_on(data: &[u32], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let host = HostTensor::from_u32(data.to_vec(), shape.to_vec())?;
+        Self::from_host_on(&host, device_idx)
+    }
+
     /// Creates a boolean (`I1`) tensor from row-major `data` and `shape`.
     pub fn from_bool(data: &[bool], shape: &[usize]) -> Self {
         match HostTensor::from_bool(data.to_vec(), shape.to_vec()) {
             Ok(host) => Self::from_host(&host),
             Err(e) => Self::from_error(e),
         }
+    }
+
+    /// Creates a boolean (`I1`) tensor directly on `device_idx`.
+    pub fn from_bool_on(data: &[bool], shape: &[usize], device_idx: usize) -> Result<Self> {
+        let host = HostTensor::from_bool(data.to_vec(), shape.to_vec())?;
+        Self::from_host_on(&host, device_idx)
     }
 
     /// Creates a 0D `f32` scalar tensor from `value`.

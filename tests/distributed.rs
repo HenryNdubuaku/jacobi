@@ -354,3 +354,70 @@ fn test_spmd_mesh_shard_map_fsdp_and_aot_compile_for() {
         );
     }
 }
+
+#[test]
+fn sharded_handle_with_pmap_and_shard_map() {
+    use_backend(Backend::Cpu).expect("CPU backend");
+    let n = num_devices().expect("num_devices");
+
+    let w0 = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[4]);
+    let w_sharded = Sharded::replicate(&w0).expect("Sharded::replicate");
+    assert_eq!(w_sharded.len(), n);
+    assert!(!w_sharded.is_empty());
+
+    let x_sharded = Sharded::from_fn(n, |d| {
+        let base = (d as f32 + 1.0) * 10.0;
+        Tensor::from_f32_on(&[base, base + 1.0, base + 2.0, base + 3.0], &[4], d)
+    })
+    .expect("Sharded::from_fn");
+
+    let step_pmap = pmap(|(w, x): (Tensor, Tensor)| {
+        let next_w = &w + &x;
+        let loss = pmean(&next_w.mean());
+        (next_w, loss)
+    });
+    let (next_w, losses) = step_pmap
+        .call_sharded(w_sharded.clone().zip(x_sharded.clone()).expect("zip"))
+        .expect("pmap call_sharded")
+        .unzip();
+    assert_eq!(next_w.len(), n);
+    assert_eq!(losses.len(), n);
+    let w_unrep = next_w.unreplicate().expect("unreplicate");
+    assert_eq!(w_unrep.to_vec_f32().unwrap(), vec![11.0, 13.0, 15.0, 17.0]);
+
+    let mesh = Mesh::data_parallel("data").expect("mesh");
+    let step_smap = shard_map(
+        mesh,
+        vec![
+            PartitionSpec::replicated(),
+            PartitionSpec::by_axis("data"),
+            PartitionSpec::replicated(),
+        ],
+        vec![
+            PartitionSpec::replicated(),
+            PartitionSpec::by_axis("data"),
+            PartitionSpec::replicated(),
+        ],
+        |(w, x, scale): (Tensor, Tensor, Tensor)| {
+            let scaled = &x * &scale;
+            let avg = pmean_axis(&(&w + &scaled), "data");
+            (avg, scaled, scale)
+        },
+    );
+    let scales = Sharded::replicate(&Tensor::scalar(2.0)).expect("scales");
+    let (avg_out, scaled_out, scale_out) = step_smap
+        .call_sharded_handle(w_sharded.zip3(x_sharded, scales).expect("zip3"))
+        .expect("call_sharded_handle")
+        .unzip3();
+    assert_eq!(avg_out.len(), n);
+    assert_eq!(scaled_out.len(), n);
+    assert_eq!(scale_out.len(), n);
+    let mean_base = (1..=n).map(|d| (d as f32) * 10.0).sum::<f32>() / (n as f32);
+    let expected: Vec<f32> = (0..4)
+        .map(|i| (i as f32 + 1.0) + 2.0 * (mean_base + i as f32))
+        .collect();
+    let got = avg_out.first().to_vec_f32().unwrap();
+    for (a, b) in got.iter().zip(&expected) {
+        assert!((a - b).abs() < 1e-4, "mismatch: {got:?} vs {expected:?}");
+    }
+}

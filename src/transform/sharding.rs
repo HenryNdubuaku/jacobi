@@ -1165,4 +1165,230 @@ where
     pub fn mlir(&self, global_example: &I) -> Result<String> {
         self.compile_for(global_example)
     }
+
+    /// Executes the compiled `shard_map` program on a typed [`Sharded`] handle of per-device inputs.
+    pub fn call_sharded_handle(&self, inputs: Sharded<I>) -> Result<Sharded<O>> {
+        let out = self.call_sharded(inputs.into_shards())?;
+        Sharded::from_shards(out)
+    }
+}
+
+/// A typed handle to a module `M` distributed as one shard per local device.
+///
+/// Wraps per-device shards with helpers for replication, direct per-device construction,
+/// mapping, and zipping/unzipping across [`ShardMapFn::call_sharded_handle`] and
+/// [`crate::transform::PmapFn::call_sharded`].
+#[derive(Debug, Clone)]
+pub struct Sharded<M> {
+    shards: Vec<M>,
+}
+
+impl<M> Sharded<M> {
+    /// Wraps a non-empty list of per-device shards into a [`Sharded`] handle.
+    pub fn from_shards(shards: Vec<M>) -> Result<Self> {
+        if shards.is_empty() {
+            return Err(Error::msg(
+                "Sharded::from_shards requires at least one device shard",
+            ));
+        }
+        Ok(Self { shards })
+    }
+
+    /// Builds `num_devices` per-device shards by calling `f(device_idx)` for `0..num_devices`.
+    pub fn from_fn(num_devices: usize, mut f: impl FnMut(usize) -> Result<M>) -> Result<Self> {
+        if num_devices == 0 {
+            return Err(Error::msg("Sharded::from_fn requires num_devices >= 1"));
+        }
+        let mut shards = Vec::with_capacity(num_devices);
+        for d in 0..num_devices {
+            shards.push(f(d)?);
+        }
+        Ok(Self { shards })
+    }
+
+    /// Replicates `value` across all local addressable devices on its engine.
+    pub fn replicate(value: &M) -> Result<Self>
+    where
+        M: Module,
+    {
+        Ok(Self {
+            shards: super::parallel::replicate(value)?,
+        })
+    }
+
+    /// Replicates `value` across `n` local devices `0..n`.
+    pub fn replicate_n(value: &M, n: usize) -> Result<Self>
+    where
+        M: Module,
+    {
+        Ok(Self {
+            shards: super::parallel::replicate_n(value, n)?,
+        })
+    }
+
+    /// Returns the number of local device shards.
+    pub fn len(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Returns `true` if the handle contains zero shards (never true for valid handles).
+    pub fn is_empty(&self) -> bool {
+        self.shards.is_empty()
+    }
+
+    /// Borrows all per-device shards as a slice.
+    pub fn shards(&self) -> &[M] {
+        &self.shards
+    }
+
+    /// Borrows all per-device shards as a mutable slice.
+    pub fn shards_mut(&mut self) -> &mut [M] {
+        &mut self.shards
+    }
+
+    /// Consumes the handle and returns the underlying per-device shard vector.
+    pub fn into_shards(self) -> Vec<M> {
+        self.shards
+    }
+
+    /// Borrows the shard at `device_idx`, if present.
+    pub fn get(&self, device_idx: usize) -> Option<&M> {
+        self.shards.get(device_idx)
+    }
+
+    /// Borrows shard `0`.
+    pub fn first(&self) -> &M {
+        &self.shards[0]
+    }
+
+    /// Consumes the handle and returns shard `0`.
+    pub fn into_first(self) -> M {
+        self.shards
+            .into_iter()
+            .next()
+            .expect("Sharded is non-empty")
+    }
+
+    /// Returns shard `0` placed on device `0`.
+    pub fn unreplicate(&self) -> Result<M>
+    where
+        M: Module,
+    {
+        super::parallel::unreplicate(&self.shards)
+    }
+
+    /// Applies `f` by reference to every per-device shard.
+    pub fn map<N>(&self, f: impl FnMut(&M) -> N) -> Sharded<N> {
+        Sharded {
+            shards: self.shards.iter().map(f).collect(),
+        }
+    }
+
+    /// Applies a fallible `f` by reference to every per-device shard.
+    pub fn try_map<N>(&self, mut f: impl FnMut(&M) -> Result<N>) -> Result<Sharded<N>> {
+        let mut shards = Vec::with_capacity(self.shards.len());
+        for s in &self.shards {
+            shards.push(f(s)?);
+        }
+        Ok(Sharded { shards })
+    }
+
+    /// Consumes each shard and transforms it with `f`.
+    pub fn into_map<N>(self, f: impl FnMut(M) -> N) -> Sharded<N> {
+        Sharded {
+            shards: self.shards.into_iter().map(f).collect(),
+        }
+    }
+
+    /// Consumes each shard and transforms it with fallible `f`.
+    pub fn try_into_map<N>(self, mut f: impl FnMut(M) -> Result<N>) -> Result<Sharded<N>> {
+        let mut shards = Vec::with_capacity(self.shards.len());
+        for s in self.shards {
+            shards.push(f(s)?);
+        }
+        Ok(Sharded { shards })
+    }
+
+    /// Zips two [`Sharded`] handles with identical shard counts into per-device pairs.
+    pub fn zip<N>(self, other: Sharded<N>) -> Result<Sharded<(M, N)>> {
+        if self.shards.len() != other.shards.len() {
+            return Err(Error::msg(format!(
+                "Sharded::zip shard count mismatch: {} vs {}",
+                self.shards.len(),
+                other.shards.len()
+            )));
+        }
+        Ok(Sharded {
+            shards: self.shards.into_iter().zip(other.shards).collect(),
+        })
+    }
+
+    /// Zips three [`Sharded`] handles with identical shard counts into per-device triples.
+    pub fn zip3<B, C>(self, b: Sharded<B>, c: Sharded<C>) -> Result<Sharded<(M, B, C)>> {
+        if self.shards.len() != b.shards.len() || self.shards.len() != c.shards.len() {
+            return Err(Error::msg(format!(
+                "Sharded::zip3 shard count mismatch: {} vs {} vs {}",
+                self.shards.len(),
+                b.shards.len(),
+                c.shards.len()
+            )));
+        }
+        Ok(Sharded {
+            shards: self
+                .shards
+                .into_iter()
+                .zip(b.shards)
+                .zip(c.shards)
+                .map(|((a, b), c)| (a, b, c))
+                .collect(),
+        })
+    }
+}
+
+impl<A, B> Sharded<(A, B)> {
+    /// Splits a handle of per-device pairs into two [`Sharded`] handles.
+    pub fn unzip(self) -> (Sharded<A>, Sharded<B>) {
+        let (a, b): (Vec<A>, Vec<B>) = self.shards.into_iter().unzip();
+        (Sharded { shards: a }, Sharded { shards: b })
+    }
+}
+
+impl<A, B, C> Sharded<(A, B, C)> {
+    /// Splits a handle of per-device triples into three [`Sharded`] handles.
+    pub fn unzip3(self) -> (Sharded<A>, Sharded<B>, Sharded<C>) {
+        let n = self.shards.len();
+        let (mut a, mut b, mut c) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for (x, y, z) in self.shards {
+            a.push(x);
+            b.push(y);
+            c.push(z);
+        }
+        (
+            Sharded { shards: a },
+            Sharded { shards: b },
+            Sharded { shards: c },
+        )
+    }
+}
+
+impl<M> IntoIterator for Sharded<M> {
+    type Item = M;
+    type IntoIter = std::vec::IntoIter<M>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.shards.into_iter()
+    }
+}
+
+impl<'a, M> IntoIterator for &'a Sharded<M> {
+    type Item = &'a M;
+    type IntoIter = std::slice::Iter<'a, M>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.shards.iter()
+    }
 }

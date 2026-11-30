@@ -935,3 +935,66 @@ fn cond_custom_vjp_remat_inside_checkpointed_for_loop() -> Result<()> {
     assert_close(&dw_loop.to_vec_f32()?, &dw_ref.to_vec_f32()?, 1e-4);
     Ok(())
 }
+
+#[test]
+fn take_axis_and_map_chunks_grad() -> Result<()> {
+    init_cpu();
+    manual_seed(77);
+
+    let x = Tensor::randn(&[2, 3, 4]);
+    let idx = Tensor::from_i32(&[2, 0, 2], &[3]);
+    let weights = Tensor::from_f32(&[1.0, 2.0, 3.0], &[1, 3, 1]);
+    let g = grad(
+        |t: Tensor| {
+            let gathered = t.take_axis(&idx, 1);
+            (&gathered * &weights).sum()
+        },
+        &x,
+    );
+    assert_eq!(g.shape(), vec![2, 3, 4]);
+    let expected_row = [2.0f32, 0.0, 4.0];
+    let gv = g.to_vec_f32()?;
+    for b in 0..2 {
+        for r in 0..3 {
+            for c in 0..4 {
+                approx_eq(gv[(b * 3 + r) * 4 + c], expected_row[r], 1e-5);
+            }
+        }
+    }
+
+    for (n, chunk_size) in [(8usize, 2usize), (7usize, 3usize), (4usize, 8usize)] {
+        let a = Tensor::randn(&[n, 5]);
+        let b = Tensor::randn(&[n, 5]);
+        let w = Tensor::randn(&[5, 4]) * 0.3;
+
+        let step_ref = jit(|(xa, xb, pw): (Tensor, Tensor, Tensor)| {
+            value_and_grad(
+                |(ia, ib, w_in): (Tensor, Tensor, Tensor)| {
+                    let h = (&ia + &ib).matmul(&w_in).tanh();
+                    (&h * &h).sum()
+                },
+                &(xa, xb, pw),
+            )
+        });
+        let step_chunked = jit(move |(xa, xb, pw): (Tensor, Tensor, Tensor)| {
+            value_and_grad(
+                |(ia, ib, w_in): (Tensor, Tensor, Tensor)| {
+                    let (h1, h2) = map_chunks(chunk_size, &(ia, ib), |(ca, cb)| {
+                        let h = (&ca + &cb).matmul(&w_in).tanh();
+                        (h.clone(), &h * 0.5)
+                    });
+                    (&h1 * &h1 + &h2 * 0.0).sum()
+                },
+                &(xa, xb, pw),
+            )
+        });
+
+        let (l_ref, (ga_ref, gb_ref, gw_ref)) = step_ref.call((a.clone(), b.clone(), w.clone()))?;
+        let (l_chk, (ga_chk, gb_chk, gw_chk)) = step_chunked.call((a, b, w))?;
+        approx_eq(l_chk.item()?, l_ref.item()?, 1e-4);
+        assert_close(&ga_chk.to_vec_f32()?, &ga_ref.to_vec_f32()?, 1e-4);
+        assert_close(&gb_chk.to_vec_f32()?, &gb_ref.to_vec_f32()?, 1e-4);
+        assert_close(&gw_chk.to_vec_f32()?, &gw_ref.to_vec_f32()?, 1e-4);
+    }
+    Ok(())
+}

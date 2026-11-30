@@ -1049,3 +1049,143 @@ fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn direct_device_upload_half_and_module_to_device() -> Result<()> {
+    init_cpu();
+    let host = HostTensor::from_f32(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2])?;
+    let t_host = Tensor::from_host_on(&host, 0)?;
+    assert_eq!(t_host.device_index()?, 0);
+    assert_close(&t_host.to_vec_f32()?, &[1.0, 2.0, 3.0, 4.0], 1e-6);
+
+    let t_f32 = Tensor::from_f32_on(&[5.0, 6.0], &[2], 0)?;
+    assert_close(&t_f32.to_vec_f32()?, &[5.0, 6.0], 1e-6);
+
+    // IEEE-754 binary16 bit patterns for [1.0, -2.5, 0.5, 4.0]
+    let f16_bits: [u16; 4] = [0x3c00, 0xc100, 0x3800, 0x4400];
+    let t_f16 = Tensor::from_f16(&f16_bits, &[2, 2])?;
+    assert_eq!(t_f16.dtype(), Dtype::F16);
+    assert_close(&t_f16.to_f32().to_vec_f32()?, &[1.0, -2.5, 0.5, 4.0], 1e-3);
+
+    let t_f16_on = Tensor::from_f16_on(&f16_bits, &[4], 0)?;
+    assert_eq!(t_f16_on.dtype(), Dtype::F16);
+    assert_eq!(t_f16_on.device_index()?, 0);
+    assert_close(
+        &t_f16_on.to_f32().to_vec_f32()?,
+        &[1.0, -2.5, 0.5, 4.0],
+        1e-3,
+    );
+
+    let bf16_bits: Vec<u16> = [1.5f32, -3.0, 0.25, 8.0]
+        .iter()
+        .map(|&v| (v.to_bits() >> 16) as u16)
+        .collect();
+    let t_bf16 = Tensor::from_bf16(&bf16_bits, &[2, 2])?;
+    assert_eq!(t_bf16.dtype(), Dtype::BF16);
+    assert_close(
+        &t_bf16.to_f32().to_vec_f32()?,
+        &[1.5, -3.0, 0.25, 8.0],
+        1e-2,
+    );
+
+    let t_bf16_on = Tensor::from_bf16_on(&bf16_bits, &[4], 0)?;
+    assert_eq!(t_bf16_on.dtype(), Dtype::BF16);
+    assert_close(
+        &t_bf16_on.to_f32().to_vec_f32()?,
+        &[1.5, -3.0, 0.25, 8.0],
+        1e-2,
+    );
+
+    let t_i16 = Tensor::from_i16_on(&[-10, 0, 42], &[3], 0)?;
+    assert_eq!(t_i16.dtype(), Dtype::I16);
+    assert_close(&t_i16.to_f32().to_vec_f32()?, &[-10.0, 0.0, 42.0], 1e-6);
+
+    let t_u8 = Tensor::from_u8_on(&[1, 128, 255], &[3], 0)?;
+    assert_eq!(t_u8.dtype(), Dtype::U8);
+    assert_close(&t_u8.to_f32().to_vec_f32()?, &[1.0, 128.0, 255.0], 1e-6);
+
+    let t_bool = Tensor::from_bool_on(&[true, false, true], &[3], 0)?;
+    assert_eq!(t_bool.dtype(), Dtype::I1);
+    assert_close(&t_bool.to_f32().to_vec_f32()?, &[1.0, 0.0, 1.0], 1e-6);
+
+    let pair = (
+        Tensor::from_f32(&[1.0, 2.0], &[2]),
+        Tensor::from_i32(&[3, 4], &[2]),
+    );
+    let moved = pair.to_device(0)?;
+    assert_eq!(moved.0.device_index()?, 0);
+    assert_eq!(moved.1.device_index()?, 0);
+    let moved_free = to_device(&pair, 0)?;
+    assert_close(&moved_free.0.to_vec_f32()?, &[1.0, 2.0], 1e-6);
+    Ok(())
+}
+
+#[test]
+fn take_axis_and_argsort_stable() -> Result<()> {
+    init_cpu();
+    let x = Tensor::arange(0.0, 24.0, 1.0).reshape(&[2, 3, 4]);
+
+    let idx1 = Tensor::from_i32(&[2, 0], &[2]);
+    let y1 = x.take_axis(&idx1, 1);
+    assert_eq!(y1.shape(), vec![2, 2, 4]);
+    assert_close(
+        &y1.to_vec_f32()?,
+        &[
+            8.0, 9.0, 10.0, 11.0, 0.0, 1.0, 2.0, 3.0, 20.0, 21.0, 22.0, 23.0, 12.0, 13.0, 14.0,
+            15.0,
+        ],
+        1e-6,
+    );
+
+    let idx2 = Tensor::from_i32(&[3, 1, 1, 0], &[2, 2]);
+    let y2 = x.take_axis(&idx2, 2);
+    assert_eq!(y2.shape(), vec![2, 3, 2, 2]);
+    let y2v = y2.to_vec_f32()?;
+    assert_close(&y2v[0..4], &[3.0, 1.0, 1.0, 0.0], 1e-6);
+    assert_close(&y2v[4..8], &[7.0, 5.0, 5.0, 4.0], 1e-6);
+
+    let idx_scalar = Tensor::scalar_i32(1);
+    let y_scalar = x.take_axis(&idx_scalar, 1);
+    assert_eq!(y_scalar.shape(), vec![2, 4]);
+    assert_close(
+        &y_scalar.to_vec_f32()?,
+        &[4.0, 5.0, 6.0, 7.0, 16.0, 17.0, 18.0, 19.0],
+        1e-6,
+    );
+
+    let keys = Tensor::from_f32(&[2.0, 1.0, 2.0, 1.0, 2.0, 0.0], &[6]);
+    let order = keys.argsort_stable();
+    assert_eq!(order.to_vec_i32()?, vec![5, 1, 3, 0, 2, 4]);
+
+    let mat = Tensor::from_f32(&[3.0, 1.0, 3.0, 1.0, 2.0, 2.0, 1.0, 2.0], &[2, 4]);
+    let order2d = mat.argsort_stable_axis(1);
+    assert_eq!(order2d.to_vec_i32()?, vec![1, 3, 0, 2, 2, 0, 1, 3]);
+    Ok(())
+}
+
+#[test]
+fn prefetcher_parallel_and_staged() {
+    let pf = Prefetcher::parallel(10, 34, 4, 8, |step| {
+        if step % 3 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        step * 10 + 1
+    });
+    let got: Vec<usize> = pf.collect();
+    let expected: Vec<usize> = (10..34).map(|s| s * 10 + 1).collect();
+    assert_eq!(got, expected);
+
+    let mut early = Prefetcher::parallel(0, 1000, 3, 4, |step| step);
+    assert_eq!(early.next(), Some(0));
+    assert_eq!(early.next(), Some(1));
+    drop(early);
+
+    let stage0: StageFactory<(usize, usize)> =
+        std::sync::Arc::new(|_worker| Box::new(move |step| (0usize, step)));
+    let stage1: StageFactory<(usize, usize)> =
+        std::sync::Arc::new(|_worker| Box::new(move |step| (1usize, step)));
+    let staged = Prefetcher::staged(vec![(0, stage0), (10, stage1)], 6, 15, 3, 6);
+    let staged_out: Vec<(usize, usize)> = staged.collect();
+    let expected_staged: Vec<(usize, usize)> = (6..15).map(|s| (usize::from(s >= 10), s)).collect();
+    assert_eq!(staged_out, expected_staged);
+}
