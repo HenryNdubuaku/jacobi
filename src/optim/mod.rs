@@ -53,24 +53,66 @@ impl crate::module::Module for Fp8UpdateMode {
 }
 
 /// Unbiased stochastic rounding of an `f32` tensor into `target_dtype` (FP8 or FP4).
+///
+/// Floors `|x|` onto the exact representable floating-point grid of `target_dtype` (across
+/// subnormals, normal binades, and power-of-two boundaries) and rounds up to the next grid point
+/// with probability equal to the fractional distance `(a - lo) / step`. Every exact grid point
+/// (including all powers of two, subnormals, and zero) maps to itself with probability `1`.
 pub fn stochastic_round(x_f32: &Tensor, target_dtype: Dtype) -> Tensor {
     if !target_dtype.is_fp8_or_fp4() {
         return x_f32.cast(target_dtype);
     }
     let lim = target_dtype.max_finite();
     let clamped = x_f32.clamp(-lim, lim);
-    let (mantissa_eps, min_normal, min_subnormal) = match target_dtype {
-        Dtype::F8E4M3FN => (0.125f64, 1.0 / 64.0, 1.0 / 512.0),
-        Dtype::F8E5M2 => (0.25f64, 1.0 / 16384.0, 1.0 / 65536.0),
-        Dtype::F4E2M1FN => (0.5f64, 1.0, 0.5),
+    let (mantissa_eps, min_normal, e_min, e_max) = match target_dtype {
+        Dtype::F8E4M3FN => (0.125f64, 1.0 / 64.0, -6.0f64, 8.0f64),
+        Dtype::F8E5M2 => (0.25f64, 1.0 / 16384.0, -14.0f64, 15.0f64),
+        Dtype::F4E2M1FN => (0.5f64, 1.0, 0.0f64, 2.0f64),
         _ => return clamped.cast(target_dtype),
     };
     let abs_x = clamped.abs();
-    let inv_ln2 = 1.0 / std::f64::consts::LN_2;
-    let binade = (abs_x.max_scalar(min_normal).log() * inv_ln2).floor();
-    let ulp = ((binade * std::f64::consts::LN_2).exp() * mantissa_eps).max_scalar(min_subnormal);
-    let noise = crate::rng::rand_uniform(&clamped.shape(), -0.5, 0.5) * ulp;
-    (clamped + noise).clamp(-lim, lim).cast(target_dtype)
+    let exp_floor = abs_x
+        .max_scalar(min_normal)
+        .log2()
+        .floor()
+        .clamp(e_min, e_max);
+    // Every 2^e for e in [e_min, e_max] is exact in `target_dtype`; round-tripping removes any
+    // 1-ULP inaccuracy from exp(e * ln(2)).
+    let mut pow2 = (exp_floor * std::f64::consts::LN_2)
+        .exp()
+        .cast(target_dtype)
+        .to_f32();
+    // Self-correct any log2 boundary rounding near powers of two so `pow2 <= abs_x < 2 * pow2`
+    // for all `abs_x >= min_normal`, and `pow2 == min_normal` for subnormals (whose grid step
+    // equals `min_normal * mantissa_eps`).
+    let pow2_up = &pow2 * 2.0;
+    pow2 = Tensor::where_select(
+        &abs_x
+            .ge(&pow2_up)
+            .logical_and(&pow2_up.le(&Tensor::scalar(lim))),
+        &pow2_up,
+        &pow2,
+    );
+    let pow2_dn = &pow2 * 0.5;
+    pow2 = Tensor::where_select(
+        &abs_x
+            .lt(&pow2)
+            .logical_and(&pow2.gt(&Tensor::scalar(min_normal))),
+        &pow2_dn,
+        &pow2,
+    );
+
+    let step = &pow2 * mantissa_eps;
+    let q = &abs_x / &step;
+    let q_floor = q.floor();
+    let frac = &q - &q_floor;
+    let lo = &q_floor * &step;
+    let hi = ((&q_floor + 1.0) * &step).clamp(0.0, lim);
+
+    let u = crate::rng::rand_uniform(&clamped.shape(), 0.0, 1.0);
+    let mag = Tensor::where_select(&u.lt(&frac), &hi, &lo);
+    let signed = Tensor::where_select(&clamped.lt(&Tensor::scalar(0.0)), &-&mag, &mag);
+    signed.clamp(-lim, lim).cast(target_dtype)
 }
 
 pub(crate) fn init_master_leaf(p: &Tensor, mode: Fp8UpdateMode) -> Option<Tensor> {

@@ -228,14 +228,6 @@ else
     echo "mlx not installed (pip install mlx); skipped"
 fi
 echo
-if [ "${BENCH_RUST_HARNESSES:-0}" = "1" ]; then
-    echo "== rust/burn =="
-    cargo run --release --quiet --manifest-path benchmarks/burn/Cargo.toml -- "$STEPS" | tee -a "$OUT" || echo "burn harness failed"
-    echo
-    echo "== rust/dfdx =="
-    cargo run --release --quiet --manifest-path benchmarks/dfdx/Cargo.toml -- "$STEPS" | tee -a "$OUT" || echo "dfdx harness failed"
-    echo
-fi
 
 spread=$(grep -o 'loss [0-9.]* -> [0-9.]*' "$OUT" | awk '
     { if (NR == 1 || $2 < bmin) bmin = $2; if (NR == 1 || $2 > bmax) bmax = $2;

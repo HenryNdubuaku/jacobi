@@ -1,8 +1,0 @@
-[package]
-name = "jacobi-bench-burn"
-version = "0.1.0"
-edition = "2021"
-publish = false
-
-[dependencies]
-burn = { version = "0.16", default-features = false, features = ["autodiff", "ndarray", "wgpu"] }

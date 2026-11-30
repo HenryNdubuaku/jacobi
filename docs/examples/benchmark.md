@@ -1,15 +1,14 @@
 # Hardware Benchmarks
 
-Full MLP benchmark source is in [`examples/benchmark.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/benchmark.rs) with the side-by-side runner in [`benchmark.sh`](https://github.com/HenryNdubuaku/jacobi/blob/main/benchmark.sh) and standalone Rust harnesses in [`benchmarks/burn`](https://github.com/HenryNdubuaku/jacobi/tree/main/benchmarks/burn) and [`benchmarks/dfdx`](https://github.com/HenryNdubuaku/jacobi/tree/main/benchmarks/dfdx). Run with `cargo run --release --example benchmark`.
+Full MLP benchmark source is in [`examples/benchmark.rs`](https://github.com/HenryNdubuaku/jacobi/blob/main/examples/benchmark.rs) with the side-by-side runner in [`benchmark.sh`](https://github.com/HenryNdubuaku/jacobi/blob/main/benchmark.sh). Run with `cargo run --release --example benchmark`.
 
 ## MLP Reference Benchmark
 
 All frameworks train the same `1-1024-1024-1` tanh network for 200 full-batch steps on 2,048 points of `sin(x)` in `f32`, reporting the median of 5 runs after 1 warm-up with identical initial weights and matching convergence (`0.3586 -> 0.0133` for full-rank SGD, `0.3586 -> 0.0098` for `efficient_grad`).
 
 - `./benchmark.sh` directly reproduces Jacobi, JAX, PyTorch (both eager and `torch.compile`), and MLX on the same machine with 4-decimal formatting for sub-second timings.
-- `BENCH_RUST_HARNESSES=1 ./benchmark.sh` also runs the standalone `benchmarks/burn` and `benchmarks/dfdx` harnesses with identical initial weights and verified matching convergence.
 - On Apple Silicon, Jacobi uses native AMX/SME2 CPU kernels and native Metal GPU shaders; on CUDA, ROCm, TPU, and x86/ARM CPUs, Jacobi compiles via XLA/PJRT.
-- `N/A` marks unsupported or unmeasured backends (`jax-metal` on JAX 0.12, `dfdx` on Metal, `mlx-cuda-13` on B300 `sm_103`).
+- `N/A` marks unsupported or unmeasured backends (`jax-metal` on JAX 0.12, `mlx-cuda-13` on B300 `sm_103`).
 
 | Framework | Nvidia B300 | Nvidia B300 CPU | Nvidia B200 | Nvidia B200 CPU | Apple M5 Max GPU | Apple M5 Max CPU |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -18,8 +17,6 @@ All frameworks train the same `1-1024-1024-1` tanh network for 200 full-batch st
 | **JAX 0.12.1 (jax.jit + fori_loop)** | 0.0147s | 3.31s | 0.0175s | 2.67s | N/A | 1.22s |
 | **PyTorch (eager)** | 0.0856s | 24.29s | 0.1042s | 2.73s | 0.31s | 2.23s |
 | **PyTorch (`torch.compile`)** | N/A | N/A | N/A | N/A | 0.31s | 2.30s |
-| **Burn 0.22.1** | 0.3168s | 46.68s | 0.3480s | 51.34s | 0.63s | 26.63s |
-| **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
 | **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
 
 At 2,000 steps on Nvidia B200 (`0.3586 -> 0.0006`), Jacobi runs in `0.1682s` and JAX runs in `0.1716s`.
@@ -72,9 +69,6 @@ cargo run --release --example benchmark
 
 # Side-by-side comparison against Python JAX, PyTorch (eager + torch.compile), and MLX
 ./benchmark.sh
-
-# Include standalone Burn and dfdx Rust harnesses
-BENCH_RUST_HARNESSES=1 ./benchmark.sh
 
 # Batched RL rollout on Gemma-4-E4B, Inkling-2-Mini, or DeepSeek-V4-Flash
 cargo run --release --example gemma4_e4b -- --fp8 --skip-fwd --rollout --batch 512 --prompt-len 128 --rollout-len 256 --window 512

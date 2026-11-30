@@ -34,8 +34,6 @@ Gradually testing all optimisation I stacked up over time and merging in, the gi
 | **JAX 0.12.1 (jax.jit + fori_loop)** | 0.0147s | 3.31s | 0.0175s | 2.67s | - | 1.22s |
 | **PyTorch (eager)** | 0.0856s | 24.29s | 0.1042s | 2.73s | 0.31s | 2.23s |
 | **PyTorch (`torch.compile`)** | - | - | - | - | 0.31s | 2.30s |
-| **Burn 0.22.1** | 0.3168s | 46.68s | 0.3480s | 51.34s | 0.63s | 26.63s |
-| **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | - | 19.25s |
 | **MLX 0.32.5** | - | - | - | - | 0.15s | 3.86s |
 
 ## Production Training

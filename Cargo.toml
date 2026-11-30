@@ -1,6 +1,5 @@
 [workspace]
 members = [".", "crates/jacobi-macros"]
-exclude = ["benchmarks/burn", "benchmarks/dfdx"]
 resolver = "2"
 
 [package]
@@ -15,7 +14,7 @@ documentation = "https://henryndubuaku.github.io/jacobi/"
 readme = "README.md"
 keywords = ["machine-learning", "deep-learning", "xla", "pjrt", "autodiff"]
 categories = ["science", "algorithms"]
-exclude = [".github/*", "assets/*", "benchmarks/*", "docs/*", "overrides/*", "notebooks/*", "mkdocs.yml", "benchmark.sh", "todo.md"]
+exclude = [".github/*", "assets/*", "docs/*", "overrides/*", "notebooks/*", "mkdocs.yml", "benchmark.sh", "todo.md"]
 
 [lib]
 name = "jacobi"

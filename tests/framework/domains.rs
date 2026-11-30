@@ -514,6 +514,105 @@ fn test_fp8_modes_across_optimizers_and_accounting() -> Result<()> {
 }
 
 #[test]
+fn test_stochastic_round_unbiased_at_powers_of_two_and_grid_points() -> Result<()> {
+    init_cpu();
+    manual_seed(2026);
+
+    // Exact grid points (including powers of two, subnormals, zero, and max_finite) must NEVER drift.
+    let e4m3_exact = [
+        0.0f32,
+        1.0 / 512.0,
+        1.0 / 64.0,
+        0.25,
+        0.5,
+        1.0,
+        -1.0,
+        1.5,
+        2.0,
+        -2.0,
+        4.0,
+        16.0,
+        256.0,
+        448.0,
+        -448.0,
+    ];
+    for &val in &e4m3_exact {
+        let xs = Tensor::full(&[4096], val as f64, Dtype::F32);
+        let ys = stochastic_round(&xs, Dtype::F8E4M3FN)
+            .to_f32()
+            .to_vec_f32()?;
+        assert!(
+            ys.iter().all(|&y| y == val),
+            "exact F8E4M3FN grid point {val} drifted under stochastic_round (min={}, max={})",
+            ys.iter().copied().fold(f32::INFINITY, f32::min),
+            ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        );
+    }
+
+    for &(dt, vals) in &[
+        (
+            Dtype::F8E5M2,
+            &[
+                0.0f32,
+                1.0 / 65536.0,
+                1.0 / 16384.0,
+                1.0,
+                -1.0,
+                2.0,
+                32768.0,
+                57344.0,
+            ][..],
+        ),
+        (
+            Dtype::F4E2M1FN,
+            &[0.0f32, 0.5, -0.5, 1.0, -1.0, 1.5, 2.0, 4.0, 6.0, -6.0][..],
+        ),
+    ] {
+        for &val in vals {
+            let xs = Tensor::full(&[2048], val as f64, Dtype::F32);
+            let ys = stochastic_round(&xs, dt).to_f32().to_vec_f32()?;
+            assert!(
+                ys.iter().all(|&y| y == val),
+                "exact {:?} grid point {val} drifted under stochastic_round",
+                dt
+            );
+        }
+    }
+
+    // Off-grid values right below/above powers of two and in subnormals must be unbiased and
+    // bracketed strictly by their two adjacent grid points [lo, hi].
+    let cases: &[(Dtype, f32, f32, f32, f32)] = &[
+        (Dtype::F8E4M3FN, 0.96875, 0.9375, 1.0, 2e-3),
+        (Dtype::F8E4M3FN, 0.99, 0.9375, 1.0, 2e-3),
+        (Dtype::F8E4M3FN, -0.99, -1.0, -0.9375, 2e-3),
+        (Dtype::F8E4M3FN, 1.03125, 1.0, 1.125, 2e-3),
+        (Dtype::F8E4M3FN, 1.01, 1.0, 1.125, 2e-3),
+        (Dtype::F8E4M3FN, 0.0005, 0.0, 1.0 / 512.0, 2e-4),
+        (Dtype::F8E5M2, 0.9, 0.875, 1.0, 3e-3),
+        (Dtype::F8E5M2, 1.1, 1.0, 1.25, 3e-3),
+        (Dtype::F4E2M1FN, 0.75, 0.5, 1.0, 5e-3),
+        (Dtype::F4E2M1FN, 1.25, 1.0, 1.5, 5e-3),
+    ];
+    for &(dt, target, lo, hi, tol) in cases {
+        let n = 65_536usize;
+        let xs = Tensor::full(&[n], target as f64, Dtype::F32);
+        let ys = stochastic_round(&xs, dt).to_f32().to_vec_f32()?;
+        assert!(
+            ys.iter().all(|&y| y == lo || y == hi),
+            "{:?} target={target} produced out-of-bracket value outside [{lo}, {hi}]",
+            dt
+        );
+        let mean: f64 = ys.iter().map(|&y| y as f64).sum::<f64>() / n as f64;
+        assert!(
+            (mean - target as f64).abs() < tol as f64,
+            "{:?} target={target} mean={mean} biased beyond tol={tol}",
+            dt
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn test_sage_attention_and_sliding_window_rollout_cache() -> Result<()> {
     init_cpu();
     manual_seed(109);
