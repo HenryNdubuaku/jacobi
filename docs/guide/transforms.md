@@ -104,7 +104,7 @@ let per_example_grads = vmap(
 );
 ```
 
-## Compiled Loops (`for_loop`, `scan`, and `while_loop`)
+## Compiled Loops and Chunked Execution (`for_loop`, `scan`, `map_chunks`, and `while_loop`)
 
 `for_loop` compiles a fixed-count loop into a single `stablehlo.while` op on device, avoiding host round-trips between steps.
 
@@ -125,6 +125,12 @@ let (final_h, ys) = scan(&xs, h0, |h, x_t| {
     let next = (h.matmul(&wh) + x_t).tanh();
     (next.clone(), next)
 });
+```
+
+To cap peak activation memory across a large batch or sequence axis without rewriting your model, use `map_chunks(chunk_size, &inputs, |chunk| ...)`. It slices axis 0 into chunks of at most `chunk_size`, wraps each chunk in `checkpoint` during `grad`, and concatenates outputs along axis 0.
+
+```rust
+let embeddings = map_chunks(16, &images, |chunk| encoder.forward(&chunk));
 ```
 
 For condition-driven loops, use `while_loop(init, |state| cond, |state| body)`.

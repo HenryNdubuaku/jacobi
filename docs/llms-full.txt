@@ -21,7 +21,7 @@ Key rules to avoid PyTorch, Burn, or Candle hallucinations:
 2. Never write `loss.backward()` or `opt.zero_grad()`. Use `let (loss, grads) = value_and_grad(|p| p.loss(&x, &y), &model); opt.step(&mut model, &grads);`.
 3. `jit` takes a single argument implementing `Module` (group multiple items into a tuple `(model, opt)`) and executes via `.call(...)` or `.call_async(...)?.wait()?`.
 4. Tensor operations never panic mid-expression. Errors propagate lazily and surface as `Result` on `.item()?`, `.to_vec_f32()?`, `.to_host()?`, `.check()?`, or `jit.call(...)?`.
-5. Slicing uses `t.slice_axis(axis, start, end)` (never `.slice(...)`), `t.index(-1)`, `t.dynamic_slice(&start, size)`, `t.dynamic_update_slice_axis(&upd, axis, &start)`, `t.take(&ids)`, `t.gather(axis, &idx)`, and `t.scatter_add(axis, &idx, &upd)`.
+5. Slicing uses `t.slice_axis(axis, start, end)` (never `.slice(...)`), `t.index(-1)`, `t.dynamic_slice(&start, size)`, `t.dynamic_update_slice_axis(&upd, axis, &start)`, `t.take(&ids)`, `t.take_axis(&ids, axis)`, `t.gather(axis, &idx)`, and `t.scatter_add(axis, &idx, &upd)`. Direct-to-device uploads use `Tensor::from_host_on`, `Tensor::from_*_on(..., dev)`, and `Module::to_device(dev)`.
 6. Convolutions (`Conv1d`, `Conv2d`, `Conv3d`) use channels-last layout (`[B, L, C]`, `[B, H, W, C]`, `[B, D, H, W, C]`).
 7. RNG is implicit on device (`manual_seed(42)`, `Tensor::randn`, `Tensor::randperm`, `nn::dropout`, `logits.sample()`).
 
@@ -150,7 +150,8 @@ fn run_distributed_moe() -> Result<()> {
 - Forward-mode and higher-order autodiff: `jvp(f, &primals, &tangents)`, `jacfwd(f, &x)`, `hvp(f, &primals, &tangents)`, `hessian(f, &x)`.
 - Checkpointing and custom VJP: `checkpoint(f, &x)` (alias `remat(f, &x)`), `custom_vjp(&x, fwd, bwd)`.
 - Vectorization: `vmap(f, &inputs)` maps across axis 0 and composes with `grad` and `jit`.
-- Compiled control flow: `for_loop(steps, init, body)`, `scan(&xs, init, step)`, `while_loop(init, cond, body)`, `cond(&pred, &operand, on_true, on_false)`, `switch(&index, &operand, &[...])`.
+- Compiled control flow and chunking: `for_loop(steps, init, body)`, `scan(&xs, init, step)`, `map_chunks(chunk_size, &inputs, |chunk| ...)` (rematerializes each chunk with `checkpoint` during `grad`), `while_loop(init, cond, body)`, `cond(&pred, &operand, on_true, on_false)`, `switch(&index, &operand, &[...])`.
+- Multi-device handles and ordered prefetching: `Sharded<M>` (`replicate`, `from_fn`, `zip`, `zip3`, `unzip`, `unzip3`) with `PmapFn::call_sharded` / `ShardMapFn::call_sharded_handle`, and `Prefetcher::parallel` / `Prefetcher::staged` for multi-worker ordered host pipelines.
 
 ---
 

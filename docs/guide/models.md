@@ -24,6 +24,7 @@ Every `#[module]` gains helper methods out of the box.
 - `model.export(&sample_x, |m, x| m.forward(&x), "model.mlir")?` exports standalone StableHLO MLIR with weights baked in.
 - `model.export_onnx(&sample_x, |m, x| m.forward(&x), "model.onnx")?` exports a standalone ONNX model (IR v9, Opset 18) with named weights.
 - `model.to_bf16()`, `model.to_f16()`, `model.to_f32()`, and `model.to_dtype(dtype)` cast all floating-point parameters.
+- `model.to_device(idx)?` (or `to_device(&model, idx)?`) moves every tensor leaf of a module to target `device_idx`.
 - `ravel_module(&model)` packs all leaves into a single flat 1D `Tensor` alongside an `Unravel<M>` handle for L-BFGS, Hessian analysis, or evolutionary algorithms.
 
 ## Sequential Pipelines (`Sequential` and `Layer`)
@@ -131,9 +132,9 @@ opt.step(&mut model, &eff_grads);
 
 Gradient utilities include `optim::clip_grad_norm`, `optim::clip_grad_value`, and `optim::global_norm`. Built-in schedules are `optim::linear_warmup`, `optim::step_decay`, `optim::one_cycle`, `optim::cosine_decay`, `optim::warmup_cosine`, and `optim::wsd_schedule`.
 
-## Data Loading (`Dataset` and `DataLoader`)
+## Data Loading (`Dataset`, `DataLoader`, and `Prefetcher`)
 
-Implement `Dataset` (`len` and `get`) and pass it to `DataLoader` for deterministic per-epoch shuffling, batching, custom collation, and background prefetching over `Prefetcher`.
+Implement `Dataset` (`len` and `get`) and pass it to `DataLoader` for deterministic per-epoch shuffling, batching, custom collation, and background prefetching over `Prefetcher`. For multi-worker CPU preprocessing pipelines that require strict step ordering, use `Prefetcher::parallel(start_step, end_step, num_workers, depth, make_batch)` or `Prefetcher::staged(stages, begin, end, num_workers, depth)` for multi-stage curriculum schedules.
 
 ```rust
 use std::sync::Arc;

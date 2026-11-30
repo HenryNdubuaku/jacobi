@@ -12,7 +12,7 @@ Jacobi scales from a single workstation to multi-node GPU and TPU clusters direc
 
 ## Device Discovery and Local Simulation
 
-Query local and cluster-wide PJRT devices with `devices()`, `num_devices()`, `num_global_devices()`, `num_processes()`, and `process_index()`. Move or inspect concrete tensors with `Tensor::to_device(idx)` and `Tensor::device_index()`.
+Query local and cluster-wide PJRT devices with `devices()`, `num_devices()`, `num_global_devices()`, `num_processes()`, and `process_index()`. Upload directly to a specific device with `Tensor::from_host_on`, `Tensor::from_f32_on` (and typed `from_*_on` variants), or move existing tensors and modules with `Tensor::to_device(idx)`, `Module::to_device(idx)`, and `Tensor::device_index()`.
 
 ```rust
 use jacobi::prelude::*;
@@ -109,6 +109,25 @@ fn main() -> Result<()> {
 
 Use `replicate_n(&model, n)` and `shard_batch_n(&batch, n)` with `pmap_on` when targeting a subset of devices, and `gather_shards(&outputs)` to concatenate per-device outputs back into one host-accessible tensor.
 
+### Typed Per-Device Handles (`Sharded<M>`)
+
+To avoid manually zipping and unzipping raw `Vec<M>` device lists, wrap per-device states and batches in `Sharded<M>` and invoke `PmapFn::call_sharded` or `ShardMapFn::call_sharded_handle`. Pair `Sharded::from_fn` with `Tensor::from_f32_on` / `Tensor::from_host_on` to upload each device's microbatch directly to its target accelerator.
+
+```rust
+let mut models = Sharded::replicate(&model)?;
+let mut opts = Sharded::replicate(&opt)?;
+let batches = Sharded::from_fn(num_devices()?, |dev| {
+    let x = Tensor::from_f32_on(&host_x[dev], &[micro_bs, dim], dev)?;
+    let y = Tensor::from_f32_on(&host_y[dev], &[micro_bs, dim], dev)?;
+    Ok((x, y))
+})?;
+
+let (next_models, next_opts, losses) = train_step
+    .call_sharded(models.zip3(opts, batches)?)?
+    .unzip3();
+let loss = losses.first().item()?;
+```
+
 ## SPMD Sharding (`Mesh`, `PartitionSpec`, `shard_map`)
 
 Define multi-dimensional device grids with `Mesh`, describe axis layouts with `PartitionSpec` and `NamedSharding`, and run explicit local-shard SPMD programs with `shard_map`. Named-axis collectives (`psum_axis`, `pmean_axis`, `pmax_axis`, `pmin_axis`, `all_gather_axis`, `all_to_all_axis`, and `axis_index`) operate along any named mesh axis for tensor parallelism, FSDP, and expert parallelism.
@@ -134,7 +153,7 @@ let y_global = tp_dp.call((x_global, w_global))?;
 ```
 
 - Use `.call(global_input)` to auto-shard global inputs according to the input `PartitionSpec` and gather outputs back.
-- Use `.call_sharded(per_device_inputs)` in training loops so model shards, optimizer states, and data batches stay resident on each device with zero host round-trips.
+- Use `.call_sharded(per_device_inputs)` or `.call_sharded_handle(Sharded<I>)` in training loops so model shards, optimizer states, and data batches stay resident on each device with zero host round-trips.
 - Annotate intermediate tensors with `with_sharding_constraint(&t, &NamedSharding::new(mesh, spec))` to emit `stablehlo.custom_call @Sharding` hints for XLA GSPMD.
 
 ## Multi-Node Training and Hybrid DP x EP
