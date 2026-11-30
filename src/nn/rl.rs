@@ -9,6 +9,84 @@ use crate::ir::graph::Dtype;
 use crate::tensor::Tensor;
 use crate::transform::{for_loop, scan};
 
+/// Default GRPO / batched rollout group size (`16` completions per prompt).
+pub const DEFAULT_ROLLOUT_GROUP_SIZE: usize = 16;
+
+/// Default sliding-window size (`512` tokens) for ring-buffer KV caches and rollout attention.
+pub const DEFAULT_SLIDING_WINDOW: usize = 512;
+
+/// Default KV-cache storage dtype (`Dtype::F8E4M3FN`, FP8 E4M3FN) on FP8-capable backends.
+pub const DEFAULT_KV_CACHE_DTYPE: Dtype = Dtype::F8E4M3FN;
+
+/// Returns the default KV-cache storage dtype for the active backend:
+/// `Dtype::F8E4M3FN` (FP8) on CUDA, TPU, ROCm, and CPU, falling back to `Dtype::F16` on
+/// Apple Metal where MPS does not natively support `f8E4M3FN`.
+pub fn default_kv_cache_dtype() -> Dtype {
+    let is_metal = crate::runtime::default_engine()
+        .ok()
+        .map(|e| e.backend_name() == "metal")
+        .unwrap_or(false);
+    if is_metal {
+        Dtype::F16
+    } else {
+        DEFAULT_KV_CACHE_DTYPE
+    }
+}
+
+/// Default configuration for batched RL rollouts and cached decoding.
+///
+/// Defaults to `group_size = 16`, SageAttention enabled (`JACOBI_SAGE_ATTN != 0`),
+/// FP8 (`F8E4M3FN`) KV-cache storage (with `F16` fallback on Metal), and a `512`-token
+/// sliding window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RolloutConfig {
+    /// Number of completions sampled per prompt (default `16`).
+    pub group_size: usize,
+    /// Optional sliding attention window length (default `Some(512)`).
+    pub sliding_window: Option<usize>,
+    /// Storage dtype for KV cache tensors (default `Dtype::F8E4M3FN`, `F16` on Metal).
+    pub kv_dtype: Dtype,
+    /// Whether to use SageAttention for KV-cache attention (default `true`).
+    pub use_sage_attention: bool,
+}
+
+impl Default for RolloutConfig {
+    fn default() -> Self {
+        Self {
+            group_size: DEFAULT_ROLLOUT_GROUP_SIZE,
+            sliding_window: Some(DEFAULT_SLIDING_WINDOW),
+            kv_dtype: default_kv_cache_dtype(),
+            use_sage_attention: super::flash_attention::sage_attention_default_enabled(),
+        }
+    }
+}
+
+impl RolloutConfig {
+    /// Override the completions-per-prompt group size.
+    pub fn group_size(mut self, group_size: usize) -> Self {
+        self.group_size = group_size.max(1);
+        self
+    }
+
+    /// Override the sliding attention window (`None` disables sliding window).
+    pub fn sliding_window(mut self, window: Option<usize>) -> Self {
+        self.sliding_window = window;
+        self
+    }
+
+    /// Override the KV-cache storage dtype.
+    pub fn kv_dtype(mut self, dtype: Dtype) -> Self {
+        self.kv_dtype = dtype;
+        self
+    }
+
+    /// Override whether SageAttention is used during cached decode.
+    pub fn sage_attention(mut self, enabled: bool) -> Self {
+        self.use_sage_attention = enabled;
+        self
+    }
+}
+
 /// Stacked static-shape multi-layer KV cache for JIT-compiled batched RL rollouts.
 ///
 /// Stores keys and values with shape `[num_layers, batch, num_kv_heads, max_seq_len, head_dim]`
@@ -26,6 +104,108 @@ pub struct RolloutKvCache {
 }
 
 impl RolloutKvCache {
+    /// Allocate a rollout KV cache with Jacobi's defaults: FP8 (`F8E4M3FN`, or `F16` on Metal)
+    /// storage and a `512`-token sliding-window ring buffer ([`default_kv_cache_dtype`],
+    /// [`DEFAULT_SLIDING_WINDOW`]).
+    pub fn default_rollout(
+        num_layers: usize,
+        batch: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Self {
+        Self::new_sliding_window(
+            num_layers,
+            batch,
+            num_kv_heads,
+            DEFAULT_SLIDING_WINDOW,
+            head_dim,
+            default_kv_cache_dtype(),
+        )
+    }
+
+    /// Allocate an asymmetric rollout KV cache with Jacobi's defaults (`F8E4M3FN` + `512` sliding window).
+    pub fn default_asymmetric(
+        num_layers: usize,
+        batch: usize,
+        num_kv_heads: usize,
+        qk_dim: usize,
+        v_dim: usize,
+    ) -> Self {
+        Self::new_asymmetric_sliding_window(
+            num_layers,
+            batch,
+            num_kv_heads,
+            DEFAULT_SLIDING_WINDOW,
+            qk_dim,
+            v_dim,
+            default_kv_cache_dtype(),
+        )
+    }
+
+    /// Allocate a rollout KV cache using a [`RolloutConfig`].
+    ///
+    /// When `config.sliding_window` is `Some(w)`, allocates a compact ring buffer of capacity
+    /// `max_seq_len.min(w)` with `sliding_window = Some(w)`.
+    pub fn from_config(
+        num_layers: usize,
+        batch: usize,
+        num_kv_heads: usize,
+        max_seq_len: usize,
+        head_dim: usize,
+        config: &RolloutConfig,
+    ) -> Self {
+        Self::from_config_asymmetric(
+            num_layers,
+            batch,
+            num_kv_heads,
+            max_seq_len,
+            head_dim,
+            head_dim,
+            config,
+        )
+    }
+
+    /// Allocate an asymmetric rollout KV cache using a [`RolloutConfig`].
+    pub fn from_config_asymmetric(
+        num_layers: usize,
+        batch: usize,
+        num_kv_heads: usize,
+        max_seq_len: usize,
+        qk_dim: usize,
+        v_dim: usize,
+        config: &RolloutConfig,
+    ) -> Self {
+        match config.sliding_window {
+            Some(w) => {
+                let cap = if max_seq_len == 0 {
+                    w
+                } else {
+                    max_seq_len.min(w)
+                };
+                let mut c = Self::new_asymmetric(
+                    num_layers,
+                    batch,
+                    num_kv_heads,
+                    cap,
+                    qk_dim,
+                    v_dim,
+                    config.kv_dtype,
+                );
+                c.sliding_window = Some(w);
+                c
+            }
+            None => Self::new_asymmetric(
+                num_layers,
+                batch,
+                num_kv_heads,
+                max_seq_len,
+                qk_dim,
+                v_dim,
+                config.kv_dtype,
+            ),
+        }
+    }
+
     /// Allocate a zero-initialized multi-layer KV cache with symmetric key/value head dimension.
     pub fn new(
         num_layers: usize,
@@ -171,7 +351,7 @@ impl RolloutKvCache {
             )
         } else {
             let wp = match self.sliding_window {
-                Some(w) if self.max_seq_len <= w && step_len == 1 => {
+                Some(w) if self.max_seq_len == w && step_len == 1 => {
                     let wf = w as f64;
                     let pf = pos.to_f32();
                     let q = (&pf / wf).floor();
@@ -248,6 +428,12 @@ impl RolloutKvCache {
         }
     }
 
+    /// Replicate each prompt's prefilled KV state using Jacobi's default group size
+    /// ([`DEFAULT_ROLLOUT_GROUP_SIZE`] = `16`).
+    pub fn repeat_default_group(&self) -> Self {
+        self.repeat_for_group(DEFAULT_ROLLOUT_GROUP_SIZE)
+    }
+
     /// Reorder or select rollout batch slots using 1D integer indices `[new_batch]`.
     pub fn gather_batch(&self, indices: &Tensor) -> Self {
         let idx = indices.to_dtype(Dtype::I32);
@@ -285,11 +471,20 @@ impl RolloutKvCache {
 /// Scaled dot-product attention against a static-shape KV cache up to dynamic position `pos`.
 ///
 /// Uses SageAttention (per-head K-smoothing, GQA/MQA collapse, and native FP8 `Q @ K^T` on
-/// CUDA/TPU) by default for fast batched rollout and decoding. Use
-/// [`kv_cache_attention_with_options`] to customize sliding windows or opt out of SageAttention.
+/// CUDA/TPU) and a `512`-token sliding window ([`DEFAULT_SLIDING_WINDOW`]) by default for fast
+/// batched rollout and decoding. Use [`kv_cache_attention_with_options`] to customize the
+/// sliding window or opt out of SageAttention.
 pub fn kv_cache_attention(q: &Tensor, k_cache: &Tensor, v_cache: &Tensor, pos: &Tensor) -> Tensor {
     let use_sage = super::flash_attention::sage_attention_default_enabled();
-    kv_cache_attention_with_options(q, k_cache, v_cache, pos, None, use_sage, None)
+    kv_cache_attention_with_options(
+        q,
+        k_cache,
+        v_cache,
+        pos,
+        Some(DEFAULT_SLIDING_WINDOW),
+        use_sage,
+        None,
+    )
 }
 
 /// KV-cache attention with optional sliding window (`sliding_window`) and SageAttention FP8 `Q @ K^T` (`use_sage`).

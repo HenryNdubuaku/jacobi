@@ -558,5 +558,19 @@ fn test_sage_attention_and_sliding_window_rollout_cache() -> Result<()> {
         assert!(attn.to_vec_f32()?.iter().all(|x| x.is_finite()));
         cache = next_c;
     }
+
+    let rcfg = nn::RolloutConfig::default();
+    assert_eq!(rcfg.group_size, 16);
+    assert_eq!(rcfg.sliding_window, Some(512));
+    assert_eq!(rcfg.kv_dtype, Dtype::F8E4M3FN);
+    assert!(rcfg.use_sage_attention);
+    let def_cache = RolloutKvCache::default_rollout(1, 1, h_kv, d);
+    assert_eq!(def_cache.k.dtype(), Dtype::F8E4M3FN);
+    assert_eq!(def_cache.max_seq_len, 512);
+    assert_eq!(def_cache.sliding_window, Some(512));
+    assert_eq!(def_cache.repeat_default_group().k.shape()[1], 16);
+    let fp8_kv = nn::KvCache::new_fp8(1, h_kv, 64, d);
+    assert_eq!(fp8_kv.k.dtype(), Dtype::F8E4M3FN);
+    assert_eq!(fp8_kv.sliding_window, Some(512));
     Ok(())
 }

@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use jacobi::nn::rl::{
-    RolloutKvCache, batched_rollout_loop, gather_token_log_probs, grpo_advantages, grpo_loss,
-    kv_cache_attention,
+    DEFAULT_ROLLOUT_GROUP_SIZE, RolloutConfig, RolloutKvCache, batched_rollout_loop,
+    gather_token_log_probs, grpo_advantages, grpo_loss, kv_cache_attention,
 };
 use jacobi::nn::{flash_attention, rms_norm, swiglu};
 use jacobi::prelude::*;
@@ -172,11 +172,12 @@ fn main() -> Result<()> {
     let skip_update = args.iter().any(|a| a == "--rollout-only");
 
     let num_prompts = parse_arg(&args, "--prompts", 4);
-    let group_size = parse_arg(&args, "--group", 4);
+    let group_size = parse_arg(&args, "--group", DEFAULT_ROLLOUT_GROUP_SIZE);
     let prompt_len = parse_arg(&args, "--prompt-len", 16);
     let rollout_len = parse_arg(&args, "--rollout-len", 32);
     let steps = parse_arg(&args, "--steps", 4);
     let runs = parse_arg(&args, "--runs", 3);
+    let rollout_cfg = RolloutConfig::default().group_size(group_size);
 
     let cfg = GrpoConfig {
         vocab_size: parse_arg(&args, "--vocab", 256),
@@ -214,13 +215,13 @@ fn main() -> Result<()> {
     let cfg_r = cfg.clone();
     let rope_r = rope.clone();
     let rollout_fn = jit(move |(m, prompt_ids): (PolicyLm, Tensor)| {
-        let init_cache = RolloutKvCache::new(
+        let init_cache = RolloutKvCache::from_config(
             cfg_r.num_layers,
             num_prompts,
             cfg_r.num_kv_heads,
             cfg_r.max_seq_len,
             cfg_r.head_dim,
-            cfg_r.dtype,
+            &rollout_cfg,
         );
         let zero = Tensor::scalar_i32(0);
         let (prefill_logits, prefill_cache) =

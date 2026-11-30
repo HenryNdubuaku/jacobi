@@ -82,7 +82,7 @@ let step = jit(move |(mut m, mut o): (Mlp, AdamW<Mlp>)| {
 | **dfdx 0.13.0** | 0.1054s | 15.07s | 0.1164s | 24.14s | N/A | 19.25s |
 | **MLX 0.32.5** | N/A | N/A | N/A | N/A | 0.15s | 3.86s |
 
-Random-weight architecture replicas benchmarked on live [`PleIAs/SYNTH`](https://huggingface.co/datasets/PleIAs/SYNTH) next-token cross-entropy at 4,096 token context in FP8 across single-GPU, 8x H200 Expert Parallel, and 16x H200 Data + Expert Parallel clusters, plus batched RL Rollout (`4,096`-token prefill + `1,024`-token decode, group-16) with SageAttention, sliding-window ring-buffer KV caching (`window=512`), and FP8 KV storage.
+Random-weight architecture replicas benchmarked on live [`PleIAs/SYNTH`](https://huggingface.co/datasets/PleIAs/SYNTH) next-token cross-entropy at 4,096 token context in FP8 across single-GPU, 8x H200 Expert Parallel, and 16x H200 Data + Expert Parallel clusters, plus batched RL Rollout (`4,096`-token prefill + `1,024`-token decode).
 
 | Model | Hardware | Parallelism | Mode | Precision | Batch | Peak RAM (dev0 x N) | Throughput | 15-Step CE Loss | Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

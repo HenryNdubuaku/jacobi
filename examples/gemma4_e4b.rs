@@ -448,12 +448,20 @@ fn main() -> Result<()> {
         .windows(2)
         .find(|w| w[0] == "--window")
         .and_then(|w| w[1].parse().ok())
-        .unwrap_or(if small { 16 } else { 512 });
+        .unwrap_or(if small {
+            16
+        } else {
+            nn::DEFAULT_SLIDING_WINDOW
+        });
     let rollout_group: usize = args
         .windows(2)
         .find(|w| w[0] == "--group")
         .and_then(|w| w[1].parse().ok())
-        .unwrap_or(1);
+        .unwrap_or(if small {
+            1
+        } else {
+            nn::DEFAULT_ROLLOUT_GROUP_SIZE
+        });
     let fp8_mode = match args
         .windows(2)
         .find(|w| w[0] == "--fp8-mode")
@@ -917,10 +925,10 @@ fn main() -> Result<()> {
 
     if do_rollout {
         let mref = model.as_ref().unwrap();
-        let kv_dt = if cfg.use_fp8 {
-            Dtype::F8E4M3FN
-        } else {
+        let kv_dt = if args.iter().any(|a| a == "--bf16-kv") {
             Dtype::BF16
+        } else {
+            nn::default_kv_cache_dtype()
         };
         let rope_r = RoPE::new(cfg.head_dim, (prompt_len + rollout_len + 16).max(64));
         let cfg_r = cfg.clone();

@@ -111,9 +111,9 @@ pub mod prelude {
         self, BatchNorm2d, BatchNormStats, CausalConv1d, ConformerConvModule, Conv1d, Conv2d,
         Conv3d, ConvTranspose1d, ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, Layer,
         LayerNorm, Linear, LoraLinear, MoeDispatchConfig, MultiheadAttention, NoiseSchedule,
-        RmsNorm, RoPE, RolloutKvCache, Sequential, chunked_cross_entropy, chunked_cross_entropy_tn,
-        chunked_cross_entropy_with_softcap, chunked_lm_head_loss, chunked_lm_head_loss_tn,
-        moe_swiglu_dispatch, moe_swiglu_dispatch_all_to_all,
+        RmsNorm, RoPE, RolloutConfig, RolloutKvCache, Sequential, chunked_cross_entropy,
+        chunked_cross_entropy_tn, chunked_cross_entropy_with_softcap, chunked_lm_head_loss,
+        chunked_lm_head_loss_tn, moe_swiglu_dispatch, moe_swiglu_dispatch_all_to_all,
         moe_swiglu_dispatch_all_to_all_fused_tn, moe_swiglu_dispatch_local,
     };
     pub use crate::optim::{

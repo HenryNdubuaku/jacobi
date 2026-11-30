@@ -679,12 +679,20 @@ fn main() -> Result<()> {
         .windows(2)
         .find(|w| w[0] == "--window")
         .and_then(|w| w[1].parse().ok())
-        .unwrap_or(if small { 16 } else { 512 });
+        .unwrap_or(if small {
+            16
+        } else {
+            nn::DEFAULT_SLIDING_WINDOW
+        });
     let rollout_group: usize = args
         .windows(2)
         .find(|w| w[0] == "--group")
         .and_then(|w| w[1].parse().ok())
-        .unwrap_or(1);
+        .unwrap_or(if small {
+            1
+        } else {
+            nn::DEFAULT_ROLLOUT_GROUP_SIZE
+        });
     let ep_only = args.iter().any(|a| a == "--ep-only");
     let fp8_mode = match args
         .windows(2)
@@ -1367,10 +1375,10 @@ fn main() -> Result<()> {
 
     if do_rollout {
         let sref = shards.as_ref().unwrap();
-        let kv_dt = if cfg.use_fp8_experts {
-            Dtype::F8E4M3FN
-        } else {
+        let kv_dt = if args.iter().any(|a| a == "--bf16-kv") {
             Dtype::BF16
+        } else {
+            nn::default_kv_cache_dtype()
         };
         let cfg_r = cfg.clone();
         let rollout_fn = shard_map(

@@ -217,8 +217,8 @@ Select backend with `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal |
 ## 6. Domain Primitives: RL Rollout, Diffusion, and Speech
 
 - **RL Rollout, GRPO, PPO, and DPO (`jacobi::nn::rl`)**:
-  - `RolloutKvCache::new_sliding_window(layers, batch, kv_heads, window, head_dim, Dtype::F8E4M3FN)` stores compact FP8 ring-buffer KV caches updated in place via single-op 5D `dynamic_update_slice`.
-  - `nn::sage_attention(&q, &k, &v, mask, scale)` and `nn::kv_cache_attention_with_options(..., sliding_window, use_sage, scale)` combine per-head K-smoothing, GQA/MQA collapse, and native FP8 `Q @ K^T` on CUDA/TPU.
+  - `RolloutConfig::default()` and `RolloutKvCache::default_rollout(layers, batch, kv_heads, head_dim)` default to `group_size = 16`, SageAttention, `512`-token sliding-window ring buffers, and FP8 (`F8E4M3FN`, `F16` fallback on Metal) KV storage updated in place via single-op 5D `dynamic_update_slice`.
+  - `nn::kv_cache_attention`, `nn::sage_attention(&q, &k, &v, mask, scale)`, and `nn::kv_cache_attention_with_options(..., sliding_window, use_sage, scale)` combine per-head K-smoothing, GQA/MQA collapse, and native FP8 `Q @ K^T` on CUDA/TPU.
   - `batched_rollout_loop`, `gather_token_log_probs`, `grpo_advantages`, `grpo_loss`, `gae_advantages`, `ppo_clipped_loss`, and `dpo_loss`.
 - **Diffusion & Rectified Flow Matching (`jacobi::nn::diffusion`)**:
   - `patchify_2d`, `unpatchify_2d`, `rope_2d`, `timestep_embedding`, `modulate`, `ada_ln_zero`, `logit_normal_timesteps`, `flow_matching_interpolate`, `flow_matching_loss`, and `NoiseSchedule::{linear, cosine}`.

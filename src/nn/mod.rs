@@ -53,8 +53,9 @@ pub use quant::{
     fp4_linear, fp4_matmul, fp8_linear, fp8_matmul, quantized_linear, quantized_matmul,
 };
 pub use rl::{
-    RolloutKvCache, batched_rollout_loop, dpo_loss, gae_advantages, gather_token_log_probs,
-    grpo_advantages, grpo_loss, kv_cache_attention, kv_cache_attention_with_options,
-    ppo_clipped_loss,
+    DEFAULT_KV_CACHE_DTYPE, DEFAULT_ROLLOUT_GROUP_SIZE, DEFAULT_SLIDING_WINDOW, RolloutConfig,
+    RolloutKvCache, batched_rollout_loop, default_kv_cache_dtype, dpo_loss, gae_advantages,
+    gather_token_log_probs, grpo_advantages, grpo_loss, kv_cache_attention,
+    kv_cache_attention_with_options, ppo_clipped_loss,
 };
 pub use sequential::{Layer, Sequential};

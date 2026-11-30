@@ -3,7 +3,10 @@
 
 use jacobi_macros::module;
 
-use super::{Linear, kv_cache_mask, sage_attention, scaled_dot_product_attention};
+use super::{
+    DEFAULT_KV_CACHE_DTYPE, DEFAULT_SLIDING_WINDOW, Linear, kv_cache_mask,
+    kv_cache_sliding_window_mask, sage_attention, scaled_dot_product_attention,
+};
 use crate::error::Error;
 use crate::ir::graph::Dtype;
 use crate::rng::{InitRng, with_default_rng};
@@ -135,15 +138,28 @@ pub struct KvCache {
     pub len: usize,
     /// Maximum sequence capacity along axis 2.
     pub max_seq_len: usize,
+    /// Optional sliding attention window (defaults to `Some(512)` via [`DEFAULT_SLIDING_WINDOW`]).
+    pub sliding_window: Option<usize>,
 }
 
 impl KvCache {
-    /// Allocates a zero-initialized `f32` KV cache.
+    /// Allocates a zero-initialized `f32` KV cache with default sliding window (`512`).
     pub fn new(batch: usize, num_kv_heads: usize, max_seq_len: usize, head_dim: usize) -> Self {
         Self::with_dtype(batch, num_kv_heads, max_seq_len, head_dim, Dtype::F32)
     }
 
-    /// Allocates a zero-initialized KV cache with explicit element `dtype`.
+    /// Allocates a zero-initialized FP8 (`F8E4M3FN`) KV cache with Jacobi's default sliding window (`512`).
+    pub fn new_fp8(batch: usize, num_kv_heads: usize, max_seq_len: usize, head_dim: usize) -> Self {
+        Self::with_dtype(
+            batch,
+            num_kv_heads,
+            max_seq_len,
+            head_dim,
+            DEFAULT_KV_CACHE_DTYPE,
+        )
+    }
+
+    /// Allocates a zero-initialized KV cache with explicit element `dtype` and default sliding window (`512`).
     pub fn with_dtype(
         batch: usize,
         num_kv_heads: usize,
@@ -157,7 +173,14 @@ impl KvCache {
             v: Tensor::full(&shape, 0.0, dtype),
             len: 0,
             max_seq_len,
+            sliding_window: Some(DEFAULT_SLIDING_WINDOW),
         }
+    }
+
+    /// Override the sliding attention window (`None` disables windowing).
+    pub fn with_sliding_window(mut self, window: Option<usize>) -> Self {
+        self.sliding_window = window;
+        self
     }
 
     /// Appends `k_new` and `v_new` (`[B, H_kv, T, D]`) at `self.len` and returns the active prefix.
@@ -206,8 +229,10 @@ impl KvCache {
             ));
             return (Tensor::from_error(err.clone()), Tensor::from_error(err));
         }
-        self.k = self.k.dynamic_update_slice_axis(k_new, 2, pos);
-        self.v = self.v.dynamic_update_slice_axis(v_new, 2, pos);
+        let kn = cast_cache_tensor(k_new, self.k.dtype());
+        let vn = cast_cache_tensor(v_new, self.v.dtype());
+        self.k = self.k.dynamic_update_slice_axis(&kn, 2, pos);
+        self.v = self.v.dynamic_update_slice_axis(&vn, 2, pos);
         (self.k.clone(), self.v.clone())
     }
 
@@ -219,17 +244,24 @@ impl KvCache {
     }
 }
 
+fn cast_cache_tensor(t: &Tensor, dt: Dtype) -> Tensor {
+    if t.dtype() == dt {
+        t.clone()
+    } else if dt.is_fp8_or_fp4() {
+        let lim = dt.max_finite();
+        t.to_f32().clamp(-lim, lim).cast(dt)
+    } else {
+        t.to_dtype(dt)
+    }
+}
+
 fn write_cache_slice(buf: &Tensor, new_slice: &Tensor, start: usize, max_len: usize) -> Tensor {
     let end = start + new_slice.shape()[2];
     let mut parts: Vec<Tensor> = Vec::with_capacity(3);
     if start > 0 {
         parts.push(buf.slice_axis(2, 0, start));
     }
-    parts.push(if new_slice.dtype() != buf.dtype() {
-        new_slice.to_dtype(buf.dtype())
-    } else {
-        new_slice.clone()
-    });
+    parts.push(cast_cache_tensor(new_slice, buf.dtype()));
     if end < max_len {
         parts.push(buf.slice_axis(2, end, max_len));
     }
@@ -375,7 +407,10 @@ impl MultiheadAttention {
         let eff_mask = match mask {
             Some(m) => Some(m),
             None => {
-                auto_mask = kv_cache_mask(cache.max_seq_len, seq_len, pos);
+                auto_mask = match cache.sliding_window {
+                    Some(w) => kv_cache_sliding_window_mask(cache.max_seq_len, seq_len, pos, w),
+                    None => kv_cache_mask(cache.max_seq_len, seq_len, pos),
+                };
                 Some(&auto_mask)
             }
         };

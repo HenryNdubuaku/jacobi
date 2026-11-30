@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use jacobi::nn::rl::{
-    RolloutKvCache, batched_rollout_loop, gather_token_log_probs, grpo_advantages, grpo_loss,
-    kv_cache_attention,
+    RolloutConfig, RolloutKvCache, batched_rollout_loop, gather_token_log_probs, grpo_advantages,
+    grpo_loss, kv_cache_attention,
 };
 use jacobi::nn::{rms_norm, swiglu};
 use jacobi::prelude::*;
@@ -161,8 +161,9 @@ impl PolicyModel {
 
 fn main() -> Result<()> {
     manual_seed(7);
+    let rollout_cfg = RolloutConfig::default();
     let num_prompts = 4usize;
-    let group_size = 4usize;
+    let group_size = rollout_cfg.group_size;
     let prompt_len = 16usize;
     let rollout_len = 32usize;
     let total_batch = num_prompts * group_size;
@@ -188,13 +189,13 @@ fn main() -> Result<()> {
     let cfg_r = cfg.clone();
     let rope_r = rope.clone();
     let rollout_fn = jit(move |(m, prompt_ids): (PolicyModel, Tensor)| {
-        let init_cache = RolloutKvCache::new(
+        let init_cache = RolloutKvCache::from_config(
             cfg_r.num_layers,
             num_prompts,
             cfg_r.num_kv_heads,
             cfg_r.max_seq_len,
             cfg_r.head_dim,
-            cfg_r.dtype,
+            &rollout_cfg,
         );
         let zero = Tensor::scalar_i32(0);
         let (prefill_logits, prefill_cache) =
