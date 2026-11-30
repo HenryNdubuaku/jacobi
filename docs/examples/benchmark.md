@@ -38,23 +38,23 @@ Methodology notes:
 
 | Model | Hardware | Parallelism | Mode | Precision | Batch | Peak RAM (dev0 x N) | Throughput | 15-Step CE Loss | Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward (4k) | FP8 | 16 | 21.59 GB | 154,127.0 tok/s | N/A | N/A |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward (4k) | FP8 | 16 | 21.59 GB | 154,127.0 tok/s | N/A | $9.0k |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW, ckpt=10, 4k) | FP8 | 8 | 155.07 GB | 35,020.9 tok/s | 12.83 -> 8.85 | $39.7k |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW, ckpt=42, 4k) | FP8 | 16 | 84.31 GB | 33,666.2 tok/s | 12.84 -> 9.01 | $41.3k |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (rank-32 EfficientAdamW, ckpt=0, 4k) | FP8 | 8 | 154.46 GB | 32,915.7 tok/s | 12.83 -> 10.48 | $42.2k |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout (Sage + SW-512, 4k->1k, 32x16) | FP8 | 512 | 20.17 GB | 30,998.7 tok/s | N/A | N/A |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout (Sage + SW-512, 4k->1k, 64x1) | FP8 | 64 | 31.88 GB | 8,111.7 tok/s | N/A | N/A |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward (4k) | FP8 | 192 | 210.00 GB | 356,043.9 tok/s | N/A | N/A |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout (Sage + SW-512, 4k->1k, 32x16) | FP8 | 512 | 20.17 GB | 30,998.7 tok/s | N/A | $44.8k |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout (Sage + SW-512, 4k->1k, 64x1) | FP8 | 64 | 31.88 GB | 8,111.7 tok/s | N/A | $171.2k |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward (4k) | FP8 | 192 | 210.00 GB | 356,043.9 tok/s | N/A | $21.8k |
 | Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW, cf=1.00, ckpt=42, 4k) | FP8 | 192 | 1,015.44 GB | 105,419.8 tok/s | 12.66 -> 8.32 | $73.8k |
 | Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (rank-32 EfficientAdamW, cf=1.00, ckpt=42, 4k) | FP8 | 192 | 983.12 GB | 102,142.6 tok/s | 12.66 -> 10.92 | $76.1k |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout (Sage + SW-512, 4k->1k, 128x16) | FP8 | 2,048 | 149.76 GB | 63,084.2 tok/s | N/A | N/A |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout (Sage + SW-512, 4k->1k, 256x1) | FP8 | 256 | 160.64 GB | 11,727.1 tok/s | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward (4k) | FP8 | 64 | 743.84 GB | 217,233.5 tok/s | N/A | N/A |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout (Sage + SW-512, 4k->1k, 128x16) | FP8 | 2,048 | 149.76 GB | 63,084.2 tok/s | N/A | $123.3k |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout (Sage + SW-512, 4k->1k, 256x1) | FP8 | 256 | 160.64 GB | 11,727.1 tok/s | N/A | $663.2k |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward (4k) | FP8 | 64 | 743.84 GB | 217,233.5 tok/s | N/A | $71.6k |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (rank-32 EfficientAdamW, cf=1.00, 4k) | FP8 | 80 | 2,115.04 GB | 52,965.7 tok/s | 12.57 -> 10.62 | $293.7k |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (rank-32 EfficientAdamW, cf=1.00, 4k) | FP8 | 64 | 1,974.24 GB | 51,830.4 tok/s | 12.61 -> 10.68 | $300.1k |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (Full AdamW, EP=16, 4k) | FP8 | 16 (min) | OOM (>2,256 GB) | OOM | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout (Sage + SW-512, 4k->1k, 128x16) | FP8 | 2,048 | 796.80 GB | 42,923.5 tok/s | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout (Sage + SW-512, 4k->1k, 128x1) | FP8 | 128 | 796.80 GB | 2,995.0 tok/s | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout (Sage + SW-512, 4k->1k, 128x16) | FP8 | 2,048 | 796.80 GB | 42,923.5 tok/s | N/A | $362.4k |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout (Sage + SW-512, 4k->1k, 128x1) | FP8 | 128 | 796.80 GB | 2,995.0 tok/s | N/A | $5,193.8k |
 
 ### Multi-Node RDMA Full vs Efficient AdamW Comparison (`DeepSeek-V4-Flash`)
 

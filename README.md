@@ -41,20 +41,19 @@ Gradually testing all optimisation I stacked up over time and merging in, the gi
 ## Production Training
 
 - Pretrain on [`PleIAs/SYNTH`](https://huggingface.co/datasets/PleIAs/SYNTH) next-token cross-entropy at 4,096 context in FP8.
-- Forward is same as prefill and `Rollout` = batched decode for RL and inference (`4,096` prefill + `1,024` decode).
 - `Cost / 1T` uses `$5.00/GPU-hr` (B200) and `$3.50/GPU-hr` (H200).
 
 | Model | Hardware | Parallelism | Mode | Precision | Batch | Peak RAM (dev0 x N) | Throughput | Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward/Prefill | FP8 | 16 | 22 GB | 154,127 tok/s | - |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 155 GB | 35,021 tok/s | $40k |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout/Decode | FP8 | 512 | 20 GB | 30,999 tok/s | - |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout/Decode (4k -> 1k) | FP8 | 512 | 20 GB | 30,999 tok/s | - |
 | Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward/Prefill | FP8 | 192 | 210 GB | 356,044 tok/s | - |
 | Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,015 GB | 105,420 tok/s | $74k |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout/Decode | FP8 | 2,048 | 150 GB | 63,084 tok/s | - |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout/Decode (4k -> 1k) | FP8 | 2,048 | 150 GB | 63,084 tok/s | - |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward/Prefill | FP8 | 64 | 744 GB | 217,234 tok/s | - |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (Rank-32 EfficientAdamW) | FP8 | 80 | 2,115 GB | 52,966 tok/s | $294k |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout/Decode | FP8 | 2,048 | 797 GB | 42,924 tok/s | - |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout/Decode (4k -> 1k) | FP8 | 2,048 | 797 GB | 42,924 tok/s | - |
 
 ## EfficientAdamW vs Full AdamW
 

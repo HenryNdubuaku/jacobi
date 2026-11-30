@@ -86,15 +86,15 @@ Random-weight architecture replicas benchmarked on live [`PleIAs/SYNTH`](https:/
 
 | Model | Hardware | Parallelism | Mode | Precision | Batch | Peak RAM (dev0 x N) | Throughput | 15-Step CE Loss | Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | FP8 | 16 | 22 GB | 154,127 tok/s | N/A | N/A |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward/Prefill | FP8 | 16 | 22 GB | 154,127 tok/s | N/A | $9k |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 155 GB | 35,021 tok/s | 12.83 -> 8.85 | $40k |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout | FP8 | 512 | 20 GB | 30,999 tok/s | N/A | N/A |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | FP8 | 192 | 210 GB | 356,044 tok/s | N/A | N/A |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout/Decode | FP8 | 512 | 20 GB | 30,999 tok/s | N/A | $45k |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward/Prefill | FP8 | 192 | 210 GB | 356,044 tok/s | N/A | $22k |
 | Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,015 GB | 105,420 tok/s | 12.66 -> 8.32 | $74k |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout | FP8 | 2,048 | 150 GB | 63,084 tok/s | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 744 GB | 217,234 tok/s | N/A | N/A |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout/Decode | FP8 | 2,048 | 150 GB | 63,084 tok/s | N/A | $123k |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward/Prefill | FP8 | 64 | 744 GB | 217,234 tok/s | N/A | $72k |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (Rank-32 EfficientAdamW) | FP8 | 80 | 2,115 GB | 52,966 tok/s | 12.57 -> 10.62 | $294k |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout | FP8 | 2,048 | 797 GB | 42,924 tok/s | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout/Decode | FP8 | 2,048 | 797 GB | 42,924 tok/s | N/A | $362k |
 
 ### EfficientAdamW vs Full AdamW (Multi-Node RDMA, 16x H200, 4k Context, `PleIAs/SYNTH`)
 
