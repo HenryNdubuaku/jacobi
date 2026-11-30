@@ -6,7 +6,7 @@
   <a href="https://henryndubuaku.github.io/jacobi/">
     <img src="https://img.shields.io/badge/Documentation-2563eb?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Documentation">
   </a>
-  <a href="https://henryndubuaku.github.io/cognition-compendium/">
+  <a href="https://henryndubuaku.github.io/intelligent-systems-compendium/">
     <img src="https://img.shields.io/badge/Learn_ML_With_Jacobi-111111?style=for-the-badge&logo=bookstack&logoColor=white" alt="Learn ML With Jacobi">
   </a>
   <a href="https://henryndubuaku.fyi/">
