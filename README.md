@@ -42,15 +42,15 @@ See [docs/examples/benchmark.md](docs/examples/benchmark.md) for the full benchm
 
 | Model | Hardware | Parallelism | Mode | Precision | Batch | Peak RAM | Throughput | Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward/Prefill | FP8 | 16 | 22 GB | 154,127 tok/s | $9k |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 155 GB | 35,021 tok/s | $40k |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout/Decode (4k -> 1k) | FP8 | 512 | 20 GB | 30,999 tok/s | $45k |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward/Prefill | FP8 | 192 | 210 GB | 356,044 tok/s | $22k |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train | FP8 | 192 | 1,015 GB | 105,420 tok/s | $74k |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout/Decode (4k -> 1k) | FP8 | 2,048 | 150 GB | 63,084 tok/s | $123k |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward/Prefill | FP8 | 64 | 744 GB | 217,234 tok/s | $72k |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (Rank-32 EfficientAdamW) | FP8 | 80 | 2,115 GB | 52,966 tok/s | $294k |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout/Decode (4k -> 1k) | FP8 | 2,048 | 797 GB | 42,924 tok/s | $362k |
+| **Gemma-4-E4B (7.4B)** | 1x B200 180GB | Single GPU | Forward/Prefill (4k) | FP8 | 16 | 22 GB | 154,127 tok/s | $9k |
+| | | | Train (Fwd+Bwd+Update) | FP8 | 8 | 155 GB | 35,021 tok/s | $40k |
+| | | | Rollout/Decode (4k -> 1k) | FP8 | 512 | 20 GB | 30,999 tok/s | $45k |
+| **Inkling-2-Mini (26B)** | 8x H200 141GB | Expert Parallel | Forward/Prefill (4k) | FP8 | 192 | 210 GB | 356,044 tok/s | $22k |
+| | | | Train (Fwd+Bwd+Update) | FP8 | 192 | 1,015 GB | 105,420 tok/s | $74k |
+| | | | Rollout/Decode (4k -> 1k) | FP8 | 2,048 | 150 GB | 63,084 tok/s | $123k |
+| **DeepSeek-V4-Flash (283B)** | 16x H200 141GB | Data + Expert Parallel | Forward/Prefill (4k) | FP8 | 64 | 744 GB | 217,234 tok/s | $72k |
+| | | | Train (Rank-32 EfficientAdamW) | FP8 | 80 | 2,115 GB | 52,966 tok/s | $294k |
+| | | | Rollout/Decode (4k -> 1k) | FP8 | 2,048 | 797 GB | 42,924 tok/s | $362k |
 
 ## EfficientAdamW vs Full AdamW
 
