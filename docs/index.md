@@ -94,8 +94,16 @@ Random-weight architecture replicas benchmarked on live [`PleIAs/SYNTH`](https:/
 | Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout | FP8 | 2,048 | 150 GB | 63,084 tok/s | N/A | N/A |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | FP8 | 64 | 744 GB | 217,234 tok/s | N/A | N/A |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (Rank-32 EfficientAdamW) | FP8 | 80 | 2,115 GB | 52,966 tok/s | 12.57 -> 10.62 | $294k |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (AdamW) | FP8 | 16 (min) | OOM (>2,256 GB) | OOM | N/A | N/A |
 | DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout | FP8 | 2,048 | 797 GB | 42,924 tok/s | N/A | N/A |
+
+### EfficientAdamW vs Full AdamW (Multi-Node RDMA, 16x H200, 4k Context, `PleIAs/SYNTH`)
+
+| Model & Hardware | Optimizer | State / GPU | Peak HBM / GPU | Throughput | 15-Step CE Loss |
+| --- | --- | --- | --- | --- | --- |
+| DeepSeek-V4-Flash 16L (106B, 16x H200 `DP=2 x EP=8`, batch 64) | Full `AdamW` | 62.56 GB | 120.00 GB | 57,865 tok/s | 12.59 -> 8.15 |
+| DeepSeek-V4-Flash 16L (106B, 16x H200 `DP=2 x EP=8`, batch 64) | Rank-32 `EfficientAdamW` (`gap=50, scale=2.5`) | **0.60 GB** (`99.0%` saved) | **58.88 GB** | **140,018 tok/s** (`2.42x`) | **12.59 -> 7.76** |
+| DeepSeek-V4-Flash 43L (283B, 16x H200) | Full `AdamW` (`EP=16`, batch 16 min) | >141 GB | OOM | OOM | N/A |
+| DeepSeek-V4-Flash 43L (283B, 16x H200 `DP=2 x EP=8`, batch 80) | Rank-32 `EfficientAdamW` (`gap=50, scale=2.5`) | **1.59 GB** (`99.0%` saved) | **132.19 GB** | **52,966 tok/s** | **12.57 -> 10.62** |
 
 *`Peak RAM` is `device-0 peak HBM x GPU count` for symmetric SPMD shards. `Cost / 1T` uses `$5.00/GPU-hr` (B200) and `$3.50/GPU-hr` (H200).*
 
