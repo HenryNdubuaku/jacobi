@@ -396,12 +396,11 @@ fn resolve_bind_addr(coordinator_addr: &str) -> Result<String> {
     }
 }
 
-fn is_loopback_bind(addr: &str) -> bool {
-    let host = addr
-        .rsplit_once(':')
-        .map(|(h, _)| h.trim().trim_start_matches('[').trim_end_matches(']'))
-        .unwrap_or("");
-    matches!(host, "127.0.0.1" | "::1" | "localhost")
+fn allow_unauthenticated_coordinator() -> bool {
+    std::env::var("JACOBI_COORDINATOR_ALLOW_UNAUTHENTICATED")
+        .ok()
+        .as_deref()
+        == Some("1")
 }
 
 pub(crate) fn spawn_coordinator_server_with_token(
@@ -409,13 +408,10 @@ pub(crate) fn spawn_coordinator_server_with_token(
     auth_token: Option<Vec<u8>>,
 ) -> Result<std::net::SocketAddr> {
     let bind_addr = resolve_bind_addr(coordinator_addr)?;
-    let allow_unauth = std::env::var("JACOBI_COORDINATOR_ALLOW_UNAUTHENTICATED")
-        .ok()
-        .as_deref()
-        == Some("1");
-    if auth_token.is_none() && !is_loopback_bind(&bind_addr) && !allow_unauth {
+    let allow_unauth = allow_unauthenticated_coordinator();
+    if auth_token.is_none() && !allow_unauth {
         return Err(Error::msg(format!(
-            "refusing to bind unauthenticated distributed coordinator on non-loopback address '{}'; set JACOBI_COORDINATOR_TOKEN (or JACOBI_COORDINATOR_ALLOW_UNAUTHENTICATED=1 on a trusted private network)",
+            "refusing to start unauthenticated distributed coordinator on '{}'; set JACOBI_COORDINATOR_TOKEN (or set JACOBI_COORDINATOR_ALLOW_UNAUTHENTICATED=1 to explicitly disable authentication)",
             bind_addr
         )));
     }
@@ -484,6 +480,12 @@ impl KvStoreClient {
 
     pub(crate) fn start(cfg: &DistributedConfig) -> Result<Self> {
         let token = env_auth_token();
+        if token.is_none() && !allow_unauthenticated_coordinator() {
+            return Err(Error::msg(format!(
+                "JACOBI_COORDINATOR_TOKEN is required for distributed coordination at '{}' (or set JACOBI_COORDINATOR_ALLOW_UNAUTHENTICATED=1 to explicitly disable authentication)",
+                cfg.coordinator_addr
+            )));
+        }
         if cfg.process_id == 0 {
             let _ = spawn_coordinator_server_with_token(&cfg.coordinator_addr, token.clone())?;
         }
@@ -704,11 +706,16 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_rejects_unauthenticated_non_loopback_bind() {
-        let res = spawn_coordinator_server_with_token("0.0.0.0:0", None);
+    fn coordinator_rejects_unauthenticated_by_default() {
+        let res_any = spawn_coordinator_server_with_token("0.0.0.0:0", None);
         assert!(
-            res.is_err(),
+            res_any.is_err(),
             "non-loopback coordinator bind without token should fail by default"
+        );
+        let res_loopback = spawn_coordinator_server_with_token("127.0.0.1:0", None);
+        assert!(
+            res_loopback.is_err(),
+            "loopback coordinator bind without token should also fail by default"
         );
     }
 }

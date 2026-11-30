@@ -13,7 +13,7 @@ Full source in [`examples/deepseek_v4_flash.rs`](https://github.com/HenryNdubuak
 
 ## 2D Hybrid Mesh (`DP x EP`) and Gradient Sync
 
-When launched across multiple nodes (`JACOBI_NUM_PROCESSES > 1`), `Mesh::hybrid_dp_ep()` keeps high-bandwidth Expert Parallel AllToAll inside each 8-GPU NVLink node (`"ep"`) and runs Data Parallel gradient reduction across nodes (`"dp"`). Non-loopback coordinator binds require `JACOBI_COORDINATOR_TOKEN` by default.
+When launched across multiple nodes (`JACOBI_NUM_PROCESSES > 1`), `Mesh::hybrid_dp_ep()` keeps high-bandwidth Expert Parallel AllToAll inside each 8-GPU NVLink node (`"ep"`) and runs Data Parallel gradient reduction across nodes (`"dp"`). Coordinator authentication via `JACOBI_COORDINATOR_TOKEN` is required by default.
 
 ```rust
 let mesh = Mesh::hybrid_dp_ep()?;

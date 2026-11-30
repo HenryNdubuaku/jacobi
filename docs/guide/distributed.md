@@ -269,16 +269,16 @@ fn main() -> Result<()> {
 
 ### Launching Across Multiple Nodes
 
-Run the same compiled binary on every node with identical `JACOBI_COORDINATOR_ADDR` (reachable IP and open TCP port on process `0`) and each host's unique `JACOBI_PROCESS_ID`.
+Run the same compiled binary on every node with identical `JACOBI_COORDINATOR_ADDR` (reachable IP and open TCP port on process `0`), shared `JACOBI_COORDINATOR_TOKEN` (required by default for coordinator auth), and each host's unique `JACOBI_PROCESS_ID`.
 
 ```bash
 # Node 0
-JACOBI_COORDINATOR_ADDR=10.0.0.1:29500 JACOBI_NUM_PROCESSES=2 JACOBI_PROCESS_ID=0 \
-    cargo run --release
+JACOBI_COORDINATOR_ADDR=10.0.0.1:29500 JACOBI_COORDINATOR_TOKEN=your-cluster-secret \
+    JACOBI_NUM_PROCESSES=2 JACOBI_PROCESS_ID=0 cargo run --release
 
 # Node 1
-JACOBI_COORDINATOR_ADDR=10.0.0.1:29500 JACOBI_NUM_PROCESSES=2 JACOBI_PROCESS_ID=1 \
-    cargo run --release
+JACOBI_COORDINATOR_ADDR=10.0.0.1:29500 JACOBI_COORDINATOR_TOKEN=your-cluster-secret \
+    JACOBI_NUM_PROCESSES=2 JACOBI_PROCESS_ID=1 cargo run --release
 ```
 
 On Slurm clusters, map `SLURM_PROCID` and `SLURM_NTASKS` directly into each rank.
@@ -287,6 +287,7 @@ On Slurm clusters, map `SLURM_PROCID` and `SLURM_NTASKS` directly into each rank
 srun --nodes=2 --ntasks-per-node=1 --gpus-per-node=8 bash -c '
   MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
   JACOBI_COORDINATOR_ADDR="${MASTER_ADDR}:29500" \
+  JACOBI_COORDINATOR_TOKEN="$CLUSTER_SECRET" \
   JACOBI_NUM_PROCESSES="$SLURM_NTASKS" \
   JACOBI_PROCESS_ID="$SLURM_PROCID" \
   ./target/release/my_trainer
@@ -354,6 +355,7 @@ barrier()?;
 | Variable | Purpose |
 | --- | --- |
 | `JACOBI_COORDINATOR_ADDR` | Multi-node coordinator `host:port` (for example `10.0.0.1:29500`) |
+| `JACOBI_COORDINATOR_TOKEN` | Required shared secret authenticating coordinator requests (opt out only via `JACOBI_COORDINATOR_ALLOW_UNAUTHENTICATED=1`) |
 | `JACOBI_NUM_PROCESSES` | Total number of host processes in the distributed job |
 | `JACOBI_PROCESS_ID` | Zero-based rank of this host (`0..num_processes`) |
 | `JACOBI_GPU_MEMORY_FRACTION` | Fraction of GPU HBM reserved by PJRT BFC allocator (for example `0.92`) |

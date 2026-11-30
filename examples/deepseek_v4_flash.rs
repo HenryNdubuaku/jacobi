@@ -1069,34 +1069,58 @@ fn main() -> Result<()> {
     #[cfg(feature = "hf")]
     let token_stream: Vec<i32> = if let Some(ref path) = tokens_file {
         let v = jacobi::hub::load_token_bin(path, 0, needed_tokens, cfg.vocab_size)?;
+        if v.len() < needed_tokens {
+            return Err(jacobi::Error::msg(format!(
+                "token file '{}' provided only {} tokens, but {} are needed to avoid repeating data across {} steps",
+                path,
+                v.len(),
+                needed_tokens,
+                runs + 1
+            )));
+        }
         if proc_id == 0 {
             println!("  loaded {} real tokens from {}", v.len(), path);
         }
         v
     } else if let Some(ref repo) = dataset_repo {
         let ds = jacobi::hub::load_dataset(repo, "default", "train");
-        let tok = jacobi::hub::load_tokenizer(&tokenizer_repo).ok();
-        match ds.collect_tokens(
-            &["query", "synthetic_reasoning", "synthetic_answer"],
-            tok.as_ref(),
-            0,
-            needed_tokens.min(4_000_000),
-            cfg.vocab_size,
-        ) {
-            Ok(v) if v.len() >= tokens_per_dev => {
-                if proc_id == 0 {
-                    println!(
-                        "  streamed {} real tokens from Hugging Face dataset {}",
-                        v.len(),
-                        repo
-                    );
-                }
-                v
-            }
-            _ => (0..tokens_per_step)
-                .map(|i| ((i * 97 + 13) % cfg.vocab_size) as i32)
-                .collect(),
+        let tok = jacobi::hub::load_tokenizer(&tokenizer_repo).map_err(|e| {
+            jacobi::Error::msg(format!(
+                "failed to load tokenizer '{}' for dataset '{}': {} (pass --synthetic to run without a real dataset)",
+                tokenizer_repo, repo, e
+            ))
+        })?;
+        let v = ds
+            .collect_tokens(
+                &["query", "synthetic_reasoning", "synthetic_answer"],
+                Some(&tok),
+                0,
+                needed_tokens,
+                cfg.vocab_size,
+            )
+            .map_err(|e| {
+                jacobi::Error::msg(format!(
+                    "failed to stream {} tokens from Hugging Face dataset '{}': {} (pass --synthetic to run without a real dataset, or --tokens <file>)",
+                    needed_tokens, repo, e
+                ))
+            })?;
+        if v.len() < needed_tokens {
+            return Err(jacobi::Error::msg(format!(
+                "dataset '{}' returned only {} tokens, fewer than the {} tokens required for {} unique steps",
+                repo,
+                v.len(),
+                needed_tokens,
+                runs + 1
+            )));
         }
+        if proc_id == 0 {
+            println!(
+                "  streamed {} real tokens from Hugging Face dataset {}",
+                v.len(),
+                repo
+            );
+        }
+        v
     } else {
         (0..tokens_per_step)
             .map(|i| ((i * 97 + 13) % cfg.vocab_size) as i32)
@@ -1104,7 +1128,12 @@ fn main() -> Result<()> {
     };
     #[cfg(not(feature = "hf"))]
     let token_stream: Vec<i32> = {
-        let _ = (&tokens_file, &dataset_repo, &tokenizer_repo, needed_tokens);
+        let _ = (&tokenizer_repo, needed_tokens);
+        if tokens_file.is_some() || dataset_repo.is_some() {
+            return Err(jacobi::Error::msg(
+                "real dataset/token loading requires the `hf` crate feature (rebuild with `--features hf` or pass `--synthetic`)",
+            ));
+        }
         (0..tokens_per_step)
             .map(|i| ((i * 97 + 13) % cfg.vocab_size) as i32)
             .collect()

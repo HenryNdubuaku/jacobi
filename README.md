@@ -40,7 +40,7 @@ Gradually testing all optimisation I stacked up over time and merging in, the gi
 
 See [docs/examples/benchmark.md](docs/examples/benchmark.md) for the full benchmark setup, methodology, and reproducible commands.
 
-| Model | Hardware | Parallelism | Mode | Precision | Batch | Peak RAM (dev0 x N) | Throughput | Cost / 1T ($5 B200, $3.5 H200) |
+| Model | Hardware | Parallelism | Mode | Precision | Batch | Peak RAM | Throughput | Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward/Prefill | FP8 | 16 | 22 GB | 154,127 tok/s | $9k |
 | Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train | FP8 | 8 | 155 GB | 35,021 tok/s | $40k |

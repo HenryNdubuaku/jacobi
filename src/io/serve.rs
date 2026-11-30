@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -324,32 +325,102 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) {
 
 pub const DEFAULT_SERVE_HOST: &str = "127.0.0.1";
 
+/// Default per-connection socket read timeout (`15s`), overrideable via `JACOBI_SERVE_READ_TIMEOUT_SECS`.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default per-connection socket write timeout (`30s`), overrideable via `JACOBI_SERVE_WRITE_TIMEOUT_SECS`.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HEADER_LINES: usize = 128;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 
 fn default_serve_host() -> String {
     std::env::var("JACOBI_SERVE_HOST").unwrap_or_else(|_| DEFAULT_SERVE_HOST.to_string())
 }
 
+fn env_timeout_secs(var: &str, default: Duration) -> Duration {
+    std::env::var(var)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(default)
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP header line exceeds limit",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 fn handle(stream: &mut TcpStream, signature: &str, runner: &MlirRunner) {
+    let read_timeout = env_timeout_secs("JACOBI_SERVE_READ_TIMEOUT_SECS", DEFAULT_READ_TIMEOUT);
+    let write_timeout = env_timeout_secs("JACOBI_SERVE_WRITE_TIMEOUT_SECS", DEFAULT_WRITE_TIMEOUT);
+    handle_with_timeouts(stream, signature, runner, read_timeout, write_timeout);
+}
+
+fn handle_with_timeouts(
+    stream: &mut TcpStream,
+    signature: &str,
+    runner: &MlirRunner,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_write_timeout(Some(write_timeout));
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(cloned);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
-        return;
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+        Ok(Some(l)) => l,
+        Ok(None) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            respond(
+                stream,
+                "414 URI Too Long",
+                "{\"error\":\"request line exceeds 8 KiB limit\"}",
+            );
+            return;
+        }
+        Err(_) => return,
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let mut content_length = 0usize;
     let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-            break;
-        }
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+            Ok(Some(l)) if !l.trim().is_empty() => l,
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                respond(
+                    stream,
+                    "431 Request Header Fields Too Large",
+                    "{\"error\":\"HTTP header line exceeds 8 KiB limit\"}",
+                );
+                return;
+            }
+            Err(_) => return,
+        };
         header_count += 1;
         if header_count > MAX_HEADER_LINES {
             respond(
@@ -510,6 +581,24 @@ mod tests {
         let health = send_raw("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(health.starts_with("HTTP/1.1 200"), "{health}");
         assert!(health.contains("\"status\":\"ok\""), "{health}");
+
+        // Verify socket timeouts are applied and a silent stalled client does not hang the handler.
+        let _silent_client = TcpStream::connect(addr)?;
+        let (mut server, _) = listener.accept()?;
+        let t0 = std::time::Instant::now();
+        handle_with_timeouts(
+            &mut server,
+            &sig,
+            &runner,
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "handler did not time out on silent client"
+        );
+        assert_eq!(server.read_timeout()?, Some(Duration::from_millis(80)));
+        assert_eq!(server.write_timeout()?, Some(Duration::from_millis(80)));
         Ok(())
     }
 }
