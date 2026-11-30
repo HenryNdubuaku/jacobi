@@ -284,10 +284,12 @@ impl RolloutKvCache {
 
 /// Scaled dot-product attention against a static-shape KV cache up to dynamic position `pos`.
 ///
-/// Uses GQA/MQA-collapsed attention automatically for single-token decode steps (`T_q == 1`)
-/// and tiled `flash_attention_masked` for multi-token prompt prefill.
+/// Uses SageAttention (per-head K-smoothing, GQA/MQA collapse, and native FP8 `Q @ K^T` on
+/// CUDA/TPU) by default for fast batched rollout and decoding. Use
+/// [`kv_cache_attention_with_options`] to customize sliding windows or opt out of SageAttention.
 pub fn kv_cache_attention(q: &Tensor, k_cache: &Tensor, v_cache: &Tensor, pos: &Tensor) -> Tensor {
-    kv_cache_attention_with_options(q, k_cache, v_cache, pos, None, false, None)
+    let use_sage = super::flash_attention::sage_attention_default_enabled();
+    kv_cache_attention_with_options(q, k_cache, v_cache, pos, None, use_sage, None)
 }
 
 /// KV-cache attention with optional sliding window (`sliding_window`) and SageAttention FP8 `Q @ K^T` (`use_sage`).

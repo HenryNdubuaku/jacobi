@@ -3,7 +3,7 @@
 
 use jacobi_macros::module;
 
-use super::{Linear, kv_cache_mask, scaled_dot_product_attention};
+use super::{Linear, kv_cache_mask, sage_attention, scaled_dot_product_attention};
 use crate::error::Error;
 use crate::ir::graph::Dtype;
 use crate::rng::{InitRng, with_default_rng};
@@ -379,7 +379,13 @@ impl MultiheadAttention {
                 Some(&auto_mask)
             }
         };
-        let ctx = gqa_sdpa(&q, &kc, &vc, self.num_heads, self.num_kv_heads, eff_mask)
+        let use_sage = super::flash_attention::sage_attention_default_enabled();
+        let ctx_heads = if use_sage {
+            sage_attention(&q, &kc, &vc, eff_mask, None)
+        } else {
+            gqa_sdpa(&q, &kc, &vc, self.num_heads, self.num_kv_heads, eff_mask)
+        };
+        let ctx = ctx_heads
             .permute(&[0, 2, 1, 3])
             .reshape(&[batch, seq_len, embed_dim]);
         self.out_proj.forward(&ctx)

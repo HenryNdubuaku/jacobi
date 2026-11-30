@@ -1,7 +1,14 @@
 //! Scaled dot-product attention, causal/KV-cache masks, cuDNN fused FMHA, and FlashAttention.
 
+use std::sync::OnceLock;
+
 use crate::ir::graph::Dtype;
 use crate::tensor::Tensor;
+
+pub(crate) fn sage_attention_default_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("JACOBI_SAGE_ATTN").ok().as_deref() != Some("0"))
+}
 
 /// Computes standard scaled dot-product attention `softmax((q @ k^T) / sqrt(d) + mask) @ v`.
 pub fn scaled_dot_product_attention(
