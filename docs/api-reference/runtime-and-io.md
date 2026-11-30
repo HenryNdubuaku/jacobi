@@ -19,7 +19,9 @@ Reference for `jacobi::runtime`, `jacobi::ffi`, `jacobi::hub`, `jacobi::io`, and
 - `HostTensor` (`data: HostData`, `shape: Vec<usize>`, `dtype: Dtype`) owned `Send + Sync` host tensor for cross-thread data pipelines and serialization.
 - `Dataset` trait (`fn len(&self) -> usize`, `fn get(&self, index: usize) -> Self::Item`).
 - `DataLoader::new(Arc::new(dataset), batch_size, collate).shuffle(true).drop_last(false).prefetch(2).seed(42)` with `.iter_epoch(epoch)` and `.iter()`.
-- `Prefetcher::new(iter, depth)` bounded background-thread iterator for overlapping host preprocessing with `JitFn::call_async`.
+- `Prefetcher::new(iter, depth)` single-thread bounded background prefetch iterator for overlapping host preprocessing with `JitFn::call_async`.
+- `Prefetcher::parallel(start_step, end_step, num_workers, depth, make_batch)` multi-worker pool prefetching indexed steps in parallel while yielding items in strict `start_step..end_step` order.
+- `Prefetcher::staged(stages, begin, end, num_workers, depth)` multi-stage stateful worker prefetcher using `StageFactory<T>` and `StageStream<T>` for curriculum schedules with strict step ordering and clean early-drop shutdown.
 
 ## XLA FFI and Custom Calls (`jacobi::ffi`)
 

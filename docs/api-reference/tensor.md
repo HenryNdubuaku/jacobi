@@ -39,7 +39,8 @@ pub enum Precision {
 
 | Constructor | Signature | Description |
 | --- | --- | --- |
-| Typed slices | `Tensor::from_f32(&[f32], &[usize])`, `from_f64`, `from_i8`, `from_i16`, `from_i32`, `from_i64`, `from_u8`, `from_bool` | Upload host slice with static shape |
+| Typed slices | `Tensor::from_f32(&[f32], &[usize])`, `from_f64`, `from_i8`, `from_i16`, `from_i32`, `from_i64`, `from_u8`, `from_bool`, `from_f16(&[u16], &[usize]) -> Result<Tensor>`, `from_bf16(&[u16], &[usize]) -> Result<Tensor>` | Upload host slice with static shape |
+| Direct-to-device | `Tensor::from_host_on(&HostTensor, dev)`, `from_raw_bytes_on(&[u8], &[usize], Dtype, dev)`, `from_{f32,f64,f16,bf16,i8,i16,i32,i64,u8,u32,bool}_on(..., dev) -> Result<Tensor>` | Upload directly to target `device_idx` without bouncing through device 0 |
 | Host / raw bytes | `Tensor::from_host(&HostTensor)`, `Tensor::from_raw_bytes(&[u8], &[usize], Dtype) -> Result<Tensor>` | Zero-copy or raw byte buffer upload |
 | AOT placeholder | `Tensor::spec(&[usize], Dtype)` | Zero-allocation shape/dtype placeholder for `compile_for` |
 | Scalars | `Tensor::scalar(f64)`, `scalar_f32`, `scalar_f64`, `scalar_i32`, `scalar_i64`, `constant(f64, Dtype)` | Rank-0 scalar tensor |
@@ -54,7 +55,7 @@ pub enum Precision {
 | Metadata | `t.shape() -> Vec<usize>`, `t.ndim() -> usize`, `t.numel() -> usize`, `t.dtype() -> Dtype` | Static tensor metadata |
 | Execution & errors | `t.check() -> Result<()>`, `t.eval() -> Result<()>`, `sync()` | Flush lazy graph or surface deferred errors |
 | Autodiff stop | `t.detach() -> Tensor` | Block gradient flow (`stop_gradient`) |
-| Device placement | `t.device_index() -> Option<usize>`, `t.to_device(idx: usize) -> Result<Tensor>` | Query or transfer device residence |
+| Device placement | `t.device_index() -> Result<usize>`, `t.to_device(idx: usize) -> Result<Tensor>` | Query or transfer device residence |
 | Host readback | `t.item() -> Result<f32>`, `item_f64`, `item_i32`, `item_i64`, `item_bool`, `to_vec_f32`, `to_vec_f64`, `to_vec_i32`, `to_vec_i64`, `to_host() -> Result<HostTensor>`, `to_raw_bytes() -> Result<Vec<u8>>` | Synchronize and copy to host |
 | Casting | `t.cast(Dtype)` / `t.to_dtype(Dtype)`, `to_f32`, `to_f64`, `to_bf16`, `to_f16`, `to_fp8_e4m3`, `to_fp8_e5m2`, `to_fp4`, `to_i8`, `to_i16`, `to_i32`, `to_i64`, `to_u8`, `to_u32` | Elementwise dtype conversion |
 
@@ -78,8 +79,8 @@ pub enum Precision {
 ## Shapes, Indexing, Sorting, and Vision Ops
 
 - **Shape transforms** `reshape(&[usize])`, `flatten()`, `unsqueeze(ax)`, `squeeze(ax)`, `broadcast_to(&[usize])`, `transpose()`, `permute(&[usize])`, `reverse(&[usize])`, `triu(diag)`, `tril(diag)`, `diag()`, `chunk(n, ax)`, `split(&[usize], ax)`, `repeat(&[usize])`, `repeat_interleave(repeats, ax)`, `roll(shift, ax)`, `pad(&[(lo, hi)], pad_value)`, `Tensor::concat(&[&Tensor], axis)`, `Tensor::stack(&[&Tensor], axis)`.
-- **Slicing, gather, and scatter** `slice_axis(axis, start, end)`, `index(idx: isize)`, `dynamic_slice(&start, size)`, `dynamic_update_slice(&update, &[&start])`, `dynamic_update_slice_axis(&update, axis, &start)`, `take(&indices)`, `gather(axis, &indices)`, `scatter_add(axis, &indices, &updates)`, `scatter_set(axis, &indices, &updates)`, `segment_sum(&segment_ids, num_segments)`.
-- **Sorting, selection, and scans** `sort`, `sort_axis`, `argsort`, `argsort_axis`, `top_k(k) -> (values, indices)`, `top_k_axis(k, axis)`, `argmax`, `argmax_axis`, `argmin`, `argmin_axis`, `searchsorted(&values, right)`, `unique(size, fill_value)`, `one_hot(depth)`, `bincount(bins)`, `cumsum`, `cumsum_axis`, `cumprod`, `cumprod_axis`, `cumlogsumexp`, `cumlogsumexp_axis`.
+- **Slicing, gather, and scatter** `slice_axis(axis, start, end)`, `index(idx: isize)`, `dynamic_slice(&start, size)`, `dynamic_update_slice(&update, &[&start])`, `dynamic_update_slice_axis(&update, axis, &start)`, `take(&indices)`, `take_axis(&indices, axis)`, `gather(axis, &indices)`, `scatter_add(axis, &indices, &updates)`, `scatter_set(axis, &indices, &updates)`, `segment_sum(&segment_ids, num_segments)`.
+- **Sorting, selection, and scans** `sort`, `sort_axis`, `argsort`, `argsort_axis`, `argsort_stable`, `argsort_stable_axis` (all backed by StableHLO `is_stable = true`), `top_k(k) -> (values, indices)`, `top_k_axis(k, axis)`, `argmax`, `argmax_axis`, `argmin`, `argmin_axis`, `searchsorted(&values, right)`, `unique(size, fill_value)`, `one_hot(depth)`, `bincount(bins)`, `cumsum`, `cumsum_axis`, `cumprod`, `cumprod_axis`, `cumlogsumexp`, `cumlogsumexp_axis`.
 - **Convolutions and image ops** `conv1d`, `conv1d_grouped`, `conv_transpose1d`, `conv2d`, `conv2d_grouped`, `conv_transpose2d`, `conv3d`, `conv3d_grouped`, `max_pool1d`, `avg_pool1d`, `max_pool2d`, `avg_pool2d`, `adaptive_avg_pool2d(h, w)`, `upsample_nearest(h, w)`, `resize_bilinear(h, w)`, `crop(top, left, h, w)`.
 
 ## Implicit Device RNG (`jacobi::rng`)

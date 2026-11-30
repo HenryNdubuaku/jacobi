@@ -46,13 +46,15 @@ Reference for `jacobi::transform` covering compilation, reverse-mode and forward
 | --- | --- | --- |
 | `for_loop` | `for_loop<S: Module>(steps: usize, init: S, body: impl Fn(Tensor, S) -> S) -> S` | Fixed-count `stablehlo.while` loop. Inside `grad`, automatically uses O(1)-graph checkpointed reverse `While` with O(1) in-place scatter-add and scaled `F8E5M2` outer gradient accumulation for large FP8 stacked weights |
 | `scan` | `scan<S: Module, X: Module, Y: Module>(xs: &X, init: S, body: impl Fn(S, X) -> (S, Y)) -> (S, Y)` | Sequence recurrence over leading axis `[T, ...]` collecting per-step outputs `[T, ...]` |
+| `map_chunks` | `map_chunks<I: Module, O: Module>(chunk_size: usize, inputs: &I, f: impl Fn(I) -> O) -> O` | Process axis 0 in chunks of at most `chunk_size` with per-chunk `checkpoint` rematerialization during `grad` and concatenate outputs along axis 0 |
 | `while_loop` | `while_loop<S: Module>(init: S, cond: impl Fn(&S) -> Tensor, body: impl Fn(S) -> S) -> S` | Data-dependent `stablehlo.while` loop |
 | `cond` | `cond<I: Module, O: Module>(pred: &Tensor, operand: &I, on_true, on_false) -> O` | Differentiable, `vmap`-safe `stablehlo.if` conditional |
 | `switch` | `switch<I: Module, O: Module>(index: &Tensor, operand: &I, branches: &[&dyn Fn(I) -> O]) -> O` | Differentiable multi-way `stablehlo.case` dispatch |
 
-## Data Parallelism (`pmap`)
+## Data Parallelism (`pmap`) and `Sharded<M>`
 
-- `pmap(f)` / `pmap_on(&engine, f)` returns `PmapFn<I, O, F>` (`.num_devices(n)`, `.donate(bool)`, `.autocast(Dtype)`, `.call(Vec<I>) -> Result<Vec<O>>`, `.mlir(&I)`).
+- `pmap(f)` / `pmap_on(&engine, f)` returns `PmapFn<I, O, F>` (`.num_devices(n)`, `.donate(bool)`, `.autocast(Dtype)`, `.call(Vec<I>) -> Result<Vec<O>>`, `.call_sharded(Sharded<I>) -> Result<Sharded<O>>`, `.mlir(&I)`).
+- `Sharded<M>` typed per-device handle (`Sharded::from_shards`, `Sharded::from_fn`, `Sharded::replicate`, `Sharded::replicate_n`, `.len()`, `.shards()`, `.into_shards()`, `.first()`, `.into_first()`, `.unreplicate()`, `.map`, `.try_map`, `.into_map`, `.try_into_map`, `.zip`, `.zip3`, `.unzip`, `.unzip3`).
 - Placement helpers `replicate(&m)`, `replicate_n(&m, n)`, `unreplicate(&replicas)`, `shard_batch(&x)`, `shard_batch_n(&x, n)`, `gather_shards(&shards)`.
 - Collectives `psum(&x)`, `pmean(&x)`, `pmax(&x)`, `pmin(&x)`, `all_gather(&t, dim)`, `replica_id()`.
 
@@ -67,7 +69,7 @@ Reference for `jacobi::transform` covering compilation, reverse-mode and forward
 | `Mesh` queries | `.axis_names()`, `.shape()`, `.device_ids()`, `.size()`, `.axis_pos(name)`, `.axis_size(name)`, `.coords_of(idx)`, `.flat_index(&coords)`, `.axis_groups(name)` | Introspect mesh topology and replica groups |
 | `PartitionSpec` | `PartitionSpec::new(&[Option<&str>])`, `by_axis("dp")`, `replicated()` | Maps tensor dimensions to mesh axis names |
 | `NamedSharding` | `NamedSharding::new(mesh, spec)` (`.shard_tensor`, `.gather_tensor`, `.mhlo_sharding`) | Binds a `PartitionSpec` to a `Mesh` |
-| `shard_map` / `shard_map_on` | `shard_map(mesh, in_specs, out_specs, f) -> ShardMapFn` (`.donate`, `.autocast`, `.call`, `.call_sharded`, `.compile_for`, `.mlir`) | Explicit per-shard SPMD computation over a named `Mesh` |
+| `shard_map` / `shard_map_on` | `shard_map(mesh, in_specs, out_specs, f) -> ShardMapFn` (`.donate`, `.autocast`, `.call`, `.call_sharded`, `.call_sharded_handle`, `.compile_for`, `.mlir`) | Explicit per-shard SPMD computation over a named `Mesh` |
 | `with_sharding_constraint` | `with_sharding_constraint(&t, &named_sharding) -> Tensor` | Emit XLA GSPMD `stablehlo.custom_call @Sharding` annotation |
 | Named-axis collectives | `axis_index(ax)`, `psum_axis(&x, ax)`, `pmean_axis(&x, ax)`, `pmax_axis(&x, ax)`, `pmin_axis(&x, ax)`, `all_gather_axis(&t, dim, ax)`, `all_to_all_axis(&t, ax, split_dim, concat_dim)` | Differentiable StableHLO collectives over any mesh axis (exact adjoint VJP for `all_to_all_axis` swaps `split_dim` and `concat_dim`) |
 | Synchronization | `barrier() -> Result<()>`, `barrier_on(&engine) -> Result<()>` | Synchronize all participating devices |

@@ -12,6 +12,7 @@ Annotate any Rust struct with `#[module]` to automatically derive `Clone` and im
 | Checkpointing | `model.save(path) -> Result<()>`, `model.load(path) -> Result<Self>` | Memory-mapped PyTorch-compatible `.safetensors` serialization |
 | Export | `model.export(&sample_x, \|m, x\| ..., path)`, `model.export_onnx(&sample_x, \|m, x\| ..., path)` | Export standalone StableHLO `.mlir` or ONNX (IR v9, Opset 18) |
 | Dtype casting | `model.to_bf16()`, `to_f16()`, `to_f32()`, `to_dtype(Dtype)` | Cast all floating-point tensor leaves |
+| Device placement | `model.to_device(device_idx: usize) -> Result<Self>`, `to_device(&m, device_idx)` | Move all tensor leaves of a module to `device_idx` |
 | Tree utilities | `leaves(&m)`, `named_leaves(&m)`, `unflatten(&template, &leaves)`, `module_map(&m, f)`, `module_zip_map(&a, &b, f)` | Functional pytree traversal and reconstruction |
 | Flat parameter vector | `ravel_module(&m) -> (Tensor, Unravel<M>)` | Pack all parameters into one 1D `Tensor` with an inverse `Unravel<M>` handle |
 
