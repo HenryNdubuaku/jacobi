@@ -285,17 +285,22 @@ impl Gemma4Model {
         let k = rope.apply_dynamic(&rms_norm(&k, &kn_g, cfg.rms_norm_eps), pos);
         let (next_cache, k_full, v_full) = cache.update_layer(layer_idx, &k, &v, pos);
         let scale = 1.0 / (cfg.head_dim as f64).sqrt();
-        let ctx = nn::kv_cache_attention_with_options(
-            &q,
-            &k_full,
-            &v_full,
-            pos,
-            next_cache.sliding_window,
-            use_sage,
-            Some(scale),
-        )
-        .permute(&[0, 2, 1, 3])
-        .reshape(&[b * t, cfg.num_attention_heads * cfg.head_dim]);
+        let attn_raw = if t > 1 {
+            nn::flash_attention(&q, &k, &v, true, Some(scale))
+        } else {
+            nn::kv_cache_attention_with_options(
+                &q,
+                &k_full,
+                &v_full,
+                pos,
+                next_cache.sliding_window,
+                use_sage,
+                Some(scale),
+            )
+        };
+        let ctx = attn_raw
+            .permute(&[0, 2, 1, 3])
+            .reshape(&[b * t, cfg.num_attention_heads * cfg.head_dim]);
         let attn = self.lin(cfg, &ctx, &wo).reshape(&[b, t, h]);
         let x = x + &rms_norm(&attn, &post_a_g, cfg.rms_norm_eps);
 
@@ -433,17 +438,22 @@ fn main() -> Result<()> {
         .windows(2)
         .find(|w| w[0] == "--prompt-len")
         .and_then(|w| w[1].parse().ok())
-        .unwrap_or(if small { 8 } else { 128 });
+        .unwrap_or(if small { 8 } else { 4096 });
     let rollout_len: usize = args
         .windows(2)
         .find(|w| w[0] == "--rollout-len")
         .and_then(|w| w[1].parse().ok())
-        .unwrap_or(if small { 8 } else { 256 });
+        .unwrap_or(if small { 8 } else { 1024 });
     let sliding_window: usize = args
         .windows(2)
         .find(|w| w[0] == "--window")
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(if small { 16 } else { 512 });
+    let rollout_group: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--group")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(1);
     let fp8_mode = match args
         .windows(2)
         .find(|w| w[0] == "--fp8-mode")
@@ -914,6 +924,7 @@ fn main() -> Result<()> {
         };
         let rope_r = RoPE::new(cfg.head_dim, (prompt_len + rollout_len + 16).max(64));
         let cfg_r = cfg.clone();
+        let rollout_batch = batch * rollout_group;
         let rollout_fn = jit(move |(m, prompt_ids): (Gemma4Model, Tensor)| {
             let init_cache = nn::RolloutKvCache::new_sliding_window(
                 cfg_r.num_hidden_layers,
@@ -926,18 +937,23 @@ fn main() -> Result<()> {
             let zero = Tensor::scalar_i32(0);
             let (prefill_logits, prefill_cache) =
                 m.forward_step_cached(&cfg_r, &rope_r, &prompt_ids, &zero, init_cache, use_sage);
-            let first_tok = prefill_logits.argmax_axis(1).unsqueeze(1);
+            let group_cache = prefill_cache.repeat_for_group(rollout_group);
+            let first_tok = prefill_logits
+                .argmax_axis(1)
+                .unsqueeze(1)
+                .broadcast_to(&[batch, rollout_group])
+                .reshape(&[rollout_batch, 1]);
             let start_pos = Tensor::scalar_i32(prompt_len as i32);
             let (gen_toks, _gen_lps, _final_cache) = nn::batched_rollout_loop(
                 rollout_len,
                 first_tok,
-                prefill_cache,
+                group_cache,
                 start_pos,
                 |tok, pos, c| {
                     let (step_logits, next_c) =
                         m.forward_step_cached(&cfg_r, &rope_r, tok, pos, c, use_sage);
                     let next_tok = step_logits.argmax_axis(1);
-                    let lp = Tensor::zeros(&[batch, 1]);
+                    let lp = Tensor::zeros(&[rollout_batch, 1]);
                     (next_tok.unsqueeze(1), lp, next_c)
                 },
             );
@@ -956,7 +972,12 @@ fn main() -> Result<()> {
         let w_toks = rollout_fn.call((mref.clone(), prompt_ids.clone()))?;
         let _ = w_toks.to_f32().mean().item()?;
         println!(
-            "  rollout warmup (Sage={}, window={}, kv={:?}): {:.4}s",
+            "  rollout warmup (prompt={}, decode={}, batch={}x{}={}, Sage={}, window={}, kv={:?}): {:.4}s",
+            prompt_len,
+            rollout_len,
+            batch,
+            rollout_group,
+            rollout_batch,
             use_sage,
             sliding_window,
             kv_dt,
@@ -972,12 +993,13 @@ fn main() -> Result<()> {
         r_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med = r_times[r_times.len() / 2];
         println!(
-            "  rollout median ({} runs): {:.4}s ({:.1} tok/s across {} sequences x {} tokens, Sage={}, window={})",
+            "  rollout median ({} runs): {:.4}s ({:.1} tok/s across {} sequences x {} tokens, prompt={}, Sage={}, window={})",
             runs,
             med,
-            (batch * rollout_len) as f64 / med,
-            batch,
+            (rollout_batch * rollout_len) as f64 / med,
+            rollout_batch,
             rollout_len,
+            prompt_len,
             use_sage,
             sliding_window
         );

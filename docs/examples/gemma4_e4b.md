@@ -56,18 +56,19 @@ JACOBI_CKPT_LAYERS=10 JACOBI_FMHA_Q_TILE=1024 JACOBI_LM_CHUNK=8192 \
 JACOBI_CKPT_LAYERS=10 JACOBI_FMHA_Q_TILE=1024 JACOBI_LM_CHUNK=8192 \
   cargo run --release --example gemma4_e4b -- --fp8 --skip-fwd --adamw --fp8-mode sr --batch 8 --seq 4096 --tokens-file synth_1b.bin --max-tokens 1000000000
 
-# Batched RL Rollout (512 sequences x 256 rollout tokens, SageAttention + window=512 + FP8 KV cache)
-cargo run --release --example gemma4_e4b -- --fp8 --skip-fwd --rollout --batch 512 --prompt-len 128 --rollout-len 256 --window 512 --runs 5
+# Batched RL Rollout (32 4K prompts x 16 GRPO rollouts = 512 x 1,024 tokens, SageAttention + window=512 + FP8 KV)
+cargo run --release --example gemma4_e4b -- --fp8 --skip-fwd --rollout --batch 32 --group 16 --prompt-len 4096 --rollout-len 1024 --window 512 --runs 3
 ```
 
 ## 1x B200 180GB Benchmark Results (4K Context, FP8, `PleIAs/SYNTH`)
 
 Measured on random-weight architecture replicas (no HuggingFace weight-parity check).
 
-| Mode | Batch | Checkpointed Layers | Peak HBM | Throughput | 15-Step CE Loss | Est. Cost / 1T |
+| Mode | Batch | Checkpointed Layers | Peak HBM | Throughput | 15-Step CE Loss | Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- |
 | Forward (4k) | 16 | N/A | 21.59 GB | 154,127.0 tok/s | N/A | N/A |
 | Train (Full AdamW, SR, 4k) | 8 | 10 of 42 | 155.07 GB | 35,020.9 tok/s | 12.83 -> 8.85 | $39.7k |
 | Train (Full AdamW, SR, 4k) | 16 | 42 of 42 | 84.31 GB | 33,666.2 tok/s | 12.84 -> 9.01 | $41.3k |
 | Train (rank-32 EfficientAdamW, SR, 4k) | 8 | 0 of 42 | 154.46 GB | 32,915.7 tok/s | 12.83 -> 10.48 | $42.2k |
-| Rollout (Sage + SW-512, 128->256) | 512 | N/A | 24.56 GB | 29,439.6 tok/s | N/A | N/A |
+| Rollout (Sage + SW-512, 4k->1k, 32x16) | 512 | N/A | 20.17 GB | 30,998.7 tok/s | N/A | N/A |
+| Rollout (Sage + SW-512, 4k->1k, 64x1) | 64 | N/A | 31.88 GB | 8,111.7 tok/s | N/A | N/A |

@@ -347,17 +347,22 @@ impl InklingShard {
 
         let (next_cache, k_full, v_full) = cache.update_layer(cache_idx, &k, &v, pos);
         let scale = 1.0 / (cfg.head_dim as f64).sqrt();
-        let attn_ctx = nn::kv_cache_attention_with_options(
-            &q,
-            &k_full,
-            &v_full,
-            pos,
-            next_cache.sliding_window,
-            use_sage,
-            Some(scale),
-        )
-        .permute(&[0, 2, 1, 3])
-        .reshape(&[b * t, cfg.num_attention_heads * cfg.head_dim]);
+        let attn_raw = if t > 1 {
+            nn::flash_attention(&q, &k, &v, true, Some(scale))
+        } else {
+            nn::kv_cache_attention_with_options(
+                &q,
+                &k_full,
+                &v_full,
+                pos,
+                next_cache.sliding_window,
+                use_sage,
+                Some(scale),
+            )
+        };
+        let attn_ctx = attn_raw
+            .permute(&[0, 2, 1, 3])
+            .reshape(&[b * t, cfg.num_attention_heads * cfg.head_dim]);
         let attn = lin(&attn_ctx, &wo).reshape(&[b, t, h]);
         let x = x + &attn;
 
@@ -548,17 +553,22 @@ fn main() -> Result<()> {
         .windows(2)
         .find(|w| w[0] == "--prompt-len")
         .and_then(|w| w[1].parse().ok())
-        .unwrap_or(if small { 8 } else { 128 });
+        .unwrap_or(if small { 8 } else { 4096 });
     let rollout_len: usize = args
         .windows(2)
         .find(|w| w[0] == "--rollout-len")
         .and_then(|w| w[1].parse().ok())
-        .unwrap_or(if small { 8 } else { 256 });
+        .unwrap_or(if small { 8 } else { 1024 });
     let sliding_window: usize = args
         .windows(2)
         .find(|w| w[0] == "--window")
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(if small { 16 } else { 512 });
+    let rollout_group: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--group")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(1);
     let fp8_mode = match args
         .windows(2)
         .find(|w| w[0] == "--fp8-mode")
@@ -1260,12 +1270,18 @@ fn main() -> Result<()> {
                     init_cache,
                     use_sage,
                 );
-                let first_tok = prefill_logits.argmax_axis(1).unsqueeze(1);
+                let rollout_batch = batch * rollout_group;
+                let group_cache = prefill_cache.repeat_for_group(rollout_group);
+                let first_tok = prefill_logits
+                    .argmax_axis(1)
+                    .unsqueeze(1)
+                    .broadcast_to(&[batch, rollout_group])
+                    .reshape(&[rollout_batch, 1]);
                 let start_pos = Tensor::scalar_i32(prompt_len as i32);
                 let (gen_toks, _gen_lps, _final_cache) = nn::batched_rollout_loop(
                     rollout_len,
                     first_tok,
-                    prefill_cache,
+                    group_cache,
                     start_pos,
                     |tok, pos, c| {
                         let (step_logits, next_c) = shard.forward_step_cached(
@@ -1281,7 +1297,7 @@ fn main() -> Result<()> {
                             use_sage,
                         );
                         let next_tok = step_logits.argmax_axis(1);
-                        let lp = Tensor::zeros(&[batch, 1]);
+                        let lp = Tensor::zeros(&[rollout_batch, 1]);
                         (next_tok.unsqueeze(1), lp, next_c)
                     },
                 );
@@ -1296,6 +1312,7 @@ fn main() -> Result<()> {
                 .collect();
             prompt_shards.push(Tensor::from_i32(&host, &[batch, prompt_len]).to_device(d)?);
         }
+        let global_rollout_batch = global_batch * rollout_group;
         let t_warm = Instant::now();
         let warm_in: Vec<(InklingShard, Tensor)> = sref
             .iter()
@@ -1306,7 +1323,12 @@ fn main() -> Result<()> {
         let _ = warm_out[0].to_f32().mean().item()?;
         if proc_id == 0 {
             println!(
-                "  rollout warmup (Sage={}, window={}, kv={:?}): {:.4}s",
+                "  rollout warmup (prompt={}, decode={}, global={}x{}={}, Sage={}, window={}, kv={:?}): {:.4}s",
+                prompt_len,
+                rollout_len,
+                global_batch,
+                rollout_group,
+                global_rollout_batch,
                 use_sage,
                 sliding_window,
                 kv_dt,
@@ -1330,12 +1352,13 @@ fn main() -> Result<()> {
         let med = r_times[r_times.len() / 2];
         if proc_id == 0 {
             println!(
-                "  rollout median ({} runs): {:.4}s ({:.1} tok/s across {} global sequences x {} tokens, Sage={}, window={})",
+                "  rollout median ({} runs): {:.4}s ({:.1} tok/s across {} global sequences x {} tokens, prompt={}, Sage={}, window={})",
                 runs,
                 med,
-                (global_batch * rollout_len) as f64 / med,
-                global_batch,
+                (global_rollout_batch * rollout_len) as f64 / med,
+                global_rollout_batch,
                 rollout_len,
+                prompt_len,
                 use_sage,
                 sliding_window
             );

@@ -161,24 +161,37 @@ impl RolloutKvCache {
             v_new.clone()
         };
 
-        let write_pos = match self.sliding_window {
-            Some(w) if self.max_seq_len <= w && kn.shape().get(2).copied().unwrap_or(1) == 1 => {
-                let wf = w as f64;
-                let pf = pos.to_f32();
-                let q = (&pf / wf).floor();
-                (&pf - q * wf).to_dtype(Dtype::I32)
-            }
-            _ => pos.to_dtype(Dtype::I32),
+        let step_len = kn.shape().get(2).copied().unwrap_or(1);
+        let (kn_w, vn_w, write_pos) = if step_len > self.max_seq_len {
+            let keep_start = step_len - self.max_seq_len;
+            (
+                kn.slice_axis(2, keep_start, step_len),
+                vn.slice_axis(2, keep_start, step_len),
+                Tensor::scalar_i32(0),
+            )
+        } else {
+            let wp = match self.sliding_window {
+                Some(w) if self.max_seq_len <= w && step_len == 1 => {
+                    let wf = w as f64;
+                    let pf = pos.to_f32();
+                    let q = (&pf / wf).floor();
+                    (&pf - q * wf).to_dtype(Dtype::I32)
+                }
+                _ => pos.to_dtype(Dtype::I32),
+            };
+            (kn, vn, wp)
         };
         let l_i32 = layer_idx.to_dtype(Dtype::I32);
         let zero = Tensor::scalar_i32(0);
 
-        let next_k = self
-            .k
-            .dynamic_update_slice(&kn.unsqueeze(0), &[&l_i32, &zero, &zero, &write_pos, &zero]);
-        let next_v = self
-            .v
-            .dynamic_update_slice(&vn.unsqueeze(0), &[&l_i32, &zero, &zero, &write_pos, &zero]);
+        let next_k = self.k.dynamic_update_slice(
+            &kn_w.unsqueeze(0),
+            &[&l_i32, &zero, &zero, &write_pos, &zero],
+        );
+        let next_v = self.v.dynamic_update_slice(
+            &vn_w.unsqueeze(0),
+            &[&l_i32, &zero, &zero, &write_pos, &zero],
+        );
         let k_upd = next_k.dynamic_slice(&l_i32, 1).squeeze(0);
         let v_upd = next_v.dynamic_slice(&l_i32, 1).squeeze(0);
         let next = Self {

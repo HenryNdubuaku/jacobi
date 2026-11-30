@@ -67,18 +67,19 @@ JACOBI_BACKEND=cpu cargo run --release --example inkling_mini_2_26b -- --small -
 JACOBI_MOE_CF=1.00 JACOBI_CKPT_LAYERS=42 JACOBI_LM_CHUNK=8192 \
   cargo run --release --example inkling_mini_2_26b -- --fp8 --skip-fwd --adamw --fp8-mode sr --batch 24 --seq 4096 --runs 15 --lr 3e-4 --warmup 3
 
-# Batched distributed Rollout across 8x H200 (2,048 global sequences x 256 rollout tokens)
+# Batched distributed Rollout across 8x H200 (128 4K prompts x 16 GRPO rollouts = 2,048 x 1,024 tokens)
 JACOBI_MOE_CF=1.00 cargo run --release --example inkling_mini_2_26b -- \
-  --fp8 --skip-fwd --rollout --batch 256 --prompt-len 128 --rollout-len 256 --window 512 --runs 5
+  --fp8 --skip-fwd --rollout --batch 16 --group 16 --prompt-len 4096 --rollout-len 1024 --window 512 --runs 3
 ```
 
 ## 8x H200 141GB Benchmark Results (4K Context, FP8, `EP=8`, `PleIAs/SYNTH`)
 
 Measured on random-weight architecture replicas (no HuggingFace weight-parity check). Cluster Peak HBM is reported as `device-0 peak HBM x 8`.
 
-| Mode | Global Batch | Capacity Factor / Ckpt | Peak HBM (Per GPU / Cluster) | Throughput | 15-Step CE Loss | Est. Cost / 1T |
+| Mode | Global Batch | Capacity Factor / Ckpt | Peak HBM (Per GPU / Cluster) | Throughput | 15-Step CE Loss | Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- |
 | Forward (4k) | 192 | 1.00 / N/A | 26.25 GB / 210.00 GB | 356,043.9 tok/s | N/A | N/A |
 | Train (Full AdamW, SR, 4k) | 192 | 1.00 / 42 of 48 | 126.93 GB / 1,015.44 GB | 105,419.8 tok/s | 12.66 -> 8.32 | $73.8k |
 | Train (rank-32 EfficientAdamW, SR, 4k) | 192 | 1.00 / 42 of 48 | 122.89 GB / 983.12 GB | 102,142.6 tok/s | 12.66 -> 10.92 | $76.1k |
-| Rollout (Sage + SW-512, 128->256) | 2,048 | 1.00 / N/A | 20.99 GB / 167.92 GB | 60,159.7 tok/s | N/A | N/A |
+| Rollout (Sage + SW-512, 4k->1k, 128x16) | 2,048 | 1.00 / N/A | 18.72 GB / 149.76 GB | 63,084.2 tok/s | N/A | N/A |
+| Rollout (Sage + SW-512, 4k->1k, 256x1) | 256 | 1.00 / N/A | 20.08 GB / 160.64 GB | 11,727.1 tok/s | N/A | N/A |

@@ -63,8 +63,8 @@ JACOBI_NUM_PROCESSES=2 JACOBI_PROCESS_ID=1 JACOBI_COORDINATOR_ADDR=10.0.2.6:2950
     --fp8 --skip-fwd --efficient-train --rank 32 --update-gap 50 --scale 2.5 \
     --fp8-mode sr --batch 5 --seq 4096 --runs 15 --lr 3e-4 --warmup 3
 
-# Batched Rollout across 16x H200 (4,096 global sequences x 256 rollout tokens)
-# Run on both nodes with --rollout --batch 256 --prompt-len 128 --rollout-len 256 --window 512
+# Batched Rollout across 16x H200 (128 4K prompts x 16 GRPO rollouts = 2,048 x 1,024 tokens)
+# Run on both nodes with --rollout --batch 8 --group 16 --prompt-len 4096 --rollout-len 1024 --window 512
 ```
 
 See the [Distributed Training guide](../guide/distributed.md) for NCCL, RoCE/InfiniBand, and PJRT coordinator details.
@@ -73,12 +73,14 @@ See the [Distributed Training guide](../guide/distributed.md) for NCCL, RoCE/Inf
 
 Measured on random-weight architecture replicas (no HuggingFace weight-parity check). Cluster Peak HBM is reported as `device-0 peak HBM x 16`.
 
-| Mode | Global Batch | Capacity Factor | Peak HBM (Per GPU / Cluster) | Throughput | 15-Step CE Loss | Est. Cost / 1T |
+| Mode | Global Batch | Capacity Factor | Peak HBM (Per GPU / Cluster) | Throughput | 15-Step CE Loss | Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- |
 | Forward (4k) | 64 | 1.25 | 46.49 GB / 743.84 GB | 217,233.5 tok/s | N/A | N/A |
 | Train (rank-32 EfficientAdamW, SR, 4k) | 80 | 1.00 | 132.19 GB / 2,115.04 GB | 52,965.7 tok/s | 12.57 -> 10.62 | $293.7k |
 | Train (rank-32 EfficientAdamW, SR, 4k) | 64 | 1.00 | 123.39 GB / 1,974.24 GB | 51,830.4 tok/s | 12.61 -> 10.68 | $300.1k |
-| Rollout (Sage + SW-512, 128->256) | 4,096 | 1.00 | 54.71 GB / 875.36 GB | 73,088.4 tok/s | N/A | N/A |
+| Train (Full AdamW, EP=16, 4k) | 16 (min) | 1.00 | OOM (>141 GB / >2,256 GB) | OOM | N/A | N/A |
+| Rollout (Sage + SW-512, 4k->1k, 128x16) | 2,048 | 1.00 | 49.80 GB / 796.80 GB | 42,923.5 tok/s | N/A | N/A |
+| Rollout (Sage + SW-512, 4k->1k, 128x1) | 128 | 1.00 | 49.80 GB / 796.80 GB | 2,995.0 tok/s | N/A | N/A |
 
 ### Full AdamW vs Rank-32 `EfficientAdamW` (16-Layer / 106B Slice, 16x H200, `DP=2 x EP=8`)
 

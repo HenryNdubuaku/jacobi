@@ -231,19 +231,20 @@ Select backend with `use_backend(Backend::Cpu | Backend::Cuda | Backend::Metal |
 
 ## 7. Architecture Benchmarks (4,096 Context, FP8, `PleIAs/SYNTH` Cross-Entropy & Rollout)
 
-Measured on random-weight architecture replicas with live `PleIAs/SYNTH` next-token cross-entropy and batched RL Rollout (`128`-token prefill + `256` rollout tokens, SageAttention + `window=512` FP8 KV cache). Cluster `Peak RAM` is `device-0 peak HBM x GPU count`.
+Measured on random-weight architecture replicas with live `PleIAs/SYNTH` next-token cross-entropy and batched RL Rollout (`4,096`-token FlashAttention prefill + `1,024` rollout tokens, group-16, SageAttention + `window=512` FP8 KV cache). Cluster `Peak RAM` is `device-0 peak HBM x GPU count`.
 
-| Model | Hardware | Parallelism | Mode | Batch | Peak RAM (dev0 x N) | Throughput | 15-Step CE Loss | Est. Cost / 1T |
+| Model | Hardware | Parallelism | Mode | Batch | Peak RAM (dev0 x N) | Throughput | 15-Step CE Loss | Cost / 1T |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward (4k) | 16 | 21.59 GB | 154,127.0 tok/s | N/A | N/A |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW, 4k) | 8 | 155.07 GB | 35,020.9 tok/s | 12.83 -> 8.85 | $39.7k |
-| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout (Sage + SW-512) | 512 | 24.56 GB | 29,439.6 tok/s | N/A | N/A |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward (4k) | 192 | 210.00 GB | 356,043.9 tok/s | N/A | N/A |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW, 4k) | 192 | 1,015.44 GB | 105,419.8 tok/s | 12.66 -> 8.32 | $73.8k |
-| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout (Sage + SW-512) | 2,048 | 167.92 GB | 60,159.7 tok/s | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward (4k) | 64 | 743.84 GB | 217,233.5 tok/s | N/A | N/A |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (rank-32 EfficientAdamW, 4k) | 80 | 2,115.04 GB | 52,965.7 tok/s | 12.57 -> 10.62 | $293.7k |
-| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout (Sage + SW-512) | 4,096 | 875.36 GB | 73,088.4 tok/s | N/A | N/A |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Forward | 16 | 21.59 GB | 154,127.0 tok/s | N/A | N/A |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Train (Full AdamW) | 8 | 155.07 GB | 35,020.9 tok/s | 12.83 -> 8.85 | $39.7k |
+| Gemma-4-E4B (7.4B) | 1x B200 180GB | Single GPU | Rollout (Sage + SW-512, 4k->1k) | 512 | 20.17 GB | 30,998.7 tok/s | N/A | N/A |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Forward | 192 | 210.00 GB | 356,043.9 tok/s | N/A | N/A |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Train (Full AdamW) | 192 | 1,015.44 GB | 105,419.8 tok/s | 12.66 -> 8.32 | $73.8k |
+| Inkling-2-Mini (26B) | 8x H200 141GB | Expert Parallel | Rollout (Sage + SW-512, 4k->1k) | 2,048 | 149.76 GB | 63,084.2 tok/s | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Forward | 64 | 743.84 GB | 217,233.5 tok/s | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (Rank-32 EfficientAdamW) | 80 | 2,115.04 GB | 52,965.7 tok/s | 12.57 -> 10.62 | $293.7k |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Train (AdamW) | 16 (min) | OOM (>2,256 GB) | OOM | N/A | N/A |
+| DeepSeek-V4-Flash (283B) | 16x H200 141GB | Data + Expert Parallel | Rollout (Sage + SW-512, 4k->1k) | 2,048 | 796.80 GB | 42,923.5 tok/s | N/A | N/A |
 
 Source examples:
 - https://github.com/HenryNdubuaku/jacobi/blob/main/examples/diffusion.rs
