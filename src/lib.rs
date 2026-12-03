@@ -80,13 +80,14 @@ pub use tensor::{Tensor, einsum, einsum_in};
 pub use transform::{
     EfficientGrad, EfficientGradConfig, FactoredTensor, JitFn, Mesh, NamedSharding, PartitionSpec,
     PendingCall, PmapFn, ShardMapFn, Sharded, TensorSpec, all_gather, all_gather_axis,
-    all_to_all_axis, axis_index, barrier, barrier_on, checkpoint, cond, custom_vjp, efficient_grad,
-    efficient_grad_with, eval, eval_shape, for_loop, for_loop_selective, gather_shards, grad,
-    hessian, hvp, jacfwd, jacobian, jit, jit_autocast, jit_on, jvp, map_chunks, pmap, pmap_on,
-    pmax, pmax_axis, pmean, pmean_axis, pmin, pmin_axis, psum, psum_axis, remat, replica_id,
-    replicate, replicate_n, scan, shard_batch, shard_batch_n, shard_map, shard_map_on, switch,
-    unreplicate, value_and_efficient_grad, value_and_efficient_grad_warm,
-    value_and_efficient_grad_with, value_and_grad, vmap, while_loop, with_sharding_constraint,
+    all_to_all_axis, auto_ckpt_steps, axis_index, barrier, barrier_on, checkpoint, cond,
+    custom_vjp, efficient_grad, efficient_grad_with, eval, eval_shape, for_loop, for_loop_auto,
+    for_loop_selective, gather_shards, grad, hessian, hvp, jacfwd, jacobian, jit, jit_autocast,
+    jit_on, jvp, map_chunks, pmap, pmap_on, pmax, pmax_axis, pmean, pmean_axis, pmin, pmin_axis,
+    psum, psum_axis, remat, replica_id, replicate, replicate_n, scan, scan_auto, scan_selective,
+    shard_batch, shard_batch_n, shard_map, shard_map_on, switch, unreplicate,
+    value_and_efficient_grad, value_and_efficient_grad_warm, value_and_efficient_grad_with,
+    value_and_grad, vmap, while_loop, with_sharding_constraint,
 };
 
 /// Convenience re-exports of the most commonly used Jacobi types, layers, optimizers, and transforms.
@@ -113,7 +114,8 @@ pub mod prelude {
         self, BatchNorm2d, BatchNormStats, CausalConv1d, ConformerConvModule, Conv1d, Conv2d,
         Conv3d, ConvTranspose1d, ConvTranspose2d, Dropout, Embedding, GroupNorm, KvCache, Layer,
         LayerNorm, Linear, LoraLinear, MoeDispatchConfig, MultiheadAttention, NoiseSchedule,
-        RmsNorm, RoPE, RolloutConfig, RolloutKvCache, Sequential, chunked_cross_entropy,
+        RmsNorm, RoPE, RolloutConfig, RolloutKvCache, Sequential, batch_fused_apply,
+        chunked_cross_entropy, chunked_cross_entropy_indexed, chunked_cross_entropy_indexed_tn,
         chunked_cross_entropy_tn, chunked_cross_entropy_with_softcap, chunked_lm_head_loss,
         chunked_lm_head_loss_tn, moe_swiglu_dispatch, moe_swiglu_dispatch_all_to_all,
         moe_swiglu_dispatch_all_to_all_fused_tn, moe_swiglu_dispatch_local,
@@ -135,14 +137,14 @@ pub mod prelude {
     pub use crate::transform::{
         EfficientGrad, EfficientGradConfig, FactoredTensor, JitFn, Mesh, NamedSharding,
         PartitionSpec, PendingCall, PmapFn, ShardMapFn, Sharded, TensorSpec, all_gather,
-        all_gather_axis, all_to_all_axis, axis_index, barrier, barrier_on, checkpoint, cond,
-        custom_vjp, efficient_grad, efficient_grad_with, eval, eval_shape, for_loop,
-        for_loop_selective, gather_shards, grad, hessian, hvp, jacfwd, jacobian, jit, jit_autocast,
-        jit_on, jvp, map_chunks, pmap, pmap_on, pmax, pmax_axis, pmean, pmean_axis, pmin,
-        pmin_axis, psum, psum_axis, remat, replica_id, replicate, replicate_n, scan, shard_batch,
-        shard_batch_n, shard_map, shard_map_on, switch, unreplicate, value_and_efficient_grad,
-        value_and_efficient_grad_warm, value_and_efficient_grad_with, value_and_grad, vmap,
-        while_loop, with_sharding_constraint,
+        all_gather_axis, all_to_all_axis, auto_ckpt_steps, axis_index, barrier, barrier_on,
+        checkpoint, cond, custom_vjp, efficient_grad, efficient_grad_with, eval, eval_shape,
+        for_loop, for_loop_auto, for_loop_selective, gather_shards, grad, hessian, hvp, jacfwd,
+        jacobian, jit, jit_autocast, jit_on, jvp, map_chunks, pmap, pmap_on, pmax, pmax_axis,
+        pmean, pmean_axis, pmin, pmin_axis, psum, psum_axis, remat, replica_id, replicate,
+        replicate_n, scan, scan_auto, scan_selective, shard_batch, shard_batch_n, shard_map,
+        shard_map_on, switch, unreplicate, value_and_efficient_grad, value_and_efficient_grad_warm,
+        value_and_efficient_grad_with, value_and_grad, vmap, while_loop, with_sharding_constraint,
     };
     pub use jacobi_macros::module;
 }

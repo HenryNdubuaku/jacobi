@@ -476,11 +476,7 @@ impl InklingShard {
         let pass_table = Tensor::from_i32(&pass_sched, &[total_visits]);
         let gate_table = Tensor::from_f32(&gate_mask_vals, &[total_visits]).to_bf16();
 
-        let ckpt_visits = std::env::var("JACOBI_CKPT_LAYERS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(total_visits);
-        h = for_loop_selective(total_visits, ckpt_visits, h, |step_idx, st| {
+        h = for_loop_auto(total_visits, h, |step_idx, st| {
             let s_idx = step_idx.to_i32().reshape(&[1]);
             let l_idx = layer_table.take(&s_idx).squeeze(0).to_f32();
             let p_idx = pass_table.take(&s_idx).squeeze(0).to_f32();

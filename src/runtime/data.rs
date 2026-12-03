@@ -32,6 +32,12 @@ enum PrefetchMode<T> {
         submit_idx: usize,
         yield_idx: usize,
     },
+    Pooled {
+        rx: Option<Receiver<T>>,
+        free_tx: Option<SyncSender<T>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    },
 }
 
 /// Background host prefetcher supporting single-stream, multi-worker ordered, and staged pipelines.
@@ -215,6 +221,67 @@ impl<T: Send + 'static> Prefetcher<T> {
         prefetcher
     }
 
+    /// Prefetches into a fixed pool of recycled `buffers` on a background thread, avoiding
+    /// per-step host allocations and page faults. Return each consumed buffer with [`Self::recycle`].
+    pub fn pooled<F>(buffers: Vec<T>, mut fill: F) -> Self
+    where
+        F: FnMut(&mut T) -> bool + Send + 'static,
+    {
+        if buffers.is_empty() {
+            return Self {
+                mode: PrefetchMode::Pooled {
+                    rx: None,
+                    free_tx: None,
+                    stop: Arc::new(AtomicBool::new(true)),
+                    handle: None,
+                },
+            };
+        }
+        let cap = buffers.len();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<T>(cap);
+        let (free_tx, free_rx) = mpsc::sync_channel::<T>(cap);
+        let stop = Arc::new(AtomicBool::new(false));
+        for buf in buffers {
+            let _ = free_tx.send(buf);
+        }
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                let Ok(mut buf) = free_rx.recv() else {
+                    break;
+                };
+                if stop_c.load(Ordering::Relaxed) || !fill(&mut buf) {
+                    break;
+                }
+                if ready_tx.send(buf).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            mode: PrefetchMode::Pooled {
+                rx: Some(ready_rx),
+                free_tx: Some(free_tx),
+                stop,
+                handle: Some(handle),
+            },
+        }
+    }
+
+    /// Returns a consumed buffer back to a [`Self::pooled`] prefetcher for reuse (no-op for other modes).
+    pub fn recycle(&self, buf: T) {
+        if let PrefetchMode::Pooled {
+            free_tx: Some(tx),
+            stop,
+            ..
+        } = &self.mode
+        {
+            if !stop.load(Ordering::Relaxed) {
+                let _ = tx.send(buf);
+            }
+        }
+    }
+
     fn submit_staged_one(&mut self) {
         if let PrefetchMode::Staged {
             task_txs,
@@ -296,6 +363,7 @@ impl<T: Send + 'static> Iterator for Prefetcher<T> {
                     }
                 }
             }
+            PrefetchMode::Pooled { rx, .. } => rx.as_ref()?.recv().ok(),
         }
     }
 }
@@ -341,6 +409,19 @@ impl<T> Drop for Prefetcher<T> {
                     let _ = h.join();
                 }
             }
+            PrefetchMode::Pooled {
+                rx,
+                free_tx,
+                stop,
+                handle,
+            } => {
+                stop.store(true, Ordering::Relaxed);
+                drop(free_tx.take());
+                drop(rx.take());
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
+            }
         }
     }
 }
@@ -376,6 +457,10 @@ pub struct DataLoader<D, B, C> {
     shuffle: bool,
     drop_last: bool,
     prefetch: usize,
+    num_workers: usize,
+    rank: usize,
+    world_size: usize,
+    start_batch: usize,
     seed: u64,
     _batch: std::marker::PhantomData<fn() -> B>,
 }
@@ -394,6 +479,10 @@ where
             shuffle: false,
             drop_last: false,
             prefetch: 2,
+            num_workers: 1,
+            rank: 0,
+            world_size: 1,
+            start_batch: 0,
             seed: 0x243F6A8885A308D3,
             _batch: std::marker::PhantomData,
         }
@@ -414,6 +503,23 @@ where
         self
     }
 
+    pub fn num_workers(mut self, workers: usize) -> Self {
+        self.num_workers = workers.max(1);
+        self
+    }
+
+    pub fn shard(mut self, rank: usize, world_size: usize) -> Self {
+        let ws = world_size.max(1);
+        self.world_size = ws;
+        self.rank = rank % ws;
+        self
+    }
+
+    pub fn start_batch(mut self, batch: usize) -> Self {
+        self.start_batch = batch;
+        self
+    }
+
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
@@ -421,17 +527,26 @@ where
 
     pub fn num_batches(&self) -> usize {
         let n = self.dataset.len();
-        if self.drop_last {
+        let total = if self.drop_last {
             n / self.batch_size
         } else {
             n.div_ceil(self.batch_size)
+        };
+        if self.world_size <= 1 {
+            total
+        } else if self.drop_last {
+            total / self.world_size
+        } else if self.rank < total {
+            (total - self.rank).div_ceil(self.world_size)
+        } else {
+            0
         }
     }
 
-    pub fn iter_epoch(&self, epoch: usize) -> Prefetcher<B> {
+    pub fn iter_epoch_from(&self, epoch: usize, start_batch: usize) -> Prefetcher<B> {
         let n = self.dataset.len();
-        let mut indices: Vec<usize> = (0..n).collect();
-        if self.shuffle && n > 1 {
+        let indices: Option<Arc<Vec<usize>>> = if self.shuffle && n > 1 {
+            let mut perm: Vec<usize> = (0..n).collect();
             let mut state = self
                 .seed
                 .wrapping_add((epoch as u64).wrapping_mul(0x9E3779B97F4A7C15));
@@ -442,23 +557,52 @@ where
                 z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
                 z ^= z >> 31;
                 let j = (z as usize) % (i + 1);
-                indices.swap(i, j);
+                perm.swap(i, j);
             }
-        }
+            Some(Arc::new(perm))
+        } else {
+            None
+        };
         let batch_size = self.batch_size;
-        let drop_last = self.drop_last;
+        let rank = self.rank;
+        let world_size = self.world_size;
         let dataset = Arc::clone(&self.dataset);
         let collate = Arc::clone(&self.collate);
-        let batches: Vec<Vec<usize>> = indices
-            .chunks(batch_size)
-            .filter(|chunk| !drop_last || chunk.len() == batch_size)
-            .map(|chunk| chunk.to_vec())
-            .collect();
-        let iter = batches.into_iter().map(move |batch_idx| {
-            let items: Vec<D::Item> = batch_idx.into_iter().map(|i| dataset.get(i)).collect();
+        let total_local = self.num_batches();
+        let begin = start_batch.min(total_local);
+
+        let make_batch = move |local_batch: usize| -> B {
+            let global_batch = local_batch * world_size + rank;
+            let start = global_batch * batch_size;
+            let end = (start + batch_size).min(n);
+            let mut items = Vec::with_capacity(end.saturating_sub(start));
+            if let Some(ref perm) = indices {
+                for &idx in &perm[start..end] {
+                    items.push(dataset.get(idx));
+                }
+            } else {
+                for idx in start..end {
+                    items.push(dataset.get(idx));
+                }
+            }
             collate(items)
-        });
-        Prefetcher::new(iter, self.prefetch)
+        };
+
+        if self.num_workers > 1 {
+            Prefetcher::parallel(
+                begin,
+                total_local,
+                self.num_workers,
+                self.prefetch,
+                make_batch,
+            )
+        } else {
+            Prefetcher::new((begin..total_local).map(make_batch), self.prefetch)
+        }
+    }
+
+    pub fn iter_epoch(&self, epoch: usize) -> Prefetcher<B> {
+        self.iter_epoch_from(epoch, self.start_batch)
     }
 
     pub fn iter(&self) -> Prefetcher<B> {

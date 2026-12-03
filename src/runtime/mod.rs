@@ -16,4 +16,4 @@ pub use engine::{
     use_backend,
 };
 pub(crate) use host::slice_as_bytes;
-pub use host::{HostData, HostTensor};
+pub use host::{HostData, HostTensor, bf16_to_f32, f32_to_bf16};

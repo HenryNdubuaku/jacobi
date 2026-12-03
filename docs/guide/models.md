@@ -66,7 +66,7 @@ let y = net.forward(&x);
 | `Dropout` / `nn::dropout` | `nn::dropout(&x, 0.1)` |
 | Activations and Norms | `relu`, `leaky_relu`, `elu`, `softplus`, `mish`, `swiglu`, `softcap`, `gelu`, `silu`, `sigmoid`, `log_sigmoid`, `softmax`, `log_softmax`, `rms_norm`, `layer_norm` |
 | Attention and Sampling | `nn::flash_attention`, `nn::flash_attention_varlen`, `nn::scaled_dot_product_attention`, `nn::causal_mask`, `nn::kv_cache_mask`, `nn::sample`, `nn::sample_top_k`, `nn::sample_top_p` |
-| MoE and Large Vocab | `nn::moe_swiglu_dispatch`, `nn::moe_swiglu_dispatch_local`, `nn::moe_swiglu_dispatch_all_to_all`, `MoeDispatchConfig`, `nn::chunked_lm_head_loss`, `nn::chunked_cross_entropy` |
+| MoE and Large Vocab | `nn::moe_swiglu_dispatch`, `nn::moe_swiglu_dispatch_local`, `nn::moe_swiglu_dispatch_all_to_all`, `MoeDispatchConfig`, `nn::chunked_lm_head_loss`, `nn::chunked_cross_entropy`, `nn::chunked_cross_entropy_indexed`, `nn::chunked_cross_entropy_indexed_tn`, `nn::batch_fused_apply` |
 | Losses | `mse_loss`, `l1_loss`, `smooth_l1_loss`, `huber_loss`, `bce_with_logits`, `kl_div`, `cosine_similarity`, `cross_entropy`, `cross_entropy_with_options`, `chunked_cross_entropy`, `chunked_lm_head_loss` |
 
 ## Large-Scale LLM Primitives (FlashAttention, Sparse MoE, and Chunked LM Head)
@@ -134,7 +134,7 @@ Gradient utilities include `optim::clip_grad_norm`, `optim::clip_grad_value`, an
 
 ## Data Loading (`Dataset`, `DataLoader`, and `Prefetcher`)
 
-Implement `Dataset` (`len` and `get`) and pass it to `DataLoader` for deterministic per-epoch shuffling, batching, custom collation, and background prefetching over `Prefetcher`. For multi-worker CPU preprocessing pipelines that require strict step ordering, use `Prefetcher::parallel(start_step, end_step, num_workers, depth, make_batch)` or `Prefetcher::staged(stages, begin, end, num_workers, depth)` for multi-stage curriculum schedules.
+Implement `Dataset` (`len` and `get`) and pass it to `DataLoader` for deterministic per-epoch shuffling, lazy batch indexing (no epoch-wide index vector copies), multi-worker parallel collation (`.num_workers(n)`), distributed sharding (`.shard(rank, world_size)`), mid-epoch checkpoint resumption (`.start_batch(step)` / `.iter_epoch_from(epoch, step)`), and background prefetching over `Prefetcher`. For zero-allocation host pipelines that reuse large batch buffers across steps, use `Prefetcher::pooled(buffers, fill)` and return each consumed buffer with `prefetcher.recycle(buf)`. For multi-worker CPU preprocessing pipelines with explicit step indices or multi-stage curricula, use `Prefetcher::parallel(start_step, end_step, num_workers, depth, make_batch)` or `Prefetcher::staged(stages, begin, end, num_workers, depth)`.
 
 ```rust
 use std::sync::Arc;
@@ -142,10 +142,12 @@ use std::sync::Arc;
 let loader = DataLoader::new(Arc::new(my_dataset), 64, collate_fn)
     .shuffle(true)
     .drop_last(true)
+    .num_workers(4)
+    .shard(process_index(), num_processes())
     .prefetch(2)
     .seed(42);
 
-for batch in loader.iter_epoch(epoch) {
-    // Runs on background prefetch queue while accelerator executes previous batch
+for batch in loader.iter_epoch_from(epoch, resume_batch) {
+    // Runs across 4 background workers in strict order while the accelerator runs the previous batch
 }
 ```

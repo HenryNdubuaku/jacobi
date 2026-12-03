@@ -24,7 +24,10 @@ pub(crate) use efficient::{
     value_and_efficient_grad_periodic_axes, value_and_efficient_grad_warm_axes,
 };
 pub use jit::{JitFn, PendingCall, TensorSpec, eval, eval_shape, jit, jit_autocast, jit_on};
-pub use loops::{cond, for_loop, for_loop_selective, map_chunks, scan, switch, while_loop};
+pub use loops::{
+    auto_ckpt_steps, cond, for_loop, for_loop_auto, for_loop_selective, map_chunks, scan,
+    scan_auto, scan_selective, switch, while_loop,
+};
 pub use parallel::{
     PmapFn, all_gather, gather_shards, pmap, pmap_on, pmax, pmean, pmin, psum, replica_id,
     replicate, replicate_n, shard_batch, shard_batch_n, unreplicate,

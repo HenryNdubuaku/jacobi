@@ -390,6 +390,12 @@ fn resolve_and_load(config: &EngineConfig) -> Result<(String, String, Api, Clien
         }
         other => {
             let name = other.name();
+            if let Ok(p) = std::env::var("PJRT_PLUGIN_PATH") {
+                if p.contains(name) || matches!(other, Backend::Cuda if p.contains("cuda")) {
+                    let (api, client) = load_client(&p, name)?;
+                    return Ok((p, name.to_string(), api, client));
+                }
+            }
             let path = ensure_backend_plugin(name, auto_dl)?;
             let (api, client) = load_client(&path, name)?;
             Ok((path, name.to_string(), api, client))
@@ -415,6 +421,21 @@ impl Engine {
     }
 
     pub fn with_config(config: EngineConfig) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            if Path::new("/usr/local/cuda").exists() {
+                let existing = std::env::var("XLA_FLAGS").unwrap_or_default();
+                if !existing.contains("--xla_gpu_cuda_data_dir") {
+                    let next = if existing.trim().is_empty() {
+                        "--xla_gpu_cuda_data_dir=/usr/local/cuda".to_string()
+                    } else {
+                        format!("{existing} --xla_gpu_cuda_data_dir=/usr/local/cuda")
+                    };
+                    // SAFETY: Called during engine initialization before loading the PJRT plugin.
+                    unsafe { std::env::set_var("XLA_FLAGS", next) };
+                }
+            }
+        }
         if !crate::backend::pjrt::native_logs_enabled() {
             for (key, val) in [
                 ("TF_CPP_MIN_LOG_LEVEL", "3"),
@@ -704,6 +725,8 @@ impl Engine {
         let (ty, bytes) = match host.data() {
             HostData::F32(v) => (BufferType::F32, slice_as_bytes(v)),
             HostData::F64(v) => (BufferType::F64, slice_as_bytes(v)),
+            HostData::BF16(v) => (BufferType::BF16, slice_as_bytes(v)),
+            HostData::F16(v) => (BufferType::F16, slice_as_bytes(v)),
             HostData::I8(v) => (BufferType::S8, slice_as_bytes(v)),
             HostData::I16(v) => (BufferType::S16, slice_as_bytes(v)),
             HostData::I32(v) => (BufferType::S32, slice_as_bytes(v)),

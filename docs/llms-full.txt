@@ -6,7 +6,7 @@ Repository: https://github.com/HenryNdubuaku/jacobi
 Documentation: https://henryndubuaku.github.io/jacobi/
 Concise index: https://henryndubuaku.github.io/jacobi/llms.txt
 License: Apache-2.0
-Crate: `jacobi` v0.1.1 (Rust edition 2024, MSRV 1.85)
+Crate: `jacobi` v0.1.2 (Rust edition 2024, MSRV 1.85)
 
 ---
 
@@ -150,8 +150,9 @@ fn run_distributed_moe() -> Result<()> {
 - Forward-mode and higher-order autodiff: `jvp(f, &primals, &tangents)`, `jacfwd(f, &x)`, `hvp(f, &primals, &tangents)`, `hessian(f, &x)`.
 - Checkpointing and custom VJP: `checkpoint(f, &x)` (alias `remat(f, &x)`), `custom_vjp(&x, fwd, bwd)`.
 - Vectorization: `vmap(f, &inputs)` maps across axis 0 and composes with `grad` and `jit`.
-- Compiled control flow and chunking: `for_loop(steps, init, body)`, `scan(&xs, init, step)`, `map_chunks(chunk_size, &inputs, |chunk| ...)` (rematerializes each chunk with `checkpoint` during `grad`), `while_loop(init, cond, body)`, `cond(&pred, &operand, on_true, on_false)`, `switch(&index, &operand, &[...])`.
-- Multi-device handles and ordered prefetching: `Sharded<M>` (`replicate`, `from_fn`, `zip`, `zip3`, `unzip`, `unzip3`) with `PmapFn::call_sharded` / `ShardMapFn::call_sharded_handle`, and `Prefetcher::parallel` / `Prefetcher::staged` for multi-worker ordered host pipelines.
+- Compiled control flow and chunking: `for_loop(steps, init, body)`, `for_loop_selective`, `for_loop_auto`, `scan(&xs, init, step)`, `scan_selective`, `scan_auto`, `auto_ckpt_steps`, `map_chunks(chunk_size, &inputs, |chunk| ...)` (rematerializes each chunk with `checkpoint` during `grad`), `while_loop(init, cond, body)`, `cond(&pred, &operand, on_true, on_false)`, `switch(&index, &operand, &[...])`.
+- Multi-stream fusion and sparse LM heads: `nn::batch_fused_apply(&[&x1, &x2], |merged| ...)`, `nn::chunked_cross_entropy_indexed` / `nn::chunked_cross_entropy_indexed_tn` (aligned mixed dtypes with `F32` logit accumulation).
+- Multi-device handles and ordered prefetching: `Sharded<M>` (`replicate`, `from_fn`, `zip`, `zip3`, `unzip`, `unzip3`) with `PmapFn::call_sharded` / `ShardMapFn::call_sharded_handle`, `DataLoader` (`.num_workers`, `.shard`, `.start_batch`, `.iter_epoch_from`), `HostTensor` (`from_bf16`, `from_f16`), and `Prefetcher` (`new`, `parallel`, `staged`, `pooled` + `.recycle`) for multi-worker and zero-allocation host pipelines.
 
 ---
 

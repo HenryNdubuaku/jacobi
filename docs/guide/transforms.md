@@ -118,6 +118,8 @@ let trained = for_loop(100, model, |_step, mut m| {
 
 Inside `grad`, `for_loop` uses compiled reverse-mode differentiation without unrolling. Compiled graph size stays `O(1)` regardless of step count, per-step internal activations are recomputed during the reverse `stablehlo.while` pass, carried states are recorded in a tape of size `O(steps * state)`, stacked per-layer weights accumulate via O(1) in-place scatter-add instead of full-stack tensor additions, and large FP8 stacked weights automatically accumulate outer gradients in scaled 1-byte `F8E5M2` (cutting loop gradient HBM in half).
 
+When device HBM has headroom (such as B200 or H200), use `for_loop_auto` or `scan_auto` (backed by `auto_ckpt_steps`, `for_loop_selective`, and `scan_selective`) to keep trailing layers uncheckpointed and skip backward activation recomputation automatically (override with `JACOBI_CKPT_LAYERS=<N>` or `JACOBI_AUTO_CKPT_MULT=<M>`).
+
 For sequence recurrences that consume a leading axis `[T, ...]` and collect per-step outputs `[T, ...]`, use `scan`.
 
 ```rust

@@ -97,6 +97,15 @@ impl MmapFile {
     }
 }
 
+#[cfg(unix)]
+// SAFETY: `MmapFile` holds an immutable `PROT_READ | MAP_PRIVATE` mapping whose address and length
+// remain valid and unmodified until `Drop`.
+unsafe impl Send for MmapFile {}
+
+#[cfg(unix)]
+// SAFETY: Concurrent shared reads from an immutable `PROT_READ | MAP_PRIVATE` mapping are data-race free.
+unsafe impl Sync for MmapFile {}
+
 impl Deref for MmapFile {
     type Target = [u8];
 

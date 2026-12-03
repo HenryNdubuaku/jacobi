@@ -16,12 +16,13 @@ Reference for `jacobi::runtime`, `jacobi::ffi`, `jacobi::hub`, `jacobi::io`, and
 
 ## Host Tensors and Data Loading (`jacobi::runtime`)
 
-- `HostTensor` (`data: HostData`, `shape: Vec<usize>`, `dtype: Dtype`) owned `Send + Sync` host tensor for cross-thread data pipelines and serialization.
+- `HostTensor` (`data: HostData`, `shape: Vec<usize>`, `dtype: Dtype`) owned `Send + Sync` host tensor supporting `F32`, `F64`, `BF16` (`from_bf16`, `as_bf16`), `F16` (`from_f16`, `as_f16`), `I8/16/32/64`, `U8/32`, and `Bool` with zero-copy upload to device (`Tensor::from_host` / `from_host_on`) and `runtime::{f32_to_bf16, bf16_to_f32}` helpers.
 - `Dataset` trait (`fn len(&self) -> usize`, `fn get(&self, index: usize) -> Self::Item`).
-- `DataLoader::new(Arc::new(dataset), batch_size, collate).shuffle(true).drop_last(false).prefetch(2).seed(42)` with `.iter_epoch(epoch)` and `.iter()`.
+- `DataLoader::new(Arc::new(dataset), batch_size, collate).shuffle(true).drop_last(false).num_workers(4).shard(rank, world_size).start_batch(0).prefetch(2).seed(42)` with `.num_batches()`, `.iter_epoch(epoch)`, `.iter_epoch_from(epoch, start_batch)`, and `.iter()`. Automatically runs across `Prefetcher::parallel` when `num_workers > 1` with zero epoch-wide batch index allocation.
 - `Prefetcher::new(iter, depth)` single-thread bounded background prefetch iterator for overlapping host preprocessing with `JitFn::call_async`.
 - `Prefetcher::parallel(start_step, end_step, num_workers, depth, make_batch)` multi-worker pool prefetching indexed steps in parallel while yielding items in strict `start_step..end_step` order.
 - `Prefetcher::staged(stages, begin, end, num_workers, depth)` multi-stage stateful worker prefetcher using `StageFactory<T>` and `StageStream<T>` for curriculum schedules with strict step ordering and clean early-drop shutdown.
+- `Prefetcher::pooled(buffers, fill)` + `.recycle(buf)` double/ring-buffered host prefetcher that fills caller-provided buffers in place on a background thread with zero steady-state allocations or page faults.
 
 ## XLA FFI and Custom Calls (`jacobi::ffi`)
 

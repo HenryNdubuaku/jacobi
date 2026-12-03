@@ -93,6 +93,9 @@ pub(crate) fn ste_clamp_cast(x: &Tensor, dt: crate::ir::graph::Dtype) -> Tensor 
 pub fn quantized_matmul(x: &Tensor, w: &Tensor) -> Tensor {
     let w_dt = w.dtype();
     if !w_dt.is_fp8_or_fp4() {
+        if x.dtype() != w_dt {
+            return x.cast(w_dt).matmul(w);
+        }
         return x.matmul(w);
     }
     let native_dot = matches!(
@@ -102,7 +105,12 @@ pub fn quantized_matmul(x: &Tensor, w: &Tensor) -> Tensor {
     if native_dot {
         ste_clamp_cast(x, w_dt).matmul_in(w, crate::ir::graph::Dtype::BF16)
     } else {
-        x.matmul(&w.to_bf16())
+        let x_bf16 = if x.dtype() == crate::ir::graph::Dtype::BF16 {
+            x.clone()
+        } else {
+            x.to_bf16()
+        };
+        x_bf16.matmul(&w.to_bf16())
     }
 }
 
@@ -124,7 +132,11 @@ pub fn quantized_linear(x: &Tensor, w_out_in: &Tensor) -> Tensor {
     };
     let w_dt = w_out_in.dtype();
     let out2 = if !w_dt.is_fp8_or_fp4() {
-        crate::tensor::einsum("mk,nk->mn", &[&x2, w_out_in])
+        if x2.dtype() != w_dt {
+            crate::tensor::einsum("mk,nk->mn", &[&x2.cast(w_dt), w_out_in])
+        } else {
+            crate::tensor::einsum("mk,nk->mn", &[&x2, w_out_in])
+        }
     } else {
         let native_dot = matches!(
             crate::runtime::backend_name().ok().as_deref(),
@@ -134,7 +146,12 @@ pub fn quantized_linear(x: &Tensor, w_out_in: &Tensor) -> Tensor {
             let xq = ste_clamp_cast(&x2, w_dt);
             crate::tensor::einsum_in("mk,nk->mn", &[&xq, w_out_in], crate::ir::graph::Dtype::BF16)
         } else {
-            crate::tensor::einsum("mk,nk->mn", &[&x2, &w_out_in.to_bf16()])
+            let x_bf16 = if x2.dtype() == crate::ir::graph::Dtype::BF16 {
+                x2
+            } else {
+                x2.to_bf16()
+            };
+            crate::tensor::einsum("mk,nk->mn", &[&x_bf16, &w_out_in.to_bf16()])
         }
     };
     if x_shape.len() == 2 {

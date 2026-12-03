@@ -450,6 +450,20 @@ pub fn chunked_lm_head_loss(
     }
 }
 
+fn align_lm_head_inputs(hc: &Tensor, w: &Tensor) -> (Tensor, Tensor) {
+    let h_dt = hc.dtype();
+    let w_dt = w.dtype();
+    if h_dt == w_dt {
+        (hc.clone(), w.clone())
+    } else if w_dt.is_low_precision() {
+        (hc.to_dtype(w_dt), w.clone())
+    } else if h_dt.is_low_precision() {
+        (hc.clone(), w.to_dtype(h_dt))
+    } else {
+        (hc.to_f32(), w.to_f32())
+    }
+}
+
 pub fn chunked_lm_head_loss_tn(
     hidden: &Tensor,
     lm_head_w_tn: &Tensor,
@@ -460,7 +474,10 @@ pub fn chunked_lm_head_loss_tn(
     let h = *shape.last().unwrap_or(&1);
     let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
     let h_flat = hidden.reshape(&[total_tokens, h]);
-    let proj = |hc: &Tensor| crate::tensor::einsum_in("mk,nk->mn", &[hc, lm_head_w_tn], hc.dtype());
+    let proj = |hc: &Tensor| {
+        let (a, b) = align_lm_head_inputs(hc, lm_head_w_tn);
+        crate::tensor::einsum_in("mk,nk->mn", &[&a, &b], crate::ir::graph::Dtype::F32)
+    };
     if chunk_tokens == 0 || total_tokens <= chunk_tokens {
         return chunk_loss_fn(proj(&h_flat)).to_f32();
     }
@@ -501,7 +518,8 @@ pub fn chunked_cross_entropy_with_softcap(
     let h_flat = hidden.reshape(&[total_tokens, h]);
     let t_flat = targets.reshape(&[total_tokens]);
     let loss_chunk = |hc: &Tensor, tc: &Tensor| {
-        let mut logits = hc.matmul(lm_head_w).to_f32();
+        let (a, b) = align_lm_head_inputs(hc, lm_head_w);
+        let mut logits = a.matmul_in(&b, crate::ir::graph::Dtype::F32);
         if let Some(cap) = logit_softcap {
             if cap > 0.0 {
                 logits = softcap(&logits, cap);
@@ -541,6 +559,8 @@ pub fn chunked_cross_entropy_with_softcap(
 }
 
 /// Memory-efficient chunked next-token cross-entropy with tied `[V, H]` embedding/LM head weight and optional softcapping.
+///
+/// Aligns mixed `hidden`/`lm_head_w_tn` dtypes cleanly and accumulates logits directly in `F32`.
 pub fn chunked_cross_entropy_tn(
     hidden: &Tensor,
     lm_head_w_tn: &Tensor,
@@ -554,8 +574,9 @@ pub fn chunked_cross_entropy_tn(
     let h_flat = hidden.reshape(&[total_tokens, h]);
     let t_flat = targets.reshape(&[total_tokens]);
     let loss_chunk = |hc: &Tensor, tc: &Tensor| {
+        let (a, b) = align_lm_head_inputs(hc, lm_head_w_tn);
         let mut logits =
-            crate::tensor::einsum_in("mk,nk->mn", &[hc, lm_head_w_tn], hc.dtype()).to_f32();
+            crate::tensor::einsum_in("mk,nk->mn", &[&a, &b], crate::ir::graph::Dtype::F32);
         if let Some(cap) = logit_softcap {
             if cap > 0.0 {
                 logits = softcap(&logits, cap);
@@ -594,6 +615,105 @@ pub fn chunked_cross_entropy_tn(
     }
 }
 
+/// Sparse / masked chunked cross-entropy with `[V, H]` head: gathers ONLY the supervised
+/// `flat_indices` (`[N_sup]` into flattened `[..., H]`) before projecting into vocabulary space.
+///
+/// Ideal for MLM, masked signal/token reconstruction, and assistant-only SFT where only a fraction
+/// of sequence tokens carry targets — avoiding `V`-way projections on unsupervised positions.
+pub fn chunked_cross_entropy_indexed_tn(
+    hidden: &Tensor,
+    lm_head_w_tn: &Tensor,
+    flat_indices: &Tensor,
+    targets: &Tensor,
+    chunk_tokens: usize,
+    logit_softcap: Option<f64>,
+) -> Tensor {
+    let shape = hidden.shape();
+    let h = *shape.last().unwrap_or(&1);
+    let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+    let idx = if flat_indices.dtype() == crate::ir::graph::Dtype::I32 {
+        flat_indices.clone()
+    } else {
+        flat_indices.to_dtype(crate::ir::graph::Dtype::I32)
+    };
+    let selected = hidden.reshape(&[total_tokens, h]).take(&idx);
+    chunked_cross_entropy_tn(
+        &selected,
+        lm_head_w_tn,
+        targets,
+        chunk_tokens,
+        logit_softcap,
+    )
+}
+
+/// Sparse / masked chunked cross-entropy with `[H, V]` head over `flat_indices`.
+pub fn chunked_cross_entropy_indexed(
+    hidden: &Tensor,
+    lm_head_w: &Tensor,
+    flat_indices: &Tensor,
+    targets: &Tensor,
+    chunk_tokens: usize,
+    logit_softcap: Option<f64>,
+) -> Tensor {
+    let shape = hidden.shape();
+    let h = *shape.last().unwrap_or(&1);
+    let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+    let idx = if flat_indices.dtype() == crate::ir::graph::Dtype::I32 {
+        flat_indices.clone()
+    } else {
+        flat_indices.to_dtype(crate::ir::graph::Dtype::I32)
+    };
+    let selected = hidden.reshape(&[total_tokens, h]).take(&idx);
+    chunked_cross_entropy_with_softcap(&selected, lm_head_w, targets, chunk_tokens, logit_softcap)
+}
+
+/// Concatenates multiple streams `[B_i, ...]` along batch axis 0, evaluates shared encoder `f` once
+/// (yielding larger GEMMs, larger MoE expert buckets, and `1/K` kernel launches), and slices every
+/// output leaf whose leading dimension equals `sum(B_i)` back into per-stream outputs.
+///
+/// Output leaves whose leading dimension does not equal `sum(B_i)` (such as scalar losses or
+/// per-layer statistics) are preserved intact in each returned element.
+pub fn batch_fused_apply<O: crate::module::Module>(
+    inputs: &[&Tensor],
+    f: impl FnOnce(&Tensor) -> O,
+) -> Vec<O> {
+    assert!(
+        !inputs.is_empty(),
+        "batch_fused_apply requires at least one input"
+    );
+    assert!(
+        inputs.iter().all(|t| !t.shape().is_empty()),
+        "batch_fused_apply requires rank >= 1 inputs"
+    );
+    if inputs.len() == 1 {
+        return vec![f(inputs[0])];
+    }
+    let sizes: Vec<usize> = inputs.iter().map(|t| t.shape()[0]).collect();
+    let total_b: usize = sizes.iter().sum();
+    let merged = Tensor::concat(inputs, 0);
+    let out = f(&merged);
+    let out_leaves = crate::module::leaves(&out);
+    let mut results = Vec::with_capacity(inputs.len());
+    let mut offset = 0usize;
+    for sz in sizes {
+        let sliced: Vec<Tensor> = out_leaves
+            .iter()
+            .map(|t| {
+                if t.shape().first().copied() == Some(total_b) {
+                    t.slice_axis(0, offset, offset + sz)
+                } else {
+                    t.clone()
+                }
+            })
+            .collect();
+        results.push(
+            crate::module::unflatten(&out, &sliced).expect("batch_fused_apply output unflatten"),
+        );
+        offset += sz;
+    }
+    results
+}
+
 pub fn chunked_cross_entropy(
     hidden: &Tensor,
     lm_head_w: &Tensor,
@@ -601,4 +721,76 @@ pub fn chunked_cross_entropy(
     chunk_tokens: usize,
 ) -> Tensor {
     chunked_cross_entropy_with_softcap(hidden, lm_head_w, targets, chunk_tokens, None)
+}
+
+#[cfg(test)]
+mod wave_b_tests {
+    use super::*;
+    use crate::ir::graph::Dtype;
+    use crate::nn::quantized_linear;
+    use crate::transform::value_and_grad;
+
+    #[test]
+    fn chunked_cross_entropy_indexed_tn_matches_exact_subset_ce_and_mixed_dtypes() {
+        let _ = crate::runtime::use_backend(crate::runtime::Backend::Cpu);
+        crate::rng::manual_seed(7);
+        let h = crate::rng::randn(&[2, 6, 8]); // F32 hidden
+        let w = crate::rng::randn(&[16, 8]).to_bf16(); // BF16 [V, H] head
+        let flat_idx = Tensor::from_i32(&[1, 4, 7, 11], &[4]);
+        let targets = Tensor::from_i32(&[3, 9, 0, 14], &[4]);
+
+        let (loss_idx, grad_idx) = value_and_grad(
+            |hi: Tensor| chunked_cross_entropy_indexed_tn(&hi, &w, &flat_idx, &targets, 2, None),
+            &h,
+        );
+        let (loss_ref, grad_ref) = value_and_grad(
+            |hi: Tensor| {
+                let sel = hi.reshape(&[12, 8]).take(&flat_idx).to_bf16();
+                let logits = crate::tensor::einsum_in("mk,nk->mn", &[&sel, &w], Dtype::F32);
+                cross_entropy(&logits, &targets)
+            },
+            &h,
+        );
+        let l1 = loss_idx.to_vec_f32().unwrap()[0];
+        let l2 = loss_ref.to_vec_f32().unwrap()[0];
+        assert!((l1 - l2).abs() < 1e-4, "indexed CE mismatch: {l1} vs {l2}");
+        let g1 = grad_idx.to_vec_f32().unwrap();
+        let g2 = grad_ref.to_vec_f32().unwrap();
+        let max_gdiff = g1
+            .iter()
+            .zip(&g2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_gdiff < 1e-4, "indexed CE grad mismatch: {max_gdiff}");
+    }
+
+    #[test]
+    fn batch_fused_apply_and_mixed_dtype_quantized_linear_match_separate_calls() {
+        let _ = crate::runtime::use_backend(crate::runtime::Backend::Cpu);
+        crate::rng::manual_seed(11);
+        let a = crate::rng::randn(&[2, 4, 8]); // F32
+        let b = crate::rng::randn(&[3, 4, 8]);
+        let w = (crate::rng::randn(&[6, 8]) * 0.25).cast(Dtype::F8E4M3FN);
+
+        let fused = batch_fused_apply(&[&a, &b], |x| {
+            let y = quantized_linear(x, &w);
+            (y.clone(), y.to_f32().mean_axis(1))
+        });
+        assert_eq!(fused.len(), 2);
+        let sep_a = quantized_linear(&a, &w)
+            .to_f32()
+            .mean_axis(1)
+            .to_vec_f32()
+            .unwrap();
+        let sep_b = quantized_linear(&b, &w)
+            .to_f32()
+            .mean_axis(1)
+            .to_vec_f32()
+            .unwrap();
+        let fus_a = fused[0].1.to_vec_f32().unwrap();
+        let fus_b = fused[1].1.to_vec_f32().unwrap();
+        for (x, y) in sep_a.iter().zip(&fus_a).chain(sep_b.iter().zip(&fus_b)) {
+            assert!((x - y).abs() < 1e-3, "fused mismatch: {x} vs {y}");
+        }
+    }
 }

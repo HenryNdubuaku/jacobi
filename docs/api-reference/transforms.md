@@ -45,7 +45,9 @@ Reference for `jacobi::transform` covering compilation, reverse-mode and forward
 | API | Signature | Description |
 | --- | --- | --- |
 | `for_loop` | `for_loop<S: Module>(steps: usize, init: S, body: impl Fn(Tensor, S) -> S) -> S` | Fixed-count `stablehlo.while` loop. Inside `grad`, automatically uses O(1)-graph checkpointed reverse `While` with O(1) in-place scatter-add and scaled `F8E5M2` outer gradient accumulation for large FP8 stacked weights |
-| `scan` | `scan<S: Module, X: Module, Y: Module>(xs: &X, init: S, body: impl Fn(S, X) -> (S, Y)) -> (S, Y)` | Sequence recurrence over leading axis `[T, ...]` collecting per-step outputs `[T, ...]` |
+| `for_loop_selective` / `for_loop_auto` | `for_loop_selective(steps, ckpt_steps, init, body)`, `for_loop_auto(steps, init, body)` | Checkpoints only the first `ckpt_steps` iterations and unrolls trailing layers without backward recomputation (`for_loop_auto` computes `ckpt_steps` via `auto_ckpt_steps`) |
+| `scan` / `scan_selective` / `scan_auto` | `scan(&xs, init, body)`, `scan_selective(&xs, ckpt_steps, init, body)`, `scan_auto(&xs, init, body)` | Sequence recurrence over leading axis `[T, ...]` collecting per-step outputs `[T, ...]`, with optional manual or HBM-aware selective checkpointing |
+| `auto_ckpt_steps` | `auto_ckpt_steps<S: Module>(steps: usize, sample_state: &S) -> usize` | Estimates how many leading iterations to checkpoint from device HBM limit (`JACOBI_CKPT_LAYERS` and `JACOBI_AUTO_CKPT_MULT` overrides) |
 | `map_chunks` | `map_chunks<I: Module, O: Module>(chunk_size: usize, inputs: &I, f: impl Fn(I) -> O) -> O` | Process axis 0 in chunks of at most `chunk_size` with per-chunk `checkpoint` rematerialization during `grad` and concatenate outputs along axis 0 |
 | `while_loop` | `while_loop<S: Module>(init: S, cond: impl Fn(&S) -> Tensor, body: impl Fn(S) -> S) -> S` | Data-dependent `stablehlo.while` loop |
 | `cond` | `cond<I: Module, O: Module>(pred: &Tensor, operand: &I, on_true, on_false) -> O` | Differentiable, `vmap`-safe `stablehlo.if` conditional |

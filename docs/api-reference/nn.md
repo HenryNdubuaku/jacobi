@@ -92,14 +92,16 @@ let y = nn::moe_swiglu_dispatch_all_to_all(
 - `nn::moe_swiglu_dispatch_all_to_all` token-sharded O(SK) `argsort` + prefix-sum slot packing with `all_to_all_axis` dispatch/combine across Expert-Parallel ranks. Accepts `[S, H]` or `[B, T, H]`.
 - `nn::moe_swiglu_dispatch` and `nn::moe_swiglu_dispatch_local` replicated-token capacity-bounded MoE dispatch (with optional deferred `psum_axis` for fused TP+EP shared experts).
 
-### Chunked Large-Vocabulary LM Head
+### Chunked Large-Vocabulary LM Head and Multi-Stream Fusion
 
-- `nn::chunked_lm_head_loss(&hidden, &lm_head_w, chunk_tokens, |logits| ...)` streams `chunk_tokens` tokens at a time through `lm_head_w` inside a checkpointed `for_loop` with exact token-weighted remainder handling for non-divisible sequence lengths.
-- `nn::chunked_cross_entropy(&hidden, &lm_head_w, &targets, chunk_tokens)` exact drop-in replacement for `nn::cross_entropy(&hidden.matmul(&lm_head_w), &targets)` at 16x to 150x lower peak HBM.
+- `nn::chunked_lm_head_loss(&hidden, &lm_head_w, chunk_tokens, |logits| ...)` and `nn::chunked_lm_head_loss_tn` stream `chunk_tokens` tokens at a time through `[H, V]` or `[V, H]` heads inside a checkpointed `for_loop` with mixed-dtype alignment, `F32` logit accumulation, and exact token-weighted remainder handling.
+- `nn::chunked_cross_entropy(&hidden, &lm_head_w, &targets, chunk_tokens)`, `nn::chunked_cross_entropy_with_softcap`, and `nn::chunked_cross_entropy_tn` exact drop-in replacements for dense cross-entropy at 16x to 150x lower peak HBM.
+- `nn::chunked_cross_entropy_indexed(&hidden, &lm_head_w, &flat_indices, &targets, chunk_tokens, softcap)` and `nn::chunked_cross_entropy_indexed_tn` gather only supervised `flat_indices` before projecting into vocabulary space for MLM, masked reconstruction, or assistant-only SFT.
+- `nn::batch_fused_apply(&[&x1, &x2, ...], |merged| ...)` concatenates multiple streams along batch axis 0, evaluates a shared encoder once for larger GEMMs and fewer kernel launches, and slices every output leaf matching `sum(B_i)` back into per-stream outputs.
 
 ### Quantized Linear & Matmul Helpers
 
-- `nn::quantized_matmul(&x, &w)` multiplies against weights stored natively in `F8E4M3FN`, `F8E5M2`, `F4E2M1FN`, `BF16`, `F16`, or `F32`, automatically using CUDA/TPU native Tensor Core `matmul_in` with `BF16` accumulation and falling back to `BF16` on CPU/Metal.
+- `nn::quantized_matmul(&x, &w)` and `nn::quantized_linear(&x, &w_out_in)` multiply against weights stored natively in `F8E4M3FN`, `F8E5M2`, `F4E2M1FN`, `BF16`, `F16`, or `F32` (aligning mixed input/weight dtypes automatically), using CUDA/TPU native Tensor Core `matmul_in` with `BF16` accumulation and falling back to `BF16` on CPU/Metal.
 - `nn::fp8_matmul(&x, &w)` / `nn::fp8_linear(&linear, &x)` dynamically scaled FP8 (`F8E4M3FN`) with `f32` accumulation and straight-through master weight gradients.
 - `nn::fp4_matmul(&x, &w)` / `nn::fp4_linear(&linear, &x)` dynamically scaled NVFP4 (`F4E2M1FN`) with `f32` accumulation.
 

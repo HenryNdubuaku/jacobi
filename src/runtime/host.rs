@@ -15,6 +15,24 @@ pub(crate) fn slice_as_bytes_mut<T>(s: &mut [T]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, std::mem::size_of_val(s)) }
 }
 
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+#[inline]
+pub fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7f80_0000) == 0x7f80_0000 {
+        if (bits & 0x007f_ffff) != 0 {
+            return ((bits >> 16) | 0x0040) as u16;
+        }
+        return (bits >> 16) as u16;
+    }
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7fffu32 + lsb) >> 16) as u16
+}
+
 pub(super) fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) as u32) << 31;
     let exp = ((bits >> 10) & 0x1f) as u32;
@@ -63,6 +81,8 @@ pub(super) fn f4e2m1fn_to_f32(nibble: u8) -> f32 {
 pub enum HostData {
     F32(Vec<f32>),
     F64(Vec<f64>),
+    BF16(Vec<u16>),
+    F16(Vec<u16>),
     I8(Vec<i8>),
     I16(Vec<i16>),
     I32(Vec<i32>),
@@ -91,6 +111,22 @@ impl HostTensor {
         check_len(data.len(), &shape)?;
         Ok(Self {
             data: HostData::F64(data),
+            shape,
+        })
+    }
+
+    pub fn from_bf16(bits: Vec<u16>, shape: Vec<usize>) -> Result<Self> {
+        check_len(bits.len(), &shape)?;
+        Ok(Self {
+            data: HostData::BF16(bits),
+            shape,
+        })
+    }
+
+    pub fn from_f16(bits: Vec<u16>, shape: Vec<usize>) -> Result<Self> {
+        check_len(bits.len(), &shape)?;
+        Ok(Self {
+            data: HostData::F16(bits),
             shape,
         })
     }
@@ -202,6 +238,8 @@ impl HostTensor {
         match &self.data {
             HostData::F32(_) => Dtype::F32,
             HostData::F64(_) => Dtype::F64,
+            HostData::BF16(_) => Dtype::BF16,
+            HostData::F16(_) => Dtype::F16,
             HostData::I8(_) => Dtype::I8,
             HostData::I16(_) => Dtype::I16,
             HostData::I32(_) => Dtype::I32,
@@ -214,6 +252,26 @@ impl HostTensor {
 
     pub fn data(&self) -> &HostData {
         &self.data
+    }
+
+    pub fn as_bf16(&self) -> Result<&[u16]> {
+        match &self.data {
+            HostData::BF16(v) => Ok(v),
+            _ => Err(Error::msg(format!(
+                "expected bf16 tensor, got {}",
+                self.dtype()
+            ))),
+        }
+    }
+
+    pub fn as_f16(&self) -> Result<&[u16]> {
+        match &self.data {
+            HostData::F16(v) => Ok(v),
+            _ => Err(Error::msg(format!(
+                "expected f16 tensor, got {}",
+                self.dtype()
+            ))),
+        }
     }
 
     pub fn as_i8(&self) -> Result<&[i8]> {
@@ -290,6 +348,8 @@ impl HostTensor {
         match self.data {
             HostData::F32(v) => v,
             HostData::F64(v) => v.into_iter().map(|x| x as f32).collect(),
+            HostData::BF16(v) => v.into_iter().map(bf16_to_f32).collect(),
+            HostData::F16(v) => v.into_iter().map(f16_to_f32).collect(),
             HostData::I8(v) => v.into_iter().map(|x| x as f32).collect(),
             HostData::I16(v) => v.into_iter().map(|x| x as f32).collect(),
             HostData::I32(v) => v.into_iter().map(|x| x as f32).collect(),
@@ -304,6 +364,8 @@ impl HostTensor {
         match self.data {
             HostData::F32(v) => v.into_iter().map(|x| x as f64).collect(),
             HostData::F64(v) => v,
+            HostData::BF16(v) => v.into_iter().map(|x| bf16_to_f32(x) as f64).collect(),
+            HostData::F16(v) => v.into_iter().map(|x| f16_to_f32(x) as f64).collect(),
             HostData::I8(v) => v.into_iter().map(|x| x as f64).collect(),
             HostData::I16(v) => v.into_iter().map(|x| x as f64).collect(),
             HostData::I32(v) => v.into_iter().map(|x| x as f64).collect(),
@@ -319,6 +381,8 @@ impl HostTensor {
             HostData::I32(v) => v,
             HostData::F32(v) => v.into_iter().map(|x| x as i32).collect(),
             HostData::F64(v) => v.into_iter().map(|x| x as i32).collect(),
+            HostData::BF16(v) => v.into_iter().map(|x| bf16_to_f32(x) as i32).collect(),
+            HostData::F16(v) => v.into_iter().map(|x| f16_to_f32(x) as i32).collect(),
             HostData::I8(v) => v.into_iter().map(|x| x as i32).collect(),
             HostData::I16(v) => v.into_iter().map(|x| x as i32).collect(),
             HostData::I64(v) => v.into_iter().map(|x| x as i32).collect(),
@@ -333,6 +397,8 @@ impl HostTensor {
             HostData::I64(v) => v,
             HostData::F32(v) => v.into_iter().map(|x| x as i64).collect(),
             HostData::F64(v) => v.into_iter().map(|x| x as i64).collect(),
+            HostData::BF16(v) => v.into_iter().map(|x| bf16_to_f32(x) as i64).collect(),
+            HostData::F16(v) => v.into_iter().map(|x| f16_to_f32(x) as i64).collect(),
             HostData::I8(v) => v.into_iter().map(|x| x as i64).collect(),
             HostData::I16(v) => v.into_iter().map(|x| x as i64).collect(),
             HostData::I32(v) => v.into_iter().map(|x| x as i64).collect(),
@@ -346,6 +412,8 @@ impl HostTensor {
         match &self.data {
             HostData::F32(v) => v.clone(),
             HostData::F64(v) => v.iter().map(|&x| x as f32).collect(),
+            HostData::BF16(v) => v.iter().map(|&x| bf16_to_f32(x)).collect(),
+            HostData::F16(v) => v.iter().map(|&x| f16_to_f32(x)).collect(),
             HostData::I8(v) => v.iter().map(|&x| x as f32).collect(),
             HostData::I16(v) => v.iter().map(|&x| x as f32).collect(),
             HostData::I32(v) => v.iter().map(|&x| x as f32).collect(),
@@ -360,6 +428,8 @@ impl HostTensor {
         match &self.data {
             HostData::F32(v) => v.iter().map(|&x| x as f64).collect(),
             HostData::F64(v) => v.clone(),
+            HostData::BF16(v) => v.iter().map(|&x| bf16_to_f32(x) as f64).collect(),
+            HostData::F16(v) => v.iter().map(|&x| f16_to_f32(x) as f64).collect(),
             HostData::I8(v) => v.iter().map(|&x| x as f64).collect(),
             HostData::I16(v) => v.iter().map(|&x| x as f64).collect(),
             HostData::I32(v) => v.iter().map(|&x| x as f64).collect(),
@@ -396,6 +466,9 @@ impl HostTensor {
         match &self.data {
             HostData::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             HostData::F64(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            HostData::BF16(v) | HostData::F16(v) => {
+                v.iter().flat_map(|x| x.to_le_bytes()).collect()
+            }
             HostData::I8(v) => v.iter().map(|&x| x as u8).collect(),
             HostData::I16(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             HostData::I32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
@@ -437,6 +510,14 @@ impl fmt::Display for HostTensor {
         let values = match &self.data {
             HostData::F32(v) => format_typed(v, &self.shape),
             HostData::F64(v) => format_typed(v, &self.shape),
+            HostData::BF16(v) => {
+                let f: Vec<f32> = v.iter().map(|&x| bf16_to_f32(x)).collect();
+                format_typed(&f, &self.shape)
+            }
+            HostData::F16(v) => {
+                let f: Vec<f32> = v.iter().map(|&x| f16_to_f32(x)).collect();
+                format_typed(&f, &self.shape)
+            }
             HostData::I8(v) => format_typed(v, &self.shape),
             HostData::I16(v) => format_typed(v, &self.shape),
             HostData::I32(v) => format_typed(v, &self.shape),

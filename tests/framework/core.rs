@@ -1253,3 +1253,109 @@ fn jit_bounded_cache_clear_on_device_duplicate_and_exact_i64() -> Result<()> {
     assert_eq!(t_i64.to_host()?.into_vec_i64(), vec![big, -big, 42]);
     Ok(())
 }
+
+#[test]
+fn dataloader_parallel_sharded_resumable_pooled_bf16_and_mmap_sync() -> Result<()> {
+    use std::sync::Arc;
+    init_cpu();
+
+    let data: Arc<Vec<usize>> = Arc::new((0..25usize).collect());
+    let single = DataLoader::new(Arc::clone(&data), 4, |v| v)
+        .shuffle(true)
+        .seed(99)
+        .num_workers(1)
+        .prefetch(2);
+    let multi = DataLoader::new(Arc::clone(&data), 4, |v| v)
+        .shuffle(true)
+        .seed(99)
+        .num_workers(4)
+        .prefetch(4);
+    let b1: Vec<Vec<usize>> = single.iter_epoch(3).collect();
+    let b4: Vec<Vec<usize>> = multi.iter_epoch(3).collect();
+    assert_eq!(
+        b1, b4,
+        "multi-worker DataLoader must match single-worker order exactly"
+    );
+    assert_eq!(b1.len(), single.num_batches());
+
+    // Mid-epoch resume must match tail of full epoch exactly
+    let resumed: Vec<Vec<usize>> = multi.iter_epoch_from(3, 3).collect();
+    assert_eq!(resumed, b1[3..].to_vec());
+
+    // Distributed sharding across 3 ranks covers every item once with drop_last=false
+    let mut union = Vec::new();
+    for rank in 0..3 {
+        let sharded = DataLoader::new(Arc::clone(&data), 4, |v| v)
+            .shuffle(true)
+            .seed(99)
+            .shard(rank, 3)
+            .num_workers(2);
+        let batches: Vec<Vec<usize>> = sharded.iter_epoch(1).collect();
+        assert_eq!(batches.len(), sharded.num_batches());
+        for batch in batches {
+            union.extend(batch);
+        }
+    }
+    union.sort_unstable();
+    assert_eq!(union, (0..25usize).collect::<Vec<_>>());
+
+    // drop_last + shard gives identical batch counts on every rank
+    for rank in 0..3 {
+        let sharded = DataLoader::new(Arc::clone(&data), 4, |v| v)
+            .drop_last(true)
+            .shard(rank, 3);
+        assert_eq!(sharded.num_batches(), 2);
+        assert_eq!(sharded.iter().count(), 2);
+    }
+
+    // Prefetcher::pooled recycles exact pre-allocated buffer pointers with zero reallocations
+    let b_a = vec![0u32; 64];
+    let b_b = vec![0u32; 64];
+    let ptrs = [b_a.as_ptr() as usize, b_b.as_ptr() as usize];
+    let mut step = 0u32;
+    let mut pooled = Prefetcher::pooled(vec![b_a, b_b], move |buf| {
+        if step >= 12 {
+            return false;
+        }
+        buf.fill(step);
+        step += 1;
+        true
+    });
+    let mut seen = Vec::new();
+    while let Some(buf) = pooled.next() {
+        assert!(
+            ptrs.contains(&(buf.as_ptr() as usize)),
+            "pooled buffer must not reallocate"
+        );
+        seen.push(buf[0]);
+        pooled.recycle(buf);
+    }
+    assert_eq!(seen, (0..12u32).collect::<Vec<_>>());
+
+    // Early drop of pooled prefetcher exits cleanly without hanging
+    let mut early = Prefetcher::pooled(vec![vec![0u8; 8], vec![0u8; 8]], |buf| {
+        buf[0] = buf[0].wrapping_add(1);
+        true
+    });
+    let first = early.next().unwrap();
+    early.recycle(first);
+    drop(early);
+
+    // HostTensor BF16 / F16 zero-copy upload via Tensor::from_host
+    let vals = [1.0f32, -2.5, 0.25, 3.5];
+    let bf16_bits: Vec<u16> = vals
+        .iter()
+        .map(|&v| jacobi::runtime::f32_to_bf16(v))
+        .collect();
+    let h_bf16 = HostTensor::from_bf16(bf16_bits.clone(), vec![2, 2])?;
+    assert_eq!(h_bf16.dtype(), Dtype::BF16);
+    assert_eq!(h_bf16.as_bf16()?, bf16_bits.as_slice());
+    let t_bf16 = Tensor::from_host(&h_bf16);
+    assert_eq!(t_bf16.dtype(), Dtype::BF16);
+    assert_close(&t_bf16.to_f32().to_vec_f32()?, &vals, 1e-2);
+
+    // MmapFile is Send + Sync for multi-worker datasets
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<jacobi::io::mmap::MmapFile>();
+    Ok(())
+}

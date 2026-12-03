@@ -391,12 +391,7 @@ impl Gemma4Model {
 
         let rope = RoPE::new(cfg.head_dim, t.max(64));
 
-        let ckpt_layers = std::env::var("JACOBI_CKPT_LAYERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(l)
-            .min(l);
-        let h_final = for_loop_selective(l, ckpt_layers, h0, |layer_idx, st| {
+        let h_final = for_loop_auto(l, h0, |layer_idx, st| {
             self.run_layer(cfg, &rope, &ple_all, &layer_idx, &st)
         });
 

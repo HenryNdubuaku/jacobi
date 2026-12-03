@@ -33,6 +33,159 @@ pub fn for_loop_selective<S: Module>(
     state
 }
 
+/// Estimates how many leading iterations out of `steps` should be activation-checkpointed
+/// based on the carried state footprint and the active accelerator's HBM budget.
+///
+/// Honors an explicit `JACOBI_CKPT_LAYERS=<N>` override when set. Otherwise queries the active
+/// device's `MemoryStats::bytes_limit` (when reported, e.g. on CUDA/TPU) and keeps as many
+/// trailing layers uncheckpointed as fit within 65% of device HBM (`state_bytes * mult` per layer,
+/// default `mult = 24`, overridable via `JACOBI_AUTO_CKPT_MULT`). On backends without a reported
+/// device memory limit (such as CPU), defaults to full checkpointing (`steps`).
+pub fn auto_ckpt_steps<S: Module>(steps: usize, sample_state: &S) -> usize {
+    if steps == 0 {
+        return 0;
+    }
+    if let Ok(raw) = std::env::var("JACOBI_CKPT_LAYERS") {
+        if let Ok(n) = raw.parse::<usize>() {
+            return n.min(steps);
+        }
+    }
+    let limit_bytes = crate::runtime::default_engine()
+        .ok()
+        .and_then(|e| {
+            if matches!(e.backend_name(), "cuda" | "tpu" | "rocm") {
+                e.memory_stats(0).ok().and_then(|ms| ms.bytes_limit)
+            } else {
+                None
+            }
+        })
+        .filter(|&b| b > 0)
+        .map(|b| b as u128);
+
+    let Some(limit) = limit_bytes else {
+        return steps;
+    };
+
+    let state_bytes: u128 = leaves(sample_state)
+        .iter()
+        .map(|t| {
+            let elems: u128 = t
+                .shape()
+                .iter()
+                .map(|&d| d as u128)
+                .product::<u128>()
+                .max(1);
+            elems * (t.dtype().byte_size().max(1) as u128)
+        })
+        .sum();
+    if state_bytes == 0 {
+        return 0;
+    }
+    let mult: u128 = std::env::var("JACOBI_AUTO_CKPT_MULT")
+        .ok()
+        .and_then(|v| v.parse::<u128>().ok())
+        .filter(|&m| m >= 1)
+        .unwrap_or(24);
+    let per_layer = state_bytes.saturating_mul(mult).max(1);
+    let budget = (limit * 65) / 100;
+    let max_unckpd = ((budget / per_layer) as usize).min(steps);
+    steps.saturating_sub(max_unckpd)
+}
+
+/// Runs `steps` iterations with memory-aware automatic selective checkpointing (see [`auto_ckpt_steps`]).
+///
+/// Unrolls trailing layers when device HBM permits (avoiding ~33% backward activation recomputation
+/// on high-memory accelerators like B200/H200) while automatically checkpointing leading layers when
+/// activation footprints approach the device limit.
+pub fn for_loop_auto<S: Module>(steps: usize, init: S, body: impl Fn(Tensor, S) -> S) -> S {
+    let ckpt = auto_ckpt_steps(steps, &init);
+    for_loop_selective(steps, ckpt, init, body)
+}
+
+/// Like [`scan`], but checkpoints only the first `ckpt_steps` steps and unrolls the remaining
+/// `ckpt_steps..steps` steps without activation recomputation, concatenating stacked `Y` outputs
+/// along axis 0.
+pub fn scan_selective<S, X, Y>(
+    xs: &X,
+    ckpt_steps: usize,
+    init: S,
+    body: impl Fn(S, X) -> (S, Y),
+) -> (S, Y)
+where
+    S: Module,
+    X: Module,
+    Y: Module,
+{
+    let x_leaves = leaves(xs);
+    let steps = match x_leaves.first().and_then(|t| t.shape().first().copied()) {
+        Some(n) if n > 0 => n,
+        _ => return scan(xs, init, body),
+    };
+    let ckpt = ckpt_steps.min(steps);
+    if ckpt >= steps {
+        return scan(xs, init, body);
+    }
+
+    let mut carry = init;
+    let mut y_chunks: Vec<Vec<Tensor>> = Vec::with_capacity(steps - ckpt + usize::from(ckpt > 0));
+    let mut y_template: Option<Y> = None;
+
+    if ckpt > 0 {
+        let head_leaves: Vec<Tensor> = x_leaves.iter().map(|t| t.slice_axis(0, 0, ckpt)).collect();
+        let xs_head = unflatten(xs, &head_leaves).expect("scan_selective head unflatten");
+        let (next_carry, y_head) = scan(&xs_head, carry, &body);
+        carry = next_carry;
+        y_chunks.push(leaves(&y_head));
+        y_template = Some(y_head);
+    }
+
+    for k in ckpt..steps {
+        let step_leaves: Vec<Tensor> = x_leaves
+            .iter()
+            .map(|t| {
+                let mut elem_shape = t.shape();
+                elem_shape.remove(0);
+                t.slice_axis(0, k, k + 1).reshape(&elem_shape)
+            })
+            .collect();
+        let x_k = unflatten(xs, &step_leaves).expect("scan_selective step unflatten");
+        let (next_carry, y_k) = body(carry, x_k);
+        carry = next_carry;
+        let y_k_unsqueezed: Vec<Tensor> =
+            leaves(&y_k).into_iter().map(|t| t.unsqueeze(0)).collect();
+        if y_template.is_none() {
+            let tpl = unflatten(&y_k, &y_k_unsqueezed).expect("scan_selective y template");
+            y_template = Some(tpl);
+        }
+        y_chunks.push(y_k_unsqueezed);
+    }
+
+    let tpl = y_template.expect("steps > 0");
+    let n_y = y_chunks[0].len();
+    let mut merged = Vec::with_capacity(n_y);
+    for leaf_idx in 0..n_y {
+        let parts: Vec<&Tensor> = y_chunks.iter().map(|c| &c[leaf_idx]).collect();
+        merged.push(Tensor::concat(&parts, 0));
+    }
+    let ys = unflatten(&tpl, &merged).expect("scan_selective y unflatten");
+    (carry, ys)
+}
+
+/// Like [`scan`], with memory-aware automatic selective checkpointing (see [`auto_ckpt_steps`]).
+pub fn scan_auto<S, X, Y>(xs: &X, init: S, body: impl Fn(S, X) -> (S, Y)) -> (S, Y)
+where
+    S: Module,
+    X: Module,
+    Y: Module,
+{
+    let steps = leaves(xs)
+        .first()
+        .and_then(|t| t.shape().first().copied())
+        .unwrap_or(0);
+    let ckpt = auto_ckpt_steps(steps, &init);
+    scan_selective(xs, ckpt, init, body)
+}
+
 pub fn scan<S, X, Y>(xs: &X, init: S, body: impl Fn(S, X) -> (S, Y)) -> (S, Y)
 where
     S: Module,
@@ -943,4 +1096,58 @@ fn switch_inner<I: Module, O: Module>(
     .unwrap();
 
     unflatten(&tpl, &proj_tensors).expect("cond/switch output unflatten")
+}
+
+#[cfg(test)]
+mod selective_tests {
+    use super::*;
+    use crate::transform::{jit, value_and_grad};
+
+    #[test]
+    fn scan_selective_matches_scan_values_and_grads_across_split_points() {
+        let _ = crate::runtime::use_backend(crate::runtime::Backend::Cpu);
+        let xs = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0], &[5, 1]);
+        let w = Tensor::from_f32(&[0.75], &[1]);
+        let init = Tensor::from_f32(&[0.5], &[1]);
+
+        let ref_fn = jit(|(xs_i, w_i, s0): (Tensor, Tensor, Tensor)| {
+            value_and_grad(
+                |wi: Tensor| {
+                    let (final_s, ys) = scan(&xs_i, s0.clone(), |s, x| {
+                        let ns = &s * &wi + &x;
+                        (ns.clone(), ns)
+                    });
+                    (final_s.sum() + ys.sum()) * 0.5
+                },
+                &w_i,
+            )
+        });
+        let (ref_loss, ref_grad) = ref_fn.call((xs.clone(), w.clone(), init.clone())).unwrap();
+        let rl = ref_loss.to_vec_f32().unwrap()[0];
+        let rg = ref_grad.to_vec_f32().unwrap()[0];
+
+        for ckpt in [0usize, 2, 5] {
+            let sel_fn = jit(move |(xs_i, w_i, s0): (Tensor, Tensor, Tensor)| {
+                value_and_grad(
+                    |wi: Tensor| {
+                        let (final_s, ys) = scan_selective(&xs_i, ckpt, s0.clone(), |s, x| {
+                            let ns = &s * &wi + &x;
+                            (ns.clone(), ns)
+                        });
+                        (final_s.sum() + ys.sum()) * 0.5
+                    },
+                    &w_i,
+                )
+            });
+            let (sl, sg) = sel_fn.call((xs.clone(), w.clone(), init.clone())).unwrap();
+            assert!(
+                (sl.to_vec_f32().unwrap()[0] - rl).abs() < 1e-4,
+                "scan_selective(ckpt={ckpt}) loss mismatch"
+            );
+            assert!(
+                (sg.to_vec_f32().unwrap()[0] - rg).abs() < 1e-4,
+                "scan_selective(ckpt={ckpt}) grad mismatch"
+            );
+        }
+    }
 }

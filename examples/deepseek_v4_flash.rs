@@ -573,30 +573,20 @@ impl DeepSeekV4Shard {
         let hc_pre_m_all = self.hc_pre_moe.to_f32().sigmoid().to_bf16();
         let hc_post_m_all = (self.hc_post_moe.to_f32().sigmoid() * 2.0).to_bf16();
 
-        let ckpt_layers = std::env::var("JACOBI_CKPT_LAYERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(cfg.num_hidden_layers)
-            .min(cfg.num_hidden_layers);
-        let streams = for_loop_selective(
-            cfg.num_hidden_layers,
-            ckpt_layers,
-            streams0,
-            |layer_idx, st| {
-                self.run_layer(
-                    cfg,
-                    ep_size,
-                    &rope,
-                    &hc_mix_all,
-                    &hc_pre_a_all,
-                    &hc_post_a_all,
-                    &hc_pre_m_all,
-                    &hc_post_m_all,
-                    &layer_idx,
-                    &st,
-                )
-            },
-        );
+        let streams = for_loop_auto(cfg.num_hidden_layers, streams0, |layer_idx, st| {
+            self.run_layer(
+                cfg,
+                ep_size,
+                &rope,
+                &hc_mix_all,
+                &hc_pre_a_all,
+                &hc_post_a_all,
+                &hc_pre_m_all,
+                &hc_post_m_all,
+                &layer_idx,
+                &st,
+            )
+        });
 
         let h_final = streams.to_f32().mean_axis(2).to_bf16();
         rms_norm(&h_final, &self.final_norm_g, cfg.rms_norm_eps)
