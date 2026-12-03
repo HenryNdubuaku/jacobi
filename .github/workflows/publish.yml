@@ -127,10 +127,10 @@ jobs:
         with:
           path: |
             target
-            ~/.jacobi
-          key: ${{ runner.os }}-jacobi-pub-${{ hashFiles('Cargo.toml', 'crates/jacobi-macros/Cargo.toml') }}
+            ~/.jacobi/backends
+          key: ${{ runner.os }}-jacobi-pub-v2-${{ hashFiles('Cargo.toml', 'crates/jacobi-macros/Cargo.toml', 'src/backend/setup.rs') }}
           restore-keys: |
-            ${{ runner.os }}-jacobi-pub-
+            ${{ runner.os }}-jacobi-pub-v2-
 
       - name: Bump workspace version
         if: steps.plan.outputs.should_publish == 'true' && steps.plan.outputs.needs_bump == 'true'

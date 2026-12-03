@@ -34,8 +34,8 @@ jobs:
       - name: Cache PJRT plugin (keyed by setup.rs checksums)
         uses: actions/cache@v4
         with:
-          path: ~/.jacobi
-          key: ${{ runner.os }}-pjrt-${{ hashFiles('src/backend/setup.rs') }}
+          path: ~/.jacobi/backends
+          key: ${{ runner.os }}-pjrt-v2-${{ hashFiles('src/backend/setup.rs') }}
 
       - name: Check formatting and clippy lints
         if: matrix.os == 'ubuntu-latest'
