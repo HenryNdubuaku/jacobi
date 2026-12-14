@@ -267,8 +267,14 @@ fn node_text(node: &Node, nodes: &[Node]) -> String {
                         "false".into()
                     }
                 }
-                Dtype::I8 | Dtype::I16 | Dtype::I32 | Dtype::I64 => format!("{}", *n as i64),
-                Dtype::U8 | Dtype::U32 => format!("{}", *n as u32),
+                // Integer constants saturate to the type's range, so the -inf / +inf identities
+                // of max / min reductions become the type's minimum / maximum.
+                Dtype::I8 => format!("{}", (*n as i64).clamp(i8::MIN as i64, i8::MAX as i64)),
+                Dtype::I16 => format!("{}", (*n as i64).clamp(i16::MIN as i64, i16::MAX as i64)),
+                Dtype::I32 => format!("{}", (*n as i64).clamp(i32::MIN as i64, i32::MAX as i64)),
+                Dtype::I64 => format!("{}", *n as i64),
+                Dtype::U8 => format!("{}", (*n as u32).min(u8::MAX as u32)),
+                Dtype::U32 => format!("{}", *n as u32),
                 _ => mlir_float_typed(*n, node.dtype),
             };
             format!("stablehlo.constant dense<{}> : {}", lit, out)

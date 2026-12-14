@@ -524,6 +524,12 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
         &[0.0, 0.0, 0.0],
         0.0,
     );
+    // Integer max / min reductions use the type's range as their identity.
+    let mi = Tensor::from_i32(&[-3, 7, -9, 2, 5, -1], &[2, 3]);
+    let max_min = jit(|x: Tensor| (x.max_axis(1), x.min_axis(1)));
+    let (mx, mn) = max_min.call(mi)?;
+    assert_close(&mx.to_f32().to_vec_f32()?, &[7.0, 5.0], 0.0);
+    assert_close(&mn.to_f32().to_vec_f32()?, &[-9.0, -1.0], 0.0);
 
     let base = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
     let sidx = Tensor::from_i32(&[2, 0], &[2, 1]);
