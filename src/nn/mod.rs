@@ -6,6 +6,7 @@
 mod attention;
 /// Audio frontends, convolutions, CTC loss, and SpecAugment utilities.
 pub mod audio;
+mod block_scaled;
 mod conv;
 /// Diffusion and flow-matching schedules, timestep embeddings, AdaLN-Zero, and 2D patching.
 pub mod diffusion;
@@ -22,6 +23,10 @@ pub use attention::{KvCache, MultiheadAttention, RoPE};
 pub use audio::{
     CausalConv1d, ConformerConvModule, ctc_loss, hann_window, log_mel_spectrogram, mel_filterbank,
     spec_augment, stft_power,
+};
+pub use block_scaled::{
+    BlockFormat, BlockQuantized, BlockScaledRecipe, Rounding, block_dequantize, block_quantize,
+    block_quantize_transposed, block_scaled_dot, block_scaled_matmul, random_hadamard_transform,
 };
 pub use conv::{Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d};
 pub use diffusion::{
@@ -52,6 +57,7 @@ pub use moe::{
 };
 pub use quant::{
     fp4_linear, fp4_matmul, fp8_linear, fp8_matmul, quantized_linear, quantized_matmul,
+    scaled_fp8_matmul,
 };
 pub use rl::{
     DEFAULT_KV_CACHE_DTYPE, DEFAULT_ROLLOUT_GROUP_SIZE, DEFAULT_SLIDING_WINDOW, RolloutConfig,

@@ -11,6 +11,8 @@ pub enum Dtype {
     F8E4M3FN,
     F8E5M2,
     F4E2M1FN,
+    /// OCP E8M0 (`float8_e8m0fnu`): an unsigned power of two, the MX formats' block scale.
+    F8E8M0FNU,
     I1,
     I8,
     I16,
@@ -30,6 +32,7 @@ impl Dtype {
             Dtype::F8E4M3FN => "f8E4M3FN",
             Dtype::F8E5M2 => "f8E5M2",
             Dtype::F4E2M1FN => "f4E2M1FN",
+            Dtype::F8E8M0FNU => "f8E8M0FNU",
             Dtype::I1 => "i1",
             Dtype::I8 => "i8",
             Dtype::I16 => "i16",
@@ -50,6 +53,7 @@ impl Dtype {
                 | Dtype::F8E4M3FN
                 | Dtype::F8E5M2
                 | Dtype::F4E2M1FN
+                | Dtype::F8E8M0FNU
         )
     }
 
@@ -78,7 +82,8 @@ impl Dtype {
             | Dtype::U8
             | Dtype::F8E4M3FN
             | Dtype::F8E5M2
-            | Dtype::F4E2M1FN => 1,
+            | Dtype::F4E2M1FN
+            | Dtype::F8E8M0FNU => 1,
             Dtype::BF16 | Dtype::F16 | Dtype::I16 => 2,
             Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
             Dtype::F64 | Dtype::I64 => 8,
@@ -88,6 +93,7 @@ impl Dtype {
     pub fn max_finite(self) -> f64 {
         match self {
             Dtype::F4E2M1FN => 6.0,
+            Dtype::F8E8M0FNU => 1.701_411_834_604_692_3e38,
             Dtype::F8E4M3FN => 448.0,
             Dtype::F8E5M2 => 57344.0,
             Dtype::F16 => 65504.0,

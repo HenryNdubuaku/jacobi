@@ -114,6 +114,59 @@ pub fn quantized_matmul(x: &Tensor, w: &Tensor) -> Tensor {
     }
 }
 
+/// `x @ w` (`x` `[..., K]`, `w` `[K, N]`, any float dtypes) with the forward GEMM in FP8 E4M3 and
+/// one scale per tensor: `x` and `w` are each divided by their absolute maximum over 448 before
+/// the cast and the product is multiplied back, so both use E4M3's whole range whatever their
+/// magnitudes (an unscaled cast of `0.02`-scale weights lands mostly in E4M3's subnormals). The
+/// backward is the bf16 product's, from the unquantized `x` and `w` (straight-through), with the
+/// weight gradient accumulated in f32. Returns bf16; the gradients come back in `x`'s and `w`'s
+/// dtypes. Without a native FP8 dot (CPU) the quantized operands are multiplied in f32.
+pub fn scaled_fp8_matmul(x: &Tensor, w: &Tensor) -> Tensor {
+    use crate::ir::graph::Dtype;
+    let (x_dt, w_dt) = (x.dtype(), w.dtype());
+    let native_dot = matches!(
+        crate::runtime::backend_name().ok().as_deref(),
+        Some("cuda" | "tpu")
+    );
+    crate::transform::custom_vjp(
+        &(x.clone(), w.clone()),
+        move |(xi, wi)| {
+            let lim = Dtype::F8E4M3FN.max_finite();
+            let sx = (xi.to_f32().abs().max() / lim).max_scalar(1e-30);
+            let sw = (wi.to_f32().abs().max() / lim).max_scalar(1e-30);
+            let xq = (xi.to_f32() / &sx).clamp(-lim, lim).cast(Dtype::F8E4M3FN);
+            let wq = (wi.to_f32() / &sw).clamp(-lim, lim).cast(Dtype::F8E4M3FN);
+            // The GEMM writes bf16 and the scale multiply is left to XLA to fuse into the
+            // consumer: an f32 product would double the output's memory traffic.
+            let y = if native_dot {
+                xq.matmul_in(&wq, Dtype::BF16)
+            } else {
+                xq.optimization_barrier()
+                    .to_f32()
+                    .matmul(&wq.optimization_barrier().to_f32())
+            };
+            ((y.to_f32() * (sx * sw)).to_bf16(), (xi, wi))
+        },
+        move |(xi, wi), g| {
+            let xs = xi.shape();
+            let k = *xs.last().unwrap();
+            let n = *g.shape().last().unwrap();
+            let rows: usize = xs[..xs.len() - 1].iter().product();
+            let gb = g.to_bf16();
+            let dx = gb
+                .matmul_in(&wi.to_bf16().transpose(), Dtype::BF16)
+                .to_dtype(x_dt);
+            let dw = xi
+                .to_bf16()
+                .reshape(&[rows, k])
+                .transpose()
+                .matmul_in(&gb.reshape(&[rows, n]), Dtype::F32)
+                .to_dtype(w_dt);
+            (dx, dw)
+        },
+    )
+}
+
 pub fn quantized_linear(x: &Tensor, w_out_in: &Tensor) -> Tensor {
     let x_shape = x.shape();
     let w_shape = w_out_in.shape();

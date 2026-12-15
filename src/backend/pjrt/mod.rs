@@ -307,6 +307,7 @@ pub enum BufferType {
     BF16 = 13,
     F8E5M2 = 16,
     F8E4M3FN = 17,
+    F8E8M0FNU = 28,
     F4E2M1FN = 29,
 }
 
@@ -326,6 +327,7 @@ impl BufferType {
             13 => Ok(Self::BF16),
             16 => Ok(Self::F8E5M2),
             17 => Ok(Self::F8E4M3FN),
+            28 => Ok(Self::F8E8M0FNU),
             29 => Ok(Self::F4E2M1FN),
             other => Err(Error::msg(format!(
                 "unsupported PJRT buffer type code {}",

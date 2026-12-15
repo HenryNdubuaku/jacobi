@@ -1,6 +1,7 @@
 use jacobi::prelude::*;
 
 mod autodiff;
+mod block_scaled;
 mod core;
 mod domains;
 mod linalg;

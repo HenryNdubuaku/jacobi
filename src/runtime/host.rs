@@ -70,6 +70,14 @@ pub(super) fn f8e4m3fn_to_f32(bits: u8) -> f32 {
     }
 }
 
+/// OCP E8M0: the byte is a biased exponent, `2^(b - 127)`; 255 is NaN.
+pub(super) fn f8e8m0fnu_to_f32(bits: u8) -> f32 {
+    if bits == 0xff {
+        return f32::NAN;
+    }
+    f32::from_bits((bits as u32) << 23).max(2.0f32.powi(-127))
+}
+
 pub(super) fn f4e2m1fn_to_f32(nibble: u8) -> f32 {
     const LUT: [f32; 16] = [
         0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,

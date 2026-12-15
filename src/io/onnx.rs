@@ -182,6 +182,9 @@ fn onnx_dtype(dtype: Dtype) -> Result<i32> {
         Dtype::F4E2M1FN => Err(Error::msg(
             "ONNX Opset 18 does not support F4E2M1FN tensors yet",
         )),
+        Dtype::F8E8M0FNU => Err(Error::msg(
+            "ONNX Opset 18 does not support F8E8M0FNU tensors",
+        )),
     }
 }
 

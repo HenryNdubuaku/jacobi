@@ -1,6 +1,6 @@
 use super::host::{
-    HostData, HostTensor, f4e2m1fn_to_f32, f8e4m3fn_to_f32, f16_to_f32, slice_as_bytes,
-    slice_as_bytes_mut,
+    HostData, HostTensor, f4e2m1fn_to_f32, f8e4m3fn_to_f32, f8e8m0fnu_to_f32, f16_to_f32,
+    slice_as_bytes, slice_as_bytes_mut,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -770,6 +770,7 @@ impl Engine {
             Dtype::F8E4M3FN => BufferType::F8E4M3FN,
             Dtype::F8E5M2 => BufferType::F8E5M2,
             Dtype::F4E2M1FN => BufferType::F4E2M1FN,
+            Dtype::F8E8M0FNU => BufferType::F8E8M0FNU,
             Dtype::I1 => BufferType::Pred,
             Dtype::I8 => BufferType::S8,
             Dtype::I16 => BufferType::S16,
@@ -817,6 +818,7 @@ impl Engine {
             BufferType::F8E4M3FN => "f8E4M3FN",
             BufferType::F8E5M2 => "f8E5M2",
             BufferType::F4E2M1FN => "f4E2M1FN",
+            BufferType::F8E8M0FNU => "f8E8M0FNU",
             BufferType::Pred => "i1",
             BufferType::S8 => "i8",
             BufferType::S16 => "i16",
@@ -853,6 +855,7 @@ impl Engine {
             BufferType::F8E4M3FN => Dtype::F8E4M3FN,
             BufferType::F8E5M2 => Dtype::F8E5M2,
             BufferType::F4E2M1FN => Dtype::F4E2M1FN,
+            BufferType::F8E8M0FNU => Dtype::F8E8M0FNU,
             BufferType::Pred => Dtype::I1,
             BufferType::S8 => Dtype::I8,
             BufferType::S16 => Dtype::I16,
@@ -984,6 +987,10 @@ impl Engine {
                     .into_iter()
                     .map(|b| f16_to_f32((b as u16) << 8))
                     .collect();
+                HostTensor::from_f32(vals, shape)
+            }
+            BufferType::F8E8M0FNU => {
+                let vals: Vec<f32> = raw.into_iter().map(f8e8m0fnu_to_f32).collect();
                 HostTensor::from_f32(vals, shape)
             }
             BufferType::F4E2M1FN => {
