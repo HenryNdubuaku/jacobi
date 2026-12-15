@@ -62,6 +62,43 @@ impl<O: Module> PendingCall<O> {
         }
     }
 
+    /// The outputs without waiting for the computation to finish, with a [`CallCompletion`] that
+    /// keeps the call's event and inputs alive until it is waited on or dropped. The outputs'
+    /// device buffers become ready when the computation does; passing them to another call queues
+    /// that call behind this one on the device, and reading one on the host waits for it. A
+    /// training loop can so dispatch step `n + 1` before step `n` has finished and read step `n`'s
+    /// loss afterwards, which keeps the device busy while the host prepares the next call. Calls
+    /// with debug prints fall back to [`PendingCall::wait`], and outputs are not checked for NaNs.
+    pub fn outputs(mut self) -> Result<(O, CallCompletion)> {
+        if !self.debug_meta.is_empty() {
+            return Ok((
+                self.wait()?,
+                CallCompletion {
+                    _input_buffers: Vec::new(),
+                    event: None,
+                },
+            ));
+        }
+        if self.uses_rng {
+            if let Some(next_rng_buf) = self.out_buffers.pop() {
+                crate::rng::store_rng_device_buffer(self.engine.clone(), next_rng_buf);
+            }
+        }
+        let engine = self.engine.clone();
+        let out_tensors: Vec<Tensor> = std::mem::take(&mut self.out_buffers)
+            .into_iter()
+            .zip(&self.out_meta)
+            .map(|(buf, (shape, dtype))| {
+                Tensor::from_device_buffer(engine.clone(), buf, shape.clone(), *dtype)
+            })
+            .collect();
+        let done = CallCompletion {
+            _input_buffers: std::mem::take(&mut self._input_buffers),
+            event: self.event.take(),
+        };
+        Ok((unflatten(&self.out_template, &out_tensors)?, done))
+    }
+
     pub fn wait(mut self) -> Result<O> {
         if let Some(ev) = self.event.take() {
             ev.wait()?;
@@ -93,6 +130,30 @@ impl<O: Module> PendingCall<O> {
             check_tensor_nans(&format!("jit output[{}]", idx), t)?;
         }
         unflatten(&self.out_template, &out_tensors)
+    }
+}
+
+/// Completion of a call whose outputs were taken with [`PendingCall::outputs`]. It holds the
+/// call's inputs and completion event; waiting on it or dropping it blocks until the call has
+/// finished on the device.
+pub struct CallCompletion {
+    _input_buffers: Vec<InputBuf>,
+    event: Option<PendingEvent>,
+}
+
+impl CallCompletion {
+    pub fn is_ready(&self) -> Result<bool> {
+        match &self.event {
+            Some(ev) => ev.is_ready(),
+            None => Ok(true),
+        }
+    }
+
+    pub fn wait(mut self) -> Result<()> {
+        if let Some(ev) = self.event.take() {
+            ev.wait()?;
+        }
+        Ok(())
     }
 }
 

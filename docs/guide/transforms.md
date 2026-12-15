@@ -25,6 +25,15 @@ let out_async = pending.wait()?;
 
 Pair `call_async` with `DataLoader` or `Prefetcher::new(batch_iter, 2)` to load and preprocess the next host batch on a background thread while the accelerator runs the current step.
 
+`PendingCall::outputs` returns the outputs at once, before the device has produced them, together with a `CallCompletion` that waits when it is waited on or dropped. Passing those outputs to the next call queues it behind the first on the device, so a training loop can dispatch step `n + 1` before reading step `n`'s loss and the device never idles while the host logs and dispatches:
+
+```rust
+let ((params, opt, loss), done) = step.call_async((params, opt, batch))?.outputs()?;
+// dispatch the next step with `params` and `opt`, then:
+done.wait()?;
+println!("loss {}", loss.item_f32()?);
+```
+
 For one-off computations, `eval` compiles and runs a closure right away. To inspect output shapes and dtypes without allocating buffers or compiling XLA executables, call `eval_shape`. To pre-compile and cache an executable ahead of time without allocating device memory, pass `Tensor::spec(&shape, dtype)` placeholders to `JitFn::compile_for`.
 
 ```rust

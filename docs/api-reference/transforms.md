@@ -10,7 +10,8 @@ Reference for `jacobi::transform` covering compilation, reverse-mode and forward
 | `jit_autocast` | `jit_autocast(dtype: Dtype, f) -> JitFn<I, O, F>` | Equivalent to `jit(f).autocast(dtype)` |
 | `jit_on` | `jit_on(engine: &Engine, f) -> JitFn<I, O, F>` | Pin compilation and execution to a specific `Engine` |
 | `JitFn` methods | `.donate(bool)`, `.donate_strict(bool)`, `.donation_copies()`, `.autocast(Dtype)`, `.max_cache_entries(usize)`, `.clear_cache()`, `.cache_len()`, `.compile_for(&I) -> Result<String>`, `.call(I) -> Result<O>`, `.call_async(I) -> Result<PendingCall<O>>`, `.mlir(&I) -> Result<String>` | Configure donation/autocast/cache bounds, pre-compile AOT with `Tensor::spec`, or execute synchronously/asynchronously |
-| `PendingCall<O>` | `.is_ready() -> Result<bool>`, `.wait(self) -> Result<O>` | Async execution handle for overlapping host I/O with device compute |
+| `PendingCall<O>` | `.is_ready() -> Result<bool>`, `.wait(self) -> Result<O>`, `.outputs(self) -> Result<(O, CallCompletion)>` | Async execution handle for overlapping host I/O with device compute; `outputs` hands back not-yet-ready outputs so the next call can be queued before this one finishes |
+| `CallCompletion` | `.is_ready() -> Result<bool>`, `.wait(self) -> Result<()>` | Keeps a call's inputs and completion event alive; waiting or dropping blocks until the call has finished |
 | `eval` | `eval<O: Module>(f: impl FnOnce() -> O) -> Result<O>` | Trace, compile, and run a one-off closure |
 | `eval_shape` | `eval_shape<I: Module, O: Module>(input: &I, f: impl Fn(I) -> O) -> Result<Vec<TensorSpec>>` | Infer output shapes and dtypes with zero buffer allocation or compilation |
 

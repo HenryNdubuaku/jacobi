@@ -264,6 +264,38 @@ fn buffer_donation_async_dispatch_prefetch_and_autocast() -> Result<()> {
     }
     assert_close(&results, &[1.0, 4.0, 9.0, 16.0], 1e-5);
 
+    // Pipelined dispatch: each call takes the previous call's (donated) outputs before that call
+    // has been waited on, and a loss is read one call late.
+    let step = jit(|(w, x): (Tensor, Tensor)| {
+        let w2 = &w * 0.5 + &x;
+        let loss = (&w2 * &w2).sum();
+        (w2, loss)
+    });
+    let mut w = Tensor::from_f32(&[2.0, 4.0], &[2]);
+    let mut in_flight: Option<(Tensor, CallCompletion)> = None;
+    let mut losses = Vec::new();
+    for i in 0..4 {
+        let x = Tensor::from_f32(&[i as f32, 1.0], &[2]);
+        let ((w2, loss), done) = step.call_async((w, x))?.outputs()?;
+        w = w2;
+        if let Some((prev_loss, prev_done)) = in_flight.take() {
+            prev_done.wait()?;
+            losses.push(prev_loss.item_f32()?);
+        }
+        in_flight = Some((loss, done));
+    }
+    let (last_loss, last_done) = in_flight.take().unwrap();
+    drop(last_done);
+    losses.push(last_loss.item_f32()?);
+    let (mut a, mut b, mut expected) = (2.0f32, 4.0f32, Vec::new());
+    for i in 0..4 {
+        a = a * 0.5 + i as f32;
+        b = b * 0.5 + 1.0;
+        expected.push(a * a + b * b);
+    }
+    assert_close(&losses, &expected, 1e-5);
+    assert_close(&w.to_vec_f32()?, &[a, b], 1e-5);
+
     #[module]
     struct AutoNet {
         c1: Conv2d,

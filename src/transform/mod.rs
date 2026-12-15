@@ -23,7 +23,9 @@ pub(crate) use efficient::{
     append_dims, efficient_sketch_basis_batched, should_factorize, state_dtype, transpose_last2,
     value_and_efficient_grad_periodic_axes, value_and_efficient_grad_warm_axes,
 };
-pub use jit::{JitFn, PendingCall, TensorSpec, eval, eval_shape, jit, jit_autocast, jit_on};
+pub use jit::{
+    CallCompletion, JitFn, PendingCall, TensorSpec, eval, eval_shape, jit, jit_autocast, jit_on,
+};
 pub use loops::{
     auto_ckpt_steps, cond, for_loop, for_loop_auto, for_loop_selective, map_chunks, scan,
     scan_auto, scan_selective, switch, while_loop,
