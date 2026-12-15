@@ -721,7 +721,8 @@ pub fn flash_attention(
     }
     let scale_val = scale.unwrap_or_else(|| 1.0 / (d as f64).sqrt());
 
-    let cudnn_disabled = std::env::var("JACOBI_CUDNN_FMHA").ok().as_deref() == Some("0");
+    let cudnn_disabled = std::env::var("JACOBI_CUDNN_FMHA").ok().as_deref() == Some("0")
+        || crate::runtime::deterministic();
     let dt = q.dtype();
     let use_cudnn = !cudnn_disabled
         && matches!(
@@ -1699,8 +1700,8 @@ impl Documents {
 /// its cost follows the documents' lengths rather than `T^2`: one call over the prefixes without
 /// a causal mask and one over the documents with one, each query's row taken from the first at
 /// prefix positions and from the second elsewhere. Both calls are exact, so values and gradients
-/// equal attention under the dense document mask, which is what runs elsewhere (CPU, Metal,
-/// f32). `D < D_v` is zero-padded.
+/// equal attention under the dense document mask, which is what runs elsewhere (CPU, Metal, f32)
+/// and in deterministic mode ([`crate::runtime::set_deterministic`]). `D < D_v` is zero-padded.
 pub fn flash_attention_documents(
     q: &Tensor,
     k: &Tensor,
@@ -1786,6 +1787,7 @@ pub(crate) fn flash_attention_packed(
     let q_cov = segments.covered(b, t, true);
     let dt = q.dtype();
     let use_cudnn = std::env::var("JACOBI_CUDNN_FMHA").ok().as_deref() != Some("0")
+        && !crate::runtime::deterministic()
         && matches!(dt, Dtype::BF16 | Dtype::F16)
         && k.dtype() == dt
         && v.dtype() == dt

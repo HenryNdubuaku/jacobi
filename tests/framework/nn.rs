@@ -1157,5 +1157,11 @@ fn multihead_attention_forward_documents_matches_masked_forward() -> Result<()> 
     let packed = mha.forward_documents(&x, Some(&rope), &layout);
     let plain = mha.forward_with_rope(&x, &rope, 0, Some(&mask));
     assert_close(&packed.to_vec_f32()?, &plain.to_vec_f32()?, 1e-4);
+
+    // Deterministic mode takes the masked path, with the same values.
+    set_deterministic(true);
+    let det = mha.forward_documents(&x, Some(&rope), &layout);
+    set_deterministic(false);
+    assert_close(&det.to_vec_f32()?, &packed.to_vec_f32()?, 1e-5);
     Ok(())
 }

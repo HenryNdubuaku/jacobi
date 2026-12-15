@@ -13,6 +13,7 @@ Reference for `jacobi::runtime`, `jacobi::ffi`, `jacobi::hub`, `jacobi::io`, and
 | Device & memory stats | `devices() -> Result<Vec<DeviceInfo>>`, `num_devices() -> Result<usize>`, `memory_stats() -> Result<MemoryStats>`, `memory_stats_on(idx)`, `all_memory_stats()` | Query `DeviceInfo` (`id`, `process_index`, `kind`, `debug_string`) and `PJRT_Device_MemoryStats` |
 | Multi-node distributed | `init_distributed(coordinator_addr, num_processes, process_id) -> Result<()>`, `num_global_devices()`, `num_processes()`, `process_index()` | Initialize multi-process PJRT distributed runtime |
 | Debugging | `set_debug_nans(bool)`, `debug_nans_enabled()`, `with_debug_nans(bool, f)`, `debug_print(label, &t)` / `t.debug_print(label)`, `with_debug_print_capture(f)` | Runtime `NaN`/`Inf` trapping and compiled-safe tensor logging |
+| Deterministic mode | `set_deterministic(bool)`, `deterministic() -> bool` | Functions traced while it is on choose bitwise-reproducible kernels (attention as masked attention instead of cuDNN's flash attention); for parity tests and debugging, off by default |
 
 ## Host Tensors and Data Loading (`jacobi::runtime`)
 
