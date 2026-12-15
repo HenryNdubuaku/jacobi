@@ -549,6 +549,16 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
     assert_close(&ga3.to_vec_f32()?, &ga2.to_vec_f32()?, 1e-5);
     assert_close(&gw3.to_vec_f32()?, &gw2.to_vec_f32()?, 1e-5);
     assert_eq!(a3.matmul(&w2).shape(), vec![2, 3, 5]);
+    // Optimization barriers (with and without an ordering dependency) pass values and
+    // gradients through unchanged.
+    let xb = Tensor::from_f32(&[1.0, -2.0, 3.0], &[3]);
+    let dep = Tensor::from_f32(&[5.0, 6.0], &[2]);
+    let (lb, gb) = value_and_grad(
+        |x: Tensor| (x.optimization_barrier_after(&dep).optimization_barrier() * &x).sum(),
+        &xb,
+    );
+    assert_close(&lb.to_vec_f32()?, &[14.0], 1e-6);
+    assert_close(&gb.to_vec_f32()?, &[2.0, -4.0, 6.0], 1e-6);
     // Integer max / min reductions use the type's range as their identity.
     let mi = Tensor::from_i32(&[-3, 7, -9, 2, 5, -1], &[2, 3]);
     let max_min = jit(|x: Tensor| (x.max_axis(1), x.min_axis(1)));

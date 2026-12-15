@@ -93,6 +93,7 @@ fn dense_text(vals: &[f64], shape: &[usize], dtype: Dtype) -> String {
 fn val_name(id: usize, nodes: &[Node]) -> String {
     match &nodes[id].kind {
         OpKind::Barrier | OpKind::StopGrad => val_name(nodes[id].inputs[0], nodes),
+        OpKind::OptBarrier if nodes[id].inputs.len() > 1 => format!("%{}#0", id),
         OpKind::Proj(k) => {
             let w = nodes[id].inputs[0];
             if let OpKind::Remat { results, .. } | OpKind::CustomVjp { results, .. } =
@@ -1279,6 +1280,24 @@ fn write_region(
                 s.push_str(&format!(
                     "{}%{}:2 = \"chlo.top_k\"({}) {{k = {} : i64}} : ({}) -> ({}, {})\n",
                     ind, id, x, k, xt, vt, it
+                ));
+            }
+            OpKind::OptBarrier if nodes[id].inputs.len() > 1 => {
+                // Barrier over the value and its ordering dependencies; only result 0 is used.
+                let node = &nodes[id];
+                let names: Vec<String> = node.inputs.iter().map(|&i| val_name(i, nodes)).collect();
+                let types: Vec<String> = node
+                    .inputs
+                    .iter()
+                    .map(|&i| tensor_type(&nodes[i].shape, nodes[i].dtype))
+                    .collect();
+                s.push_str(&format!(
+                    "{}%{}:{} = stablehlo.optimization_barrier {} : {}\n",
+                    " ".repeat(indent),
+                    id,
+                    node.inputs.len(),
+                    names.join(", "),
+                    types.join(", ")
                 ));
             }
             OpKind::Fft { kind, length } => write_fft(s, id, *kind, *length, nodes, indent),

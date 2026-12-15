@@ -55,6 +55,7 @@ pub enum Precision {
 | Metadata | `t.shape() -> Vec<usize>`, `t.ndim() -> usize`, `t.numel() -> usize`, `t.dtype() -> Dtype` | Static tensor metadata |
 | Execution & errors | `t.check() -> Result<()>`, `t.eval() -> Result<()>`, `sync()` | Flush lazy graph or surface deferred errors |
 | Autodiff stop | `t.detach() -> Tensor` | Block gradient flow (`stop_gradient`) |
+| Optimization barrier | `t.optimization_barrier() -> Tensor`, `t.optimization_barrier_after(&dep) -> Tensor` | Pass the value through `stablehlo.optimization_barrier`, so XLA computes it once and does not fuse, recompute or merge it across the barrier; the `_after` form also holds it until `dep` exists (fence a custom backward's recomputation with the incoming gradient). Gradients pass to the value only |
 | Device placement | `t.device_index() -> Result<usize>`, `t.to_device(idx: usize) -> Result<Tensor>` | Query or transfer device residence |
 | Host readback | `t.item() -> Result<f32>`, `item_f64`, `item_i32`, `item_i64`, `item_bool`, `to_vec_f32`, `to_vec_f64`, `to_vec_i32`, `to_vec_i64`, `to_host() -> Result<HostTensor>`, `to_raw_bytes() -> Result<Vec<u8>>` | Synchronize and copy to host |
 | Casting | `t.cast(Dtype)` / `t.to_dtype(Dtype)`, `to_f32`, `to_f64`, `to_bf16`, `to_f16`, `to_fp8_e4m3`, `to_fp8_e5m2`, `to_fp4`, `to_i8`, `to_i16`, `to_i32`, `to_i64`, `to_u8`, `to_u32` | Elementwise dtype conversion |

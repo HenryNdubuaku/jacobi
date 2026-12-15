@@ -880,6 +880,60 @@ impl Tensor {
         })
     }
 
+    /// Passes this value through an XLA optimization barrier (`stablehlo.optimization_barrier`):
+    /// the compiler computes and stores it once, and does not fuse, recompute or merge common
+    /// subexpressions across it. Gradients pass through unchanged.
+    ///
+    /// Use it on the saved input of a custom backward pass that recomputes forward values, so the
+    /// recomputation is not merged back into the forward pass (which would keep the recomputed
+    /// values alive instead), or on a value that several large consumers read, so it is stored
+    /// once instead of being recomputed inside each of them.
+    pub fn optimization_barrier(&self) -> Self {
+        let eng = match find_engine(&[self]) {
+            Ok(e) => e,
+            Err(e) => return Self::from_error(e),
+        };
+        trace_or_eager(eng.as_ref(), |tr| {
+            let b = tr.lift(self)?;
+            let val = tr.graph.emit(
+                OpKind::OptBarrier,
+                vec![b.val.id],
+                b.val.shape.clone(),
+                b.val.dtype,
+            );
+            Ok(BVal {
+                val,
+                bdims: b.bdims,
+            })
+        })
+    }
+
+    /// [`Tensor::optimization_barrier`] that also takes `after`: the returned value (equal to
+    /// `self`) is only available once `after` is computed. In a custom backward pass, fencing the
+    /// saved inputs with the incoming cotangent keeps XLA from scheduling the recomputation early
+    /// (where its results would stay alive until used) as well as from merging it with the
+    /// forward pass. No gradient flows to `after`.
+    pub fn optimization_barrier_after(&self, after: &Tensor) -> Self {
+        let eng = match find_engine(&[self, after]) {
+            Ok(e) => e,
+            Err(e) => return Self::from_error(e),
+        };
+        trace_or_eager(eng.as_ref(), |tr| {
+            let b = tr.lift(self)?;
+            let a = tr.lift(after)?;
+            let val = tr.graph.emit(
+                OpKind::OptBarrier,
+                vec![b.val.id, a.val.id],
+                b.val.shape.clone(),
+                b.val.dtype,
+            );
+            Ok(BVal {
+                val,
+                bdims: b.bdims,
+            })
+        })
+    }
+
     /// Applies inverted dropout with drop probability `p`.
     pub fn dropout(&self, p: f64) -> Self {
         crate::rng::dropout(self, p)
