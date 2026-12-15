@@ -60,8 +60,8 @@ let y = net.forward(&x);
 | `GroupNorm` | `GroupNorm::new(num_groups, num_channels).eps(1e-5)` (channels-last `[B, ..., C]`) |
 | `LayerNorm` / `RmsNorm` | `LayerNorm::new(dim)` / `RmsNorm::new(dim)` (functional `nn::layer_norm`, `nn::rms_norm`) |
 | `Embedding` | `Embedding::new(vocab_size, embed_dim)` |
-| `RoPE` | `RoPE::new(head_dim, max_seq_len)` or `RoPE::with_base(...)` with `.apply` and `.apply_dynamic` |
-| `MultiheadAttention` | `MultiheadAttention::new(dim, heads)` or `MultiheadAttention::gqa(dim, heads, kv_heads)` |
+| `RoPE` | `RoPE::new(head_dim, max_seq_len)` or `RoPE::with_base(...)` with `.apply`, `.apply_dynamic` and `.apply_positions` |
+| `MultiheadAttention` | `MultiheadAttention::new(dim, heads)` or `MultiheadAttention::gqa(dim, heads, kv_heads)`, with `.forward_documents` for packed documents |
 | `KvCache` | `KvCache::new(batch, kv_heads, max_seq, head_dim)` with `.append(&k, &v)` and `.reset()` |
 | `Dropout` / `nn::dropout` | `nn::dropout(&x, 0.1)` |
 | Activations and Norms | `relu`, `leaky_relu`, `elu`, `softplus`, `mish`, `swiglu`, `softcap`, `gelu`, `silu`, `sigmoid`, `log_sigmoid`, `softmax`, `log_softmax`, `rms_norm`, `layer_norm` |
@@ -94,6 +94,38 @@ let mut cache = KvCache::new(1, 2, 2048, 64);
 // Prefill or decode without recompiling XLA shapes
 let out = attn.forward_with_cache(&x, Some(&rope), &mut cache, None);
 ```
+
+### Packed Documents and Prefix-LM Training
+
+To train on documents packed back to back into fixed rows, describe them with `nn::Documents` and call the attention layer's `forward_documents`; give the loss per-token weights to train on part of each document. Each document is a flat `(start, prefix_len, len)`: its first `prefix_len` tokens (a prompt, an encoded image, a transcript to condition on) attend to each other in both directions, and the rest attend causally to the prefix and earlier tokens. Nothing attends across documents, and RoPE runs at positions within each document.
+
+```rust
+// Two rows of 4,096 tokens holding three documents; the first two have prefixes.
+let docs = [(0, 300, 1_800), (1_800, 120, 2_296), (4_096, 0, 4_096)];
+let layout = nn::Documents::new(2, 4_096, &docs, 8); // room for 8 documents, fixed across batches
+
+let (loss, grads) = value_and_grad(|m| {
+    let mut h = m.embed.forward(&tokens);
+    for block in &m.blocks {
+        h = &h + block.attn.forward_documents(&nn::rms_norm(&h, &block.norm, 1e-6), Some(&m.rope), &layout);
+        // ... feed-forward ...
+    }
+    // Loss on output tokens only: weights are 1 after each prefix and 0 on prefixes and padding.
+    nn::chunked_cross_entropy_weighted_tn(&h, &m.lm_head, &targets, &weights, 4_096) * (1.0 / n_out)
+}, &model);
+```
+
+### What the Standard Layers Do Under the Hood
+
+The plain layers and losses pick faster implementations on their own, each falling back to the straightforward one wherever it does not apply (CPU and Metal, f32, higher-order derivatives), with the same values and gradients:
+
+- Matmuls of `[..., M, K]` activations by a `[K, N]` matrix run as one GEMM over all rows, so a weight gradient is one GEMM rather than a batched one plus a sum.
+- `MultiheadAttention` computes its query, key and value projections as one matmul.
+- `forward_documents` and `nn::flash_attention_documents` run cuDNN's ragged flash attention on CUDA, so attention costs follow the documents' lengths rather than the row length squared; a bidirectional prefix costs one extra call over the prefixes.
+- Under `value_and_grad`, `nn::chunked_cross_entropy_tn` and `nn::chunked_cross_entropy_weighted_tn` form the loss gradients while each chunk's logits are live (three matmuls per chunk instead of four). With an FP8 output table the three matmuls run in FP8, logits and softmax staying in f32.
+- `nn::gelu`, `nn::rms_norm` and `nn::geglu` on bf16 inputs keep only their inputs for the backward pass and recompute the rest when the gradient arrives, so no f32 intermediates stay in memory between the passes.
+
+`runtime::set_deterministic(true)` trades speed for bitwise-reproducible attention (masked attention instead of cuDNN's, whose backward accumulates in a nondeterministic order), for parity tests and debugging.
 
 ## Optimizers, EMA, and Schedules (`jacobi::optim`)
 
@@ -151,3 +183,5 @@ for batch in loader.iter_epoch_from(epoch, resume_batch) {
     // Runs across 4 background workers in strict order while the accelerator runs the previous batch
 }
 ```
+
+The loader builds host batches; copying one to the device takes the host as long as the transfer. To overlap that with computation too, dispatch the step with `call_async` and upload the next batch before waiting on it (see [Transforms](transforms.md)), or dispatch step `n + 1` from step `n`'s pending outputs so the device always has queued work.
