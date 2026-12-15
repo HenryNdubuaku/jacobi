@@ -954,6 +954,26 @@ impl Graph {
                 pa, pb
             )));
         }
+        if pb.len() == 2 && a.bdims == 0 && b.bdims == 0 {
+            // `[..., M, K] x [K, N]`: contract directly so the matrix is never broadcast over the
+            // leading dimensions (XLA then runs one large GEMM instead of a batched one).
+            if pa[pa.len() - 1] != pb[0] {
+                return Err(Error::msg(format!(
+                    "matmul contraction mismatch: {:?} vs {:?}",
+                    pa, pb
+                )));
+            }
+            let val = self.dot_with_dtype(
+                &a.val,
+                &b.val,
+                vec![],
+                vec![],
+                vec![pa.len() - 1],
+                vec![0],
+                out_dtype,
+            );
+            return Ok(BVal { val, bdims: 0 });
+        }
         let ba = &pa[..pa.len() - 2];
         let bb = &pb[..pb.len() - 2];
         let per_batch = broadcast_shape(ba, bb)?;

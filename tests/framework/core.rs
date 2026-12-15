@@ -524,6 +524,31 @@ fn boolean_ops_multi_axis_indexing_and_segment_ops() -> Result<()> {
         &[0.0, 0.0, 0.0],
         0.0,
     );
+    // [B, T, K] x [K, N] matches the flattened 2-D product, values and gradients.
+    let a3 = Tensor::from_f32(
+        &(0..24).map(|i| (i as f32 * 0.37).sin()).collect::<Vec<_>>(),
+        &[2, 3, 4],
+    );
+    let w2 = Tensor::from_f32(
+        &(0..20).map(|i| (i as f32 * 0.21).cos()).collect::<Vec<_>>(),
+        &[4, 5],
+    );
+    let r3 = Tensor::from_f32(
+        &(0..30).map(|i| i as f32 * 0.1 - 1.0).collect::<Vec<_>>(),
+        &[2, 3, 5],
+    );
+    let (l3, (ga3, gw3)) = value_and_grad(
+        |(a, w): (Tensor, Tensor)| (a.matmul(&w) * &r3).sum(),
+        &(a3.clone(), w2.clone()),
+    );
+    let (l2, (ga2, gw2)) = value_and_grad(
+        |(a, w): (Tensor, Tensor)| (a.reshape(&[6, 4]).matmul(&w).reshape(&[2, 3, 5]) * &r3).sum(),
+        &(a3.clone(), w2.clone()),
+    );
+    assert_close(&l3.to_vec_f32()?, &l2.to_vec_f32()?, 1e-5);
+    assert_close(&ga3.to_vec_f32()?, &ga2.to_vec_f32()?, 1e-5);
+    assert_close(&gw3.to_vec_f32()?, &gw2.to_vec_f32()?, 1e-5);
+    assert_eq!(a3.matmul(&w2).shape(), vec![2, 3, 5]);
     // Integer max / min reductions use the type's range as their identity.
     let mi = Tensor::from_i32(&[-3, 7, -9, 2, 5, -1], &[2, 3]);
     let max_min = jit(|x: Tensor| (x.max_axis(1), x.min_axis(1)));
