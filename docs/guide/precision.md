@@ -35,17 +35,21 @@ let train_step = jit(move |(mut m, mut o): (MyNet, AdamW<MyNet>)| {
 
 ## FP8 and FP4 Training
 
-For NVIDIA Hopper and Blackwell GPUs (as well as XLA CPU testing), Jacobi supports two complementary FP8/FP4 workflows.
+For NVIDIA Hopper and Blackwell GPUs and TPUs (as well as XLA CPU testing), Jacobi trains through FP8 and FP4 matmuls in three ways.
 
-1. **Master-weight scaled FP8/FP4 layers** (`nn::fp8_linear`, `nn::fp8_matmul`, `nn::fp4_linear`, `nn::fp4_matmul`) dynamically scale `f32` inputs and weights into `F8E4M3FN` (`±448`) or `F4E2M1FN` (`±6`) with `f32` accumulation and straight-through gradients back to `f32` master weights.
-2. **Native FP8-stored weights** (`w.cast(Dtype::F8E4M3FN)`) via `nn::quantized_matmul(&x, &w)` keep weights in 1-byte `FP8` in HBM, automatically dispatch native `F8E4M3FN x F8E4M3FN -> BF16` Tensor Core GEMMs on CUDA/TPU (falling back cleanly to `BF16` on CPU/Metal), auto-select dynamic per-tensor FP8 backward GEMMs on Blackwell (`sm_100`) and TPU vs `BF16` backward on Hopper (`sm_90`), and accumulate large stacked `for_loop` FP8 weight gradients in scaled 1-byte `F8E5M2`.
+1. **Scaled FP8 matmuls** (`nn::fp8_matmul`, `nn::fp8_linear`) are the default FP8 path. Inputs and weights stay in their own dtypes (typically bf16 activations and `f32` master weights). Each is divided by the power of two that brings its absolute maximum to E4M3's `448` before the cast to `F8E4M3FN`, and the product is scaled back, so small weights (std `0.02` at initialisation) keep their bits instead of landing in E4M3's subnormals. With bf16 inputs on CUDA and TPU all three GEMMs run in FP8, the output gradient in `F8E5M2` with its own per-tensor scale. On a 1B language model this trained to within 0.2% of bf16's loss after 2,000 steps, where unscaled E4M3 casts were 4.5% behind.
+2. **Block-scaled matmuls** (`nn::block_scaled_matmul` with a `BlockScaledRecipe`, and `nn::fp4_matmul` / `nn::fp4_linear` for NVFP4) give every block of 16 or 32 elements along the contraction axis its own scale: MXFP8 (E4M3 elements, an E8M0 scale per 32), NVFP4 (E2M1 elements, an E4M3 scale per 16 and an `f32` scale per tensor) and MXFP4 (E2M1 elements, an E8M0 scale per 32). On CUDA they emit XLA's `__op$block_scaled_dot`, which runs on cuDNN's block-scaled GEMM for MXFP8 and NVFP4 on Blackwell; MXFP4 and the other backends dequantize first. `BlockScaledRecipe::nvfp4()` is the NVFP4 pretraining recipe: 16 x 16 weight blocks so the forward and backward see the same weights, a random Hadamard transform on the weight gradient's inputs and stochastically rounded gradients. NVFP4 GEMMs run about 1.5x as fast as FP8 ones on a B200, but the quantization passes, written as ordinary XLA ops, cost about as much as that saves.
+3. **FP8-stored weights** (`w.cast(Dtype::F8E4M3FN)`) via `nn::quantized_matmul(&x, &w)` and `nn::quantized_linear` keep weights in 1 byte in HBM. On CUDA and TPU, `x` gets a per-tensor power-of-two scale and the GEMM runs natively in FP8 with dynamic per-tensor FP8 backward GEMMs (`JACOBI_FP8_BWD=0|1` overrides), and large stacked `for_loop` FP8 weight gradients accumulate in scaled `F8E5M2`; CPU and Metal multiply in bf16. A stored weight carries no scale of its own, so store it already scaled near E4M3's range, or keep `f32` or bf16 weights and use `nn::fp8_matmul`. FP4-stored weights (`F4E2M1FN`) have no native GEMM without block scales and are widened to bf16.
 
 ```rust
-// Master-weight scaled FP8 / FP4 layers
+// Scaled FP8 and NVFP4 layers (f32 master weights)
 let h = nn::fp8_linear(&self.fc1, &x).relu();
 let out_fp4 = nn::fp4_linear(&self.fc2, &h);
 
-// Native FP8-stored weight matmul (auto Tensor Core on CUDA/TPU, BF16 fallback on CPU/Metal)
+// Any block-scaled format and recipe
+let y = nn::block_scaled_matmul(&x, &w, &nn::BlockScaledRecipe::plain(nn::BlockFormat::Mxfp8));
+
+// FP8-stored weight matmul (native on CUDA/TPU, BF16 fallback on CPU/Metal)
 let y = nn::quantized_matmul(&x_bf16, &w_fp8);
 ```
 

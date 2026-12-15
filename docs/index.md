@@ -187,7 +187,7 @@ let mut opt = AdamW::new(&model, 1e-3).weight_decay(1e-2);
 <div class="jacobi-feature-text" markdown>
 ### Mixed precision and quantization
 
-Use `jit_autocast` for `BF16` and `FP16`, train with dynamically scaled `FP8` and `FP4` matmuls, or store and multiply quantized `INT8` and `UINT8` tensors with `i32` accumulation.
+Use `jit_autocast` for `BF16` and `FP16`, train with per-tensor scaled `FP8` and block-scaled `MXFP8`, `NVFP4` and `MXFP4` matmuls, or store and multiply quantized `INT8` and `UINT8` tensors with `i32` accumulation.
 
 [Mixed precision &rarr;](guide/precision.md)
 </div>

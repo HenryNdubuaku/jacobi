@@ -663,8 +663,10 @@ fn weight_operands(
 /// `recipe`, returning bf16 `[..., N]`. The input gradient comes back in `x`'s dtype and the
 /// weight gradient in `w`'s (accumulated in f32). `K` and `N` must be multiples of the format's
 /// block, and the token count (the product of `x`'s leading axes) a multiple of the block too
-/// (and of 16 with the Hadamard transform). The forward keeps only the weight-gradient GEMM's
-/// quantized copy of `x` for the backward.
+/// (and of 16 with the Hadamard transform). On CUDA, cuDNN's NVFP4 GEMMs also need each of the
+/// three to be a multiple of 32 (FP4 rows are read in 128-bit pieces); [`super::fp4_matmul`] pads
+/// any shape. The forward keeps only the weight-gradient GEMM's quantized copy of `x` for the
+/// backward.
 pub fn block_scaled_matmul(x: &Tensor, w: &Tensor, recipe: &BlockScaledRecipe) -> Tensor {
     let xs = x.shape();
     let ws = w.shape();

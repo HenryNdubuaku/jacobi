@@ -84,12 +84,12 @@ impl MoeDispatchConfig {
 
 fn moe_dot(spec: &str, a: &Tensor, w: &Tensor, native_fp8_dot: bool) -> Tensor {
     if w.dtype().is_fp8_or_fp4() {
-        if native_fp8_dot {
+        // FP4 experts have no native dot without block scales, so they are widened below.
+        if native_fp8_dot && w.dtype() != Dtype::F4E2M1FN {
             if a.dtype() == w.dtype() {
                 einsum_in(spec, &[a, w], Dtype::BF16)
             } else {
-                let aq = super::quant::ste_clamp_cast(a, w.dtype());
-                einsum_in(spec, &[&aq, w], Dtype::BF16)
+                super::quant::stored_fp8_dot(a, w, |aq, w| einsum_in(spec, &[aq, w], Dtype::BF16))
             }
         } else {
             einsum(spec, &[a, &w.to_bf16()])

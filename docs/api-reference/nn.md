@@ -111,9 +111,10 @@ let y = nn::moe_swiglu_dispatch_all_to_all(
 
 ### Quantized Linear & Matmul Helpers
 
-- `nn::quantized_matmul(&x, &w)` and `nn::quantized_linear(&x, &w_out_in)` multiply against weights stored natively in `F8E4M3FN`, `F8E5M2`, `F4E2M1FN`, `BF16`, `F16`, or `F32` (aligning mixed input/weight dtypes automatically), using CUDA/TPU native Tensor Core `matmul_in` with `BF16` accumulation and falling back to `BF16` on CPU/Metal.
-- `nn::fp8_matmul(&x, &w)` / `nn::fp8_linear(&linear, &x)` dynamically scaled FP8 (`F8E4M3FN`) with `f32` accumulation and straight-through master weight gradients.
-- `nn::fp4_matmul(&x, &w)` / `nn::fp4_linear(&linear, &x)` dynamically scaled NVFP4 (`F4E2M1FN`) with `f32` accumulation.
+- `nn::quantized_matmul(&x, &w)` and `nn::quantized_linear(&x, &w_out_in)` multiply against weights stored natively in `F8E4M3FN`, `F8E5M2`, `F4E2M1FN`, `BF16`, `F16`, or `F32` (aligning mixed input/weight dtypes automatically). FP8 weights run native Tensor Core GEMMs on CUDA/TPU with a per-tensor power-of-two scale on `x` and a `BF16` product; FP4 weights, and every weight on CPU/Metal, multiply in `BF16`.
+- `nn::fp8_matmul(&x, &w)` / `nn::fp8_linear(&linear, &x)` FP8 (`F8E4M3FN`) GEMMs with one power-of-two scale per operand and straight-through gradients to master weights; with bf16 `x` on CUDA/TPU the backward GEMMs run in FP8 too. Returns `x`'s dtype.
+- `nn::fp4_matmul(&x, &w)` / `nn::fp4_linear(&linear, &x)` NVFP4 with the NVFP4 pretraining recipe through `nn::block_scaled_matmul`, on any shape (zero-padded to 16-element blocks). Returns `x`'s dtype.
+- `nn::block_scaled_matmul(&x, &w, &recipe)` MXFP8, NVFP4 or MXFP4 training matmul with all three GEMMs block-scaled per `BlockScaledRecipe` (`nvfp4()`, `plain(format)`, fields `weight_2d`, `hadamard`, `stochastic`), emitting `__op$block_scaled_dot` on CUDA (cuDNN block-scaled GEMMs for MXFP8 and NVFP4 on Blackwell) and an exact dequantize-and-multiply elsewhere. The pieces are public: `nn::block_quantize`, `nn::block_quantize_transposed`, `nn::block_dequantize`, `nn::block_scaled_dot`, `nn::random_hadamard_transform`.
 
 ## Functional Activations, Norms, Losses, and Sampling
 

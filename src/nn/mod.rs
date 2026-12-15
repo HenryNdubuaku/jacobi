@@ -57,7 +57,6 @@ pub use moe::{
 };
 pub use quant::{
     fp4_linear, fp4_matmul, fp8_linear, fp8_matmul, quantized_linear, quantized_matmul,
-    scaled_fp8_matmul,
 };
 pub use rl::{
     DEFAULT_KV_CACHE_DTYPE, DEFAULT_ROLLOUT_GROUP_SIZE, DEFAULT_SLIDING_WINDOW, RolloutConfig,

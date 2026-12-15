@@ -878,7 +878,9 @@ fn ce_with_forward_grads_tn(
 }
 
 /// The FP8 path of [`ce_with_forward_grads_tn`]: `hidden` `[N, H]`, an E4M3 head `[V, H]`,
-/// targets and weights already shaped `[c, chunk]`.
+/// targets and weights already shaped `[c, chunk]`. `hidden` is cast to E4M3 after division by
+/// the power of two that brings its absolute maximum to 448, and the logits and head gradient are
+/// scaled back.
 #[allow(clippy::too_many_arguments)]
 fn chunked_cross_entropy_fused_fp8(
     hidden: &Tensor,
@@ -900,8 +902,8 @@ fn chunked_cross_entropy_fused_fp8(
     crate::transform::custom_vjp(
         &(hidden.reshape(&[n, h]), head.clone()),
         move |(hid, head)| {
-            let hq = hid
-                .to_f32()
+            let sx = super::quant::pow2_scale(&hid, Dtype::F8E4M3FN);
+            let hq = (hid.to_f32() / &sx)
                 .clamp(-x_lim, x_lim)
                 .cast(Dtype::F8E4M3FN)
                 .reshape(&[c, chunk, h]);
@@ -915,7 +917,7 @@ fn chunked_cross_entropy_fused_fp8(
                 let hc = hq.dynamic_slice(&i, 1).squeeze(0);
                 let tc = tg.dynamic_slice(&i, 1).squeeze(0);
                 let wc = wt.dynamic_slice(&i, 1).squeeze(0);
-                let logits = crate::tensor::einsum_in("mk,nk->mn", &[&hc, &head], Dtype::F32);
+                let logits = crate::tensor::einsum_in("mk,nk->mn", &[&hc, &head], Dtype::F32) * &sx;
                 let lse = logits.logsumexp_axis(1);
                 let picked = logits.gather(1, &tc.reshape(&[chunk, 1])).squeeze(1);
                 let loss = loss + ((&lse - &picked) * &wc).sum();
@@ -930,8 +932,9 @@ fn chunked_cross_entropy_fused_fp8(
                 let inv = bound * (1.0 / g_max);
                 let dhc = crate::tensor::einsum_in("mn,nk->mk", &[&dlog, &head], Dtype::BF16)
                     * inv.to_bf16();
-                let dw =
-                    dw + crate::tensor::einsum_in("mn,mk->nk", &[&dlog, &hc], Dtype::F32) * &inv;
+                let dw = dw
+                    + crate::tensor::einsum_in("mn,mk->nk", &[&dlog, &hc], Dtype::F32)
+                        * (&inv * &sx);
                 let dh = dh.dynamic_update_slice_axis(&dhc.reshape(&[1, chunk, h]), 0, &i);
                 (loss, dw, dh)
             });
@@ -1274,8 +1277,10 @@ mod wave_b_tests {
             },
             &inp,
         );
-        // The bf16 path on the same FP8-rounded operands: only the E5M2 gradient rounding differs.
-        let hid_r = hid.cast(Dtype::F8E4M3FN).to_bf16();
+        // The bf16 path on the same FP8-rounded operands (hidden rounded at its power-of-two
+        // scale): only the E5M2 gradient rounding differs.
+        let sx = crate::nn::quant::pow2_scale(&hid, Dtype::F8E4M3FN);
+        let hid_r = ((hid.to_f32() / &sx).cast(Dtype::F8E4M3FN).to_f32() * &sx).to_bf16();
         let inp_r = (hid_r, head.to_f32());
         let (l2, (gh2, gw2)) = value_and_grad(
             |(x, w): (Tensor, Tensor)| {

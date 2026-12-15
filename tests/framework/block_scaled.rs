@@ -1,8 +1,8 @@
 use crate::init_cpu;
 use jacobi::nn::{
     BlockFormat, BlockScaledRecipe, Rounding, block_dequantize, block_quantize,
-    block_quantize_transposed, block_scaled_dot, block_scaled_matmul, random_hadamard_transform,
-    scaled_fp8_matmul,
+    block_quantize_transposed, block_scaled_dot, block_scaled_matmul, fp4_matmul, fp8_matmul,
+    random_hadamard_transform,
 };
 use jacobi::prelude::*;
 
@@ -419,15 +419,15 @@ fn e8m0_casts_round_by_mantissa_and_download() -> Result<()> {
 }
 
 #[test]
-fn scaled_fp8_matmul_uses_the_e4m3_range_and_passes_gradients() -> Result<()> {
+fn fp8_matmul_scales_into_the_e4m3_range_and_passes_gradients() -> Result<()> {
     init_cpu();
     // Small weights, as at initialisation: an unscaled E4M3 cast loses most of their bits.
     let x = activations(&[32, 64], 21, 1.0);
     let w = activations(&[64, 48], 22, 0.003);
     let want = x.matmul(&w).to_vec_f32()?;
-    let y = scaled_fp8_matmul(&x, &w);
-    assert_eq!(y.dtype(), Dtype::BF16);
-    let scaled = rel_err(&y.to_f32().to_vec_f32()?, &want);
+    let y = fp8_matmul(&x, &w);
+    assert_eq!(y.dtype(), Dtype::F32);
+    let scaled = rel_err(&y.to_vec_f32()?, &want);
     let unscaled = rel_err(
         &x.clamp(-448.0, 448.0)
             .cast(Dtype::F8E4M3FN)
@@ -441,11 +441,14 @@ fn scaled_fp8_matmul_uses_the_e4m3_range_and_passes_gradients() -> Result<()> {
         scaled < unscaled / 2.0,
         "scaled {scaled} vs unscaled {unscaled}"
     );
+    let yb = fp8_matmul(&x.to_bf16(), &w);
+    assert_eq!(yb.dtype(), Dtype::BF16);
+    assert!(rel_err(&yb.to_f32().to_vec_f32()?, &want) < 0.05);
     // Gradients: straight through the casts, so the product's with the quantized operands.
     let g = activations(&[32, 48], 23, 1.0);
     let gg = g.clone();
     let (_, (dx, dw)) = value_and_grad(
-        move |(x, w): (Tensor, Tensor)| (scaled_fp8_matmul(&x, &w).to_f32() * &gg).sum(),
+        move |(x, w): (Tensor, Tensor)| (fp8_matmul(&x, &w).to_f32() * &gg).sum(),
         &(x.clone(), w.clone()),
     );
     let want_dx = g.matmul(&w.transpose()).to_vec_f32()?;
@@ -456,5 +459,38 @@ fn scaled_fp8_matmul_uses_the_e4m3_range_and_passes_gradients() -> Result<()> {
         rel_err(&dw.to_vec_f32()?, &want_dw),
     );
     assert!(ex < 0.05 && ew < 0.05, "gradient errors {ex} {ew}");
+    Ok(())
+}
+
+#[test]
+fn fp4_matmul_is_nvfp4_on_any_shape() -> Result<()> {
+    init_cpu();
+    // Token count, K and N off the 16-element blocks: zero padding changes no product.
+    let x = activations(&[3, 7, 40], 31, 1.0);
+    let w = activations(&[40, 24], 32, 0.02);
+    let want = x.matmul(&w).to_vec_f32()?;
+    let y = fp4_matmul(&x, &w);
+    assert_eq!(y.shape(), vec![3, 7, 24]);
+    assert_eq!(y.dtype(), Dtype::F32);
+    let e = rel_err(&y.to_vec_f32()?, &want);
+    assert!(e < 0.2, "NVFP4 error {e}");
+    let g = activations(&[3, 7, 24], 33, 1.0);
+    let gg = g.clone();
+    let (_, (dx, dw)) = value_and_grad(
+        move |(x, w): (Tensor, Tensor)| (fp4_matmul(&x, &w) * &gg).sum(),
+        &(x.clone(), w.clone()),
+    );
+    assert_eq!((dx.shape(), dw.shape()), (vec![3, 7, 40], vec![40, 24]));
+    let want_dw = x
+        .reshape(&[21, 40])
+        .transpose()
+        .matmul(&g.reshape(&[21, 24]))
+        .to_vec_f32()?;
+    let want_dx = g.matmul(&w.transpose()).to_vec_f32()?;
+    let (ex, ew) = (
+        rel_err(&dx.to_vec_f32()?, &want_dx),
+        rel_err(&dw.to_vec_f32()?, &want_dw),
+    );
+    assert!(ex < 0.3 && ew < 0.3, "NVFP4 gradient errors {ex} {ew}");
     Ok(())
 }

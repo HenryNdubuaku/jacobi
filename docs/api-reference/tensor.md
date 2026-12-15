@@ -12,7 +12,8 @@ Reference for `jacobi::Tensor`, `Dtype`, `Precision`, `einsum`, and `jacobi::rng
 | `Dtype::F16` | `f16` | 2 | IEEE half precision |
 | `Dtype::F8E4M3FN` | `f8E4M3FN` | 1 | FP8 weights and activations (max `448.0`) |
 | `Dtype::F8E5M2` | `f8E5M2` | 1 | FP8 gradients (max `57344.0`) |
-| `Dtype::F4E2M1FN` | `f4E2M1FN` | 1 (packed 4-bit) | NVFP4 (max `6.0`) |
+| `Dtype::F4E2M1FN` | `f4E2M1FN` | 1 (packed 4-bit) | FP4 elements of NVFP4 and MXFP4 (max `6.0`) |
+| `Dtype::F8E8M0FNU` | `f8E8M0FNU` | 1 | Power-of-two block scales of MXFP8 and MXFP4 |
 | `Dtype::I1` | `i1` | 1 | Boolean predicate tensor |
 | `Dtype::I8` / `Dtype::I16` / `Dtype::I32` / `Dtype::I64` | `i8`..`i64` | 1..8 | Signed integers (`I16` for PCM audio, `I8` for quantized matmul) |
 | `Dtype::U8` / `Dtype::U32` | `ui8` / `ui32` | 1 / 4 | Unsigned integers (`U8` for images, `U32` for RNG state) |
