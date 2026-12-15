@@ -236,7 +236,7 @@ fn widen(t: &Tensor) -> Tensor {
 }
 
 /// The smallest power of two at least `t` (f32, positive), between 2^-126 and 2^127.
-fn pow2_at_least(t: &Tensor) -> Tensor {
+pub(crate) fn pow2_at_least(t: &Tensor) -> Tensor {
     let t = t.clamp(2f64.powi(-126), 2f64.powi(127));
     let p = nearest_pow2(&t);
     let p = Tensor::where_select(&p.lt(&t), &(&p * 2.0), &p);
