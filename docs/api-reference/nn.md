@@ -51,9 +51,9 @@ Annotate any Rust struct with `#[module]` to automatically derive `Clone` and im
 
 | Layer | Constructors | Methods |
 | --- | --- | --- |
-| `RoPE` | `RoPE::new(head_dim, max_seq_len)`, `RoPE::with_base(head_dim, max_seq_len, base)` | `.apply(&x, offset)`, `.apply_dynamic(&x, &pos)` (symbolic O(1) MLIR) |
+| `RoPE` | `RoPE::new(head_dim, max_seq_len)`, `RoPE::with_base(head_dim, max_seq_len, base)` | `.apply(&x, offset)`, `.apply_dynamic(&x, &pos)` (symbolic O(1) MLIR), `.apply_positions(&x, &positions)` (`[B, T]` per-token positions) |
 | `KvCache` | `KvCache::new(b, kv_heads, max_seq, head_dim)`, `KvCache::with_dtype(..., dtype)` | `.append(&k, &v)`, `.update_dynamic(&k, &v, &pos)`, `.reset()` |
-| `MultiheadAttention` | `MultiheadAttention::new(dim, heads)`, `MultiheadAttention::gqa(dim, heads, kv_heads)` | `.forward(&x, mask)`, `.forward_with_rope(&x, &rope, offset, mask)`, `.forward_with_cache(&x, rope, &mut cache, mask)`, `.forward_with_dynamic_cache(&x, rope, &mut cache, &pos, mask)` |
+| `MultiheadAttention` | `MultiheadAttention::new(dim, heads)`, `MultiheadAttention::gqa(dim, heads, kv_heads)` | `.forward(&x, mask)`, `.forward_with_rope(&x, &rope, offset, mask)`, `.forward_documents(&x, rope, &documents)` (packed documents, see below), `.forward_with_cache(&x, rope, &mut cache, mask)`, `.forward_with_dynamic_cache(&x, rope, &mut cache, &pos, mask)`; the query, key and value projections run as one matmul |
 
 ## Large-Scale LLM Primitives (`jacobi::nn`)
 
@@ -73,6 +73,11 @@ pub fn flash_attention(
 - On CUDA (`BF16`/`F16`, `16 <= D <= 256` multiple of 8, `S >= 64`), automatically lowers to cuDNN FlashAttention-2/3 (`__cudnn$fmhaSoftmax` + `__cudnn$fmhaSoftmaxBackward`, or exact analytical lower-triangular tiled backward for `128 < D <= 256` on Blackwell). Disable with `JACOBI_CUDNN_FMHA=0`.
 - On `D > 256` (such as `D = 512`), CPU, Metal, TPU, or `F32`, runs causal lower-triangular block-tiled FlashAttention (`Q_TILE = 512` under `remat`) for `S >= 1024`.
 - Related functions `nn::flash_attention_varlen(&q, &k, &v, &q_lens, &kv_lens, causal, scale)`, `nn::cudnn_fmha_custom_call(&q, &k, &v, causal, scale)`, `nn::scaled_dot_product_attention(&q, &k, &v, mask)`, `nn::causal_mask(seq_len)`, and `nn::kv_cache_mask(max_seq, step_len, &pos)`.
+
+### Packed Documents
+
+- `nn::Documents::new(batch, seq_len, &documents, max_documents)` describes documents packed back to back into `[batch, seq_len]` rows, each a flat `(start, prefix_len, len)`: tokens attend only within their document, the first `prefix_len` tokens (an input prefix, possibly empty) to the whole prefix, the rest causally to the prefix and earlier tokens. `prefix_len == len` gives a bidirectional document, `0` a causal one. Keep `max_documents` fixed across batches so compiled steps are reused. `Documents::bucketed(batch, seq_len, &documents, &prefix_buckets, &document_buckets)` splits them into `(virtual_row_len, capacity)` length buckets, which cuts the CUDA backward cost (it scales with rows x slots x row length); `.positions()` is each token's `[B, T]` position within its document.
+- `MultiheadAttention::forward_documents(&x, rope, &documents)` is self-attention over such a batch, with RoPE at in-document positions; `nn::flash_attention_documents(&q, &k, &v, &documents, scale)` is the attention alone (`BTNH` layout). On CUDA with bf16/f16 they run cuDNN's ragged flash attention, whose cost follows the documents' lengths rather than `T^2` (one call over the prefixes without a causal mask, one over the documents with one, each query taken from the right one); elsewhere, and in deterministic mode, masked attention. Values and gradients equal attention under the dense document mask.
 
 ### Sparse Capacity-Bounded MoE
 

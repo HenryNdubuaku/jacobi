@@ -1105,3 +1105,57 @@ fn scatter_rows_masked_attention_optim_and_grown_io() -> Result<()> {
     let _ = std::fs::remove_file(&tmp);
     Ok(())
 }
+
+#[test]
+fn multihead_attention_forward_documents_matches_masked_forward() -> Result<()> {
+    init_cpu();
+    manual_seed(21);
+    let (b, t, e) = (2, 8, 16);
+    let mha = MultiheadAttention::gqa(e, 4, 2);
+    let x = Tensor::randn(&[b, t, e]);
+    // The additive mask of what documents allow: keys of the same document, at or before the
+    // query unless both are in the document's prefix.
+    let dense_mask = |docs: &[(usize, usize, usize)]| {
+        let (mut doc, mut pre) = (vec![usize::MAX; b * t], vec![false; b * t]);
+        for (i, &(start, p, len)) in docs.iter().enumerate() {
+            for j in 0..len {
+                doc[start + j] = i;
+                pre[start + j] = j < p;
+            }
+        }
+        let mut mask = vec![-1e9f32; b * t * t];
+        for r in 0..b {
+            for qi in 0..t {
+                for ki in 0..t {
+                    let (q, k) = (r * t + qi, r * t + ki);
+                    if doc[q] == doc[k] && (ki <= qi || (pre[q] && pre[k])) {
+                        mask[q * t + ki] = 0.0;
+                    }
+                }
+            }
+        }
+        Tensor::from_f32(&mask, &[b, 1, t, t])
+    };
+    let sq = |o: Tensor| (&o * &o).sum();
+
+    // Several documents per row (a prefix-LM, a causal and a bidirectional one), no RoPE.
+    let docs = [(0, 2, 3), (3, 0, 5), (8, 8, 8)];
+    let layout = nn::Documents::new(b, t, &docs, 4);
+    let mask = dense_mask(&docs);
+    let packed = sq(mha.forward_documents(&x, None, &layout));
+    let plain = sq(mha.forward(&x, Some(&mask)));
+    assert_close(&packed.to_vec_f32()?, &plain.to_vec_f32()?, 1e-4);
+    let gp = grad(|x: Tensor| sq(mha.forward_documents(&x, None, &layout)), &x);
+    let gm = grad(|x: Tensor| sq(mha.forward(&x, Some(&mask))), &x);
+    assert_close(&gp.to_vec_f32()?, &gm.to_vec_f32()?, 1e-4);
+
+    // One document per row, from the row's start, with RoPE at in-document positions.
+    let docs = [(0, 3, 8), (8, 0, 8)];
+    let layout = nn::Documents::new(b, t, &docs, 2);
+    let mask = dense_mask(&docs);
+    let rope = RoPE::new(4, 16);
+    let packed = mha.forward_documents(&x, Some(&rope), &layout);
+    let plain = mha.forward_with_rope(&x, &rope, 0, Some(&mask));
+    assert_close(&packed.to_vec_f32()?, &plain.to_vec_f32()?, 1e-4);
+    Ok(())
+}

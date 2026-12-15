@@ -61,6 +61,27 @@ pub fn swiglu(gate: &Tensor, up: &Tensor) -> Tensor {
     gate.silu() * up
 }
 
+/// `x` times several matrices that share its input, as one matmul: the `[K, N_i]` matrices are
+/// concatenated along their output axis, multiplied once and the product split back, so a block's
+/// projections (query, key, value, gates...) run as one large GEMM instead of several small ones.
+/// Each product equals `x.matmul(w_i)`, and gradients reach every matrix.
+pub(crate) fn fused_matmul(x: &Tensor, weights: &[&Tensor]) -> Vec<Tensor> {
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    let sizes: Vec<usize> = weights.iter().map(|w| w.shape()[1]).collect();
+    let w = if weights.len() == 1 {
+        weights[0].clone()
+    } else {
+        Tensor::concat(weights, 1)
+    };
+    let out = x.matmul(&w);
+    if weights.len() == 1 {
+        return vec![out];
+    }
+    out.split(&sizes, out.ndim() - 1)
+}
+
 pub fn fused_geglu_linear(gu: &Tensor, w_down_tn: &Tensor) -> Tensor {
     let shape = gu.shape();
     let last = shape.len() - 1;
@@ -729,6 +750,44 @@ mod wave_b_tests {
     use crate::ir::graph::Dtype;
     use crate::nn::quantized_linear;
     use crate::transform::value_and_grad;
+
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> (f32, f32) {
+        let (av, bv) = (a.to_vec_f32().unwrap(), b.to_vec_f32().unwrap());
+        let err = av
+            .iter()
+            .zip(&bv)
+            .map(|(p, q)| (p - q).abs())
+            .fold(0.0f32, f32::max);
+        (err, bv.iter().map(|q| q.abs()).fold(0.0f32, f32::max))
+    }
+
+    #[test]
+    fn fused_matmul_matches_separate_matmuls() {
+        let _ = crate::runtime::use_backend(crate::runtime::Backend::Cpu);
+        crate::rng::manual_seed(14);
+        let x = crate::rng::randn(&[2, 5, 8]);
+        let ws = (
+            crate::rng::randn(&[8, 3]),
+            crate::rng::randn(&[8, 4]),
+            crate::rng::randn(&[8, 2]),
+        );
+        let fused = |(x, (a, b, c)): (Tensor, (Tensor, Tensor, Tensor))| {
+            let o = fused_matmul(&x, &[&a, &b, &c]);
+            assert_eq!(o.len(), 3);
+            (&o[0] * &o[0]).sum() + o[1].sum() * 2.0 + (&o[2] * 3.0).sum()
+        };
+        let plain = |(x, (a, b, c)): (Tensor, (Tensor, Tensor, Tensor))| {
+            let (p, q, r) = (x.matmul(&a), x.matmul(&b), x.matmul(&c));
+            (&p * &p).sum() + q.sum() * 2.0 + (&r * 3.0).sum()
+        };
+        let inp = (x, ws);
+        let (l1, (gx1, (ga1, gb1, gc1))) = value_and_grad(fused, &inp);
+        let (l2, (gx2, (ga2, gb2, gc2))) = value_and_grad(plain, &inp);
+        for (a, b) in [(l1, l2), (gx1, gx2), (ga1, ga2), (gb1, gb2), (gc1, gc2)] {
+            let (e, sc) = max_abs_diff(&a, &b);
+            assert!(e <= 1e-4 * sc.max(1.0), "fused_matmul mismatch {e}");
+        }
+    }
 
     #[test]
     fn chunked_cross_entropy_indexed_tn_matches_exact_subset_ce_and_mixed_dtypes() {

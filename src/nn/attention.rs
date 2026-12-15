@@ -4,8 +4,8 @@
 use jacobi_macros::module;
 
 use super::{
-    DEFAULT_KV_CACHE_DTYPE, DEFAULT_SLIDING_WINDOW, Linear, kv_cache_mask,
-    kv_cache_sliding_window_mask, sage_attention, scaled_dot_product_attention,
+    DEFAULT_KV_CACHE_DTYPE, DEFAULT_SLIDING_WINDOW, Documents, Linear, flash_attention_documents,
+    kv_cache_mask, kv_cache_sliding_window_mask, sage_attention, scaled_dot_product_attention,
 };
 use crate::error::Error;
 use crate::ir::graph::Dtype;
@@ -101,6 +101,28 @@ impl RoPE {
         }
         let cos = self.cos.dynamic_slice(offset, seq_len);
         let sin = self.sin.dynamic_slice(offset, seq_len);
+        apply_rotary(x, &cos, &sin, self.head_dim)
+    }
+}
+
+impl RoPE {
+    /// Applies rotary embeddings to `x` (`[B, T, H, head_dim]`) at per-token positions
+    /// `positions` (`[B, T]` integers), for example each token's position within its packed
+    /// document ([`crate::nn::Documents::positions`]).
+    pub fn apply_positions(&self, x: &Tensor, positions: &Tensor) -> Tensor {
+        let shape = x.shape();
+        if shape.len() != 4 || shape[3] != self.head_dim || positions.shape() != shape[..2] {
+            return Tensor::from_error(Error::msg(format!(
+                "RoPE::apply_positions expects x [B, T, H, {}] and positions [B, T], got {:?} and {:?}",
+                self.head_dim,
+                shape,
+                positions.shape()
+            )));
+        }
+        let (b, t, half) = (shape[0], shape[1], self.head_dim / 2);
+        let ids = positions.to_i32();
+        let cos = self.cos.take(&ids).reshape(&[b, t, 1, half]);
+        let sin = self.sin.take(&ids).reshape(&[b, t, 1, half]);
         apply_rotary(x, &cos, &sin, self.head_dim)
     }
 }
@@ -341,6 +363,39 @@ impl MultiheadAttention {
         self.attend(x, None, 0, None, mask)
     }
 
+    /// Computes self-attention over documents packed into `x` (`[batch, seq_len, embed_dim]`):
+    /// no attention across documents, a bidirectional prefix where [`Documents`] gives one, and
+    /// RoPE (if given) at each token's position within its document. The query, key and value
+    /// projections run as one matmul, and the attention as [`flash_attention_documents`] (cuDNN's
+    /// ragged flash attention on CUDA, masked attention elsewhere).
+    pub fn forward_documents(
+        &self,
+        x: &Tensor,
+        rope: Option<&RoPE>,
+        documents: &Documents,
+    ) -> Tensor {
+        let shape = x.shape();
+        if shape.len() != 3 {
+            return Tensor::from_error(Error::msg(format!(
+                "MultiheadAttention expects 3D [batch, seq_len, embed_dim], got {:?}",
+                shape
+            )));
+        }
+        let (b, t, embed_dim) = (shape[0], shape[1], shape[2]);
+        let (hq, hk, d) = (self.num_heads, self.num_kv_heads, self.head_dim);
+        let [q, k, v] = self.project_qkv(x);
+        let mut q = q.reshape(&[b, t, hq, d]);
+        let mut k = k.reshape(&[b, t, hk, d]);
+        let v = v.reshape(&[b, t, hk, d]);
+        if let Some(r) = rope {
+            q = r.apply_positions(&q, documents.positions());
+            k = r.apply_positions(&k, documents.positions());
+        }
+        let ctx =
+            flash_attention_documents(&q, &k, &v, documents, None).reshape(&[b, t, embed_dim]);
+        self.out_proj.forward(&ctx)
+    }
+
     /// Computes self-attention with [`RoPE`] applied at static position `offset`.
     pub fn forward_with_rope(
         &self,
@@ -426,6 +481,14 @@ impl MultiheadAttention {
         self.out_proj.forward(&ctx)
     }
 
+    /// The query, key and value projections of `x`, as one matmul.
+    fn project_qkv(&self, x: &Tensor) -> [Tensor; 3] {
+        let (q, k, v) = (&self.q_proj, &self.k_proj, &self.v_proj);
+        let mut out = super::functional::fused_matmul(x, &[&q.w, &k.w, &v.w]).into_iter();
+        let mut next = |p: &Linear| out.next().unwrap() + &p.b;
+        [next(q), next(k), next(v)]
+    }
+
     fn attend(
         &self,
         x: &Tensor,
@@ -442,21 +505,14 @@ impl MultiheadAttention {
             )));
         }
         let (batch, seq_len, embed_dim) = (shape[0], shape[1], shape[2]);
-        let mut q = self
-            .q_proj
-            .forward(x)
-            .reshape(&[batch, seq_len, self.num_heads, self.head_dim])
-            .permute(&[0, 2, 1, 3]);
-        let mut k = self
-            .k_proj
-            .forward(x)
-            .reshape(&[batch, seq_len, self.num_kv_heads, self.head_dim])
-            .permute(&[0, 2, 1, 3]);
-        let mut v = self
-            .v_proj
-            .forward(x)
-            .reshape(&[batch, seq_len, self.num_kv_heads, self.head_dim])
-            .permute(&[0, 2, 1, 3]);
+        let [q, k, v] = self.project_qkv(x);
+        let heads = |t: Tensor, h: usize| {
+            t.reshape(&[batch, seq_len, h, self.head_dim])
+                .permute(&[0, 2, 1, 3])
+        };
+        let mut q = heads(q, self.num_heads);
+        let mut k = heads(k, self.num_kv_heads);
+        let mut v = heads(v, self.num_kv_heads);
 
         if let Some(r) = rope {
             q = r.apply(&q, offset);

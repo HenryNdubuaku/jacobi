@@ -29,9 +29,9 @@ pub use diffusion::{
     logit_normal_timesteps, modulate, patchify_2d, rope_2d, timestep_embedding, unpatchify_2d,
 };
 pub use flash_attention::{
-    causal_mask, cudnn_fmha_custom_call, flash_attention, flash_attention_masked,
-    flash_attention_varlen, kv_cache_mask, kv_cache_sliding_window_mask, sage_attention,
-    scaled_dot_product_attention,
+    Documents, causal_mask, cudnn_fmha_custom_call, flash_attention, flash_attention_documents,
+    flash_attention_masked, flash_attention_varlen, kv_cache_mask, kv_cache_sliding_window_mask,
+    sage_attention, scaled_dot_product_attention,
 };
 pub use functional::{
     batch_fused_apply, bce_with_logits, chunked_cross_entropy, chunked_cross_entropy_indexed,
