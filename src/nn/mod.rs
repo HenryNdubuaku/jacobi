@@ -38,7 +38,7 @@ pub use functional::{
     chunked_cross_entropy_indexed_tn, chunked_cross_entropy_tn, chunked_cross_entropy_weighted_tn,
     chunked_cross_entropy_with_softcap, chunked_lm_head_loss, chunked_lm_head_loss_tn,
     cosine_similarity, cross_entropy, cross_entropy_with_options, dropout, elu, fused_geglu_linear,
-    gelu, gelu_exact, huber_loss, kl_div, l1_loss, layer_norm, leaky_relu, log_sigmoid,
+    geglu, gelu, gelu_exact, huber_loss, kl_div, l1_loss, layer_norm, leaky_relu, log_sigmoid,
     log_softmax, log_softmax_axis, mish, mse, mse_loss, relu, rms_norm, sample, sample_top_k,
     sample_top_p, sigmoid, silu, smooth_l1_loss, softcap, softmax, softplus, swiglu,
 };

@@ -105,6 +105,10 @@ let y = nn::moe_swiglu_dispatch_all_to_all(
 - `nn::chunked_cross_entropy_indexed(&hidden, &lm_head_w, &flat_indices, &targets, chunk_tokens, softcap)` and `nn::chunked_cross_entropy_indexed_tn` gather only supervised `flat_indices` before projecting into vocabulary space for MLM, masked reconstruction, or assistant-only SFT.
 - `nn::batch_fused_apply(&[&x1, &x2, ...], |merged| ...)` concatenates multiple streams along batch axis 0, evaluates a shared encoder once for larger GEMMs and fewer kernel launches, and slices every output leaf matching `sum(B_i)` back into per-stream outputs.
 
+### Activation Memory
+
+- `nn::gelu` and `nn::rms_norm` on bf16/f16 inputs, and `nn::fused_geglu_linear`, keep only their inputs (and the norm's per-row scale) for the backward pass and recompute the rest behind `optimization_barrier_after` on the incoming gradient, so no f32 intermediates stay alive between the passes. `nn::geglu(&gate_up, bias)` is `gelu(gate + bias) * up` over a fused `[..., 2H]` gate|up tensor with the same kind of backward. Values and gradients are those of the plain expressions.
+
 ### Quantized Linear & Matmul Helpers
 
 - `nn::quantized_matmul(&x, &w)` and `nn::quantized_linear(&x, &w_out_in)` multiply against weights stored natively in `F8E4M3FN`, `F8E5M2`, `F4E2M1FN`, `BF16`, `F16`, or `F32` (aligning mixed input/weight dtypes automatically), using CUDA/TPU native Tensor Core `matmul_in` with `BF16` accumulation and falling back to `BF16` on CPU/Metal.

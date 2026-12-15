@@ -235,6 +235,9 @@ impl Tensor {
                     (y, x)
                 },
                 move |x, g| {
+                    // Recompute only once the gradient exists: XLA then neither merges this with
+                    // the forward pass (keeping f32 values alive between them) nor runs it early.
+                    let x = x.optimization_barrier_after(&g);
                     let xf = x.to_f32();
                     let gf = g.to_f32();
                     let x2 = &xf * &xf;
