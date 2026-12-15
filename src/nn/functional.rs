@@ -582,6 +582,12 @@ pub fn chunked_cross_entropy_with_softcap(
 /// Memory-efficient chunked next-token cross-entropy with tied `[V, H]` embedding/LM head weight and optional softcapping.
 ///
 /// Aligns mixed `hidden`/`lm_head_w_tn` dtypes cleanly and accumulates logits directly in `F32`.
+///
+/// Under a first-order gradient (inside `value_and_grad`, no softcap, `chunk_tokens` dividing the
+/// token count) the gradients are formed while each chunk's logits are live: three matmuls per
+/// chunk instead of four and one pass over the logits fewer, with the same values and gradients.
+/// An FP8 (E4M3) head then also runs those matmuls in FP8 on CUDA and TPU. Evaluation and
+/// higher-order derivatives take the plain path.
 pub fn chunked_cross_entropy_tn(
     hidden: &Tensor,
     lm_head_w_tn: &Tensor,
@@ -592,6 +598,17 @@ pub fn chunked_cross_entropy_tn(
     let shape = hidden.shape();
     let h = *shape.last().unwrap_or(&1);
     let total_tokens: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+    let no_cap = logit_softcap.is_none_or(|cap| cap <= 0.0);
+    let chunk = if chunk_tokens == 0 || chunk_tokens >= total_tokens {
+        total_tokens
+    } else {
+        chunk_tokens
+    };
+    if no_cap && grad_depth() == 1 && total_tokens % chunk == 0 {
+        let ones = Tensor::ones(&[total_tokens]);
+        return ce_with_forward_grads_tn(hidden, lm_head_w_tn, targets, &ones, chunk)
+            * (1.0 / total_tokens as f64);
+    }
     let h_flat = hidden.reshape(&[total_tokens, h]);
     let t_flat = targets.reshape(&[total_tokens]);
     let loss_chunk = |hc: &Tensor, tc: &Tensor| {
@@ -634,6 +651,238 @@ pub fn chunked_cross_entropy_tn(
         let rem_loss = loss_chunk(&h_rem, &t_rem);
         (main_sum * (chunk_tokens as f64) + rem_loss * (rem as f64)) * (1.0 / total_tokens as f64)
     }
+}
+
+/// Depth of gradient tracing around the current op: 0 outside `value_and_grad`, 1 inside one,
+/// 2 or more for higher-order derivatives.
+fn grad_depth() -> usize {
+    crate::ir::trace::with_active_trace(|tr| tr.grad_depth).unwrap_or(0)
+}
+
+/// Weighted next-token cross-entropy against a `[V, H]` head, summed over tokens:
+/// `sum_i w_i * (logsumexp(logits_i) - logits_i[target_i])`.
+///
+/// `hidden` is `[..., H]`, `targets` the matching integer ids and `weights` the matching per-token
+/// weights (zero drops a token, as for prompt tokens in supervised fine-tuning); divide by your
+/// normaliser (for example `weights.sum()`) for a mean. Logits are computed `chunk_tokens` rows
+/// at a time in f32, so the `[N, V]` logits never exist at once. Gradients are formed as in
+/// [`chunked_cross_entropy_tn`].
+pub fn chunked_cross_entropy_weighted_tn(
+    hidden: &Tensor,
+    lm_head_w_tn: &Tensor,
+    targets: &Tensor,
+    weights: &Tensor,
+    chunk_tokens: usize,
+) -> Tensor {
+    let shape = hidden.shape();
+    let h = *shape.last().unwrap_or(&1);
+    let n: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+    let chunk = if chunk_tokens == 0 || chunk_tokens >= n {
+        n
+    } else {
+        chunk_tokens
+    };
+    if grad_depth() == 1 && n % chunk == 0 {
+        return ce_with_forward_grads_tn(hidden, lm_head_w_tn, targets, weights, chunk);
+    }
+    let h_flat = hidden.reshape(&[n, h]);
+    let t_flat = targets.reshape(&[n]).to_dtype(crate::ir::graph::Dtype::I32);
+    let w_flat = weights.reshape(&[n]).to_f32();
+    let chunk_sum = |hc: &Tensor, tc: &Tensor, wc: &Tensor| {
+        let (a, b) = align_lm_head_inputs(hc, lm_head_w_tn);
+        let logits = crate::tensor::einsum_in("mk,nk->mn", &[&a, &b], crate::ir::graph::Dtype::F32);
+        let m = tc.shape()[0];
+        let lse = logits.logsumexp_axis(1);
+        let picked = logits.gather(1, &tc.reshape(&[m, 1])).squeeze(1);
+        ((lse - picked) * wc).sum()
+    };
+    let c = n / chunk;
+    let main = c * chunk;
+    let hs = h_flat.slice_axis(0, 0, main).reshape(&[c, chunk, h]);
+    let ts = t_flat.slice_axis(0, 0, main).reshape(&[c, chunk]);
+    let ws = w_flat.slice_axis(0, 0, main).reshape(&[c, chunk]);
+    let total = crate::transform::for_loop(c, Tensor::scalar(0.0), |i, acc| {
+        acc + chunk_sum(
+            &hs.dynamic_slice(&i, 1).squeeze(0),
+            &ts.dynamic_slice(&i, 1).squeeze(0),
+            &ws.dynamic_slice(&i, 1).squeeze(0),
+        )
+    });
+    if main == n {
+        total
+    } else {
+        total
+            + chunk_sum(
+                &h_flat.slice_axis(0, main, n),
+                &t_flat.slice_axis(0, main, n),
+                &w_flat.slice_axis(0, main, n),
+            )
+    }
+}
+
+/// [`chunked_cross_entropy_weighted_tn`] with the gradients formed in the forward pass, used under
+/// a first-order gradient (`chunk` divides the token count).
+///
+/// While each chunk's f32 logits are live, the chunk's softmax gradient is formed and multiplied
+/// straight into `dhidden` and an f32 `dhead` accumulator, so the backward pass only scales them
+/// by the incoming cotangent: three matmuls per chunk where autodiff needs four (its backward
+/// recomputes the logits), and one pass over the logits fewer. Hidden states and head go into the
+/// matmuls in the dtype the plain path aligns them to. An FP8 (E4M3) head on CUDA or TPU runs the
+/// three matmuls in FP8 as the FP8 linear layers do: the hidden states are clamp-cast to E4M3 for
+/// the logits (accumulated and kept in f32), and the softmax gradient goes into the two gradient
+/// matmuls as E5M2. Its scale needs no reduction pass: every entry is `w_i * (p - [target])` with
+/// `p` in `[0, 1]`, so `max_i |w_i|` bounds it. An FP8 head's gradient is returned in f32.
+fn ce_with_forward_grads_tn(
+    hidden: &Tensor,
+    lm_head_w_tn: &Tensor,
+    targets: &Tensor,
+    weights: &Tensor,
+    chunk_tokens: usize,
+) -> Tensor {
+    use crate::ir::graph::Dtype;
+    let shape = hidden.shape();
+    let h = *shape.last().unwrap_or(&1);
+    let n: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+    let v = lm_head_w_tn.shape()[0];
+    let chunk = if chunk_tokens == 0 || chunk_tokens >= n {
+        n
+    } else {
+        chunk_tokens
+    };
+    if n % chunk != 0 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "cross-entropy chunk {chunk} must divide {n} tokens"
+        )));
+    }
+    let c = n / chunk;
+    let hidden_dt = hidden.dtype();
+    let head_dt = lm_head_w_tn.dtype();
+    let tg = targets.reshape(&[c, chunk]).to_dtype(Dtype::I32);
+    let wt = weights.reshape(&[c, chunk]).to_f32();
+    let fp8 = head_dt == Dtype::F8E4M3FN
+        && matches!(
+            crate::runtime::backend_name().ok().as_deref(),
+            Some("cuda" | "tpu")
+        );
+    if fp8 {
+        return chunked_cross_entropy_fused_fp8(hidden, lm_head_w_tn, &tg, &wt, n, h, v, c, chunk);
+    }
+    crate::transform::custom_vjp(
+        &(hidden.reshape(&[n, h]), lm_head_w_tn.clone()),
+        move |(hid, head)| {
+            let (hb, wb) = align_lm_head_inputs(&hid, &head);
+            let (hb, wb) = if wb.dtype().is_fp8_or_fp4() {
+                (hid.to_bf16(), head.to_bf16())
+            } else {
+                (hb, wb)
+            };
+            let cd = wb.dtype();
+            let hb = hb.reshape(&[c, chunk, h]);
+            let ids = Tensor::arange(0.0, v as f64, 1.0).to_i32().reshape(&[1, v]);
+            let init = (
+                Tensor::scalar(0.0),
+                Tensor::zeros(&[v, h]),
+                Tensor::zeros(&[c, chunk, h]).to_dtype(cd),
+            );
+            let (loss, dw, dh) = crate::transform::for_loop(c, init, |i, (loss, dw, dh)| {
+                let hc = hb.dynamic_slice(&i, 1).squeeze(0);
+                let tc = tg.dynamic_slice(&i, 1).squeeze(0);
+                let wc = wt.dynamic_slice(&i, 1).squeeze(0);
+                let logits = crate::tensor::einsum_in("mk,nk->mn", &[&hc, &wb], Dtype::F32);
+                let lse = logits.logsumexp_axis(1);
+                let picked = logits.gather(1, &tc.reshape(&[chunk, 1])).squeeze(1);
+                let loss = loss + ((&lse - &picked) * &wc).sum();
+                let p = (&logits - &lse.reshape(&[chunk, 1])).exp();
+                let hit = ids.eq_tensor(&tc.reshape(&[chunk, 1]));
+                let p = Tensor::where_select(&hit, &(&p - 1.0), &p);
+                let dlog = (p * wc.reshape(&[chunk, 1])).to_dtype(cd);
+                let dhc = crate::tensor::einsum_in("mn,nk->mk", &[&dlog, &wb], cd);
+                let dw = dw + crate::tensor::einsum_in("mn,mk->nk", &[&dlog, &hc], Dtype::F32);
+                let dh = dh.dynamic_update_slice_axis(&dhc.reshape(&[1, chunk, h]), 0, &i);
+                (loss, dw, dh)
+            });
+            (loss, (dh.reshape(&[n, h]), dw))
+        },
+        move |(dh, dw), g| {
+            let g = g.to_f32();
+            let dw = dw * &g;
+            (
+                (dh.to_f32() * &g).to_dtype(hidden_dt),
+                if head_dt.is_fp8_or_fp4() {
+                    dw
+                } else {
+                    dw.to_dtype(head_dt)
+                },
+            )
+        },
+    )
+}
+
+/// The FP8 path of [`ce_with_forward_grads_tn`]: `hidden` `[N, H]`, an E4M3 head `[V, H]`,
+/// targets and weights already shaped `[c, chunk]`.
+#[allow(clippy::too_many_arguments)]
+fn chunked_cross_entropy_fused_fp8(
+    hidden: &Tensor,
+    head: &Tensor,
+    tg: &Tensor,
+    wt: &Tensor,
+    n: usize,
+    h: usize,
+    v: usize,
+    c: usize,
+    chunk: usize,
+) -> Tensor {
+    use crate::ir::graph::Dtype;
+    let hidden_dt = hidden.dtype();
+    let x_lim = Dtype::F8E4M3FN.max_finite();
+    let g_max = Dtype::F8E5M2.max_finite();
+    let tg = tg.clone();
+    let wt = wt.clone();
+    crate::transform::custom_vjp(
+        &(hidden.reshape(&[n, h]), head.clone()),
+        move |(hid, head)| {
+            let hq = hid
+                .to_f32()
+                .clamp(-x_lim, x_lim)
+                .cast(Dtype::F8E4M3FN)
+                .reshape(&[c, chunk, h]);
+            let ids = Tensor::arange(0.0, v as f64, 1.0).to_i32().reshape(&[1, v]);
+            let init = (
+                Tensor::scalar(0.0),
+                Tensor::zeros(&[v, h]),
+                Tensor::zeros(&[c, chunk, h]).to_bf16(),
+            );
+            let (loss, dw, dh) = crate::transform::for_loop(c, init, |i, (loss, dw, dh)| {
+                let hc = hq.dynamic_slice(&i, 1).squeeze(0);
+                let tc = tg.dynamic_slice(&i, 1).squeeze(0);
+                let wc = wt.dynamic_slice(&i, 1).squeeze(0);
+                let logits = crate::tensor::einsum_in("mk,nk->mn", &[&hc, &head], Dtype::F32);
+                let lse = logits.logsumexp_axis(1);
+                let picked = logits.gather(1, &tc.reshape(&[chunk, 1])).squeeze(1);
+                let loss = loss + ((&lse - &picked) * &wc).sum();
+                let p = (&logits - &lse.reshape(&[chunk, 1])).exp();
+                let hit = ids.eq_tensor(&tc.reshape(&[chunk, 1]));
+                let p = Tensor::where_select(&hit, &(&p - 1.0), &p);
+                let bound = wc.abs().max().max_scalar(1e-12);
+                let scale = Tensor::scalar(g_max) / &bound;
+                let dlog = (p * (&wc * &scale).reshape(&[chunk, 1]))
+                    .clamp(-g_max, g_max)
+                    .cast(Dtype::F8E5M2);
+                let inv = bound * (1.0 / g_max);
+                let dhc = crate::tensor::einsum_in("mn,nk->mk", &[&dlog, &head], Dtype::BF16)
+                    * inv.to_bf16();
+                let dw =
+                    dw + crate::tensor::einsum_in("mn,mk->nk", &[&dlog, &hc], Dtype::F32) * &inv;
+                let dh = dh.dynamic_update_slice_axis(&dhc.reshape(&[1, chunk, h]), 0, &i);
+                (loss, dw, dh)
+            });
+            (loss, (dh.reshape(&[n, h]), dw))
+        },
+        move |(dh, dw), g| {
+            let g = g.to_f32();
+            ((dh.to_f32() * &g).to_dtype(hidden_dt), dw * &g)
+        },
+    )
 }
 
 /// Sparse / masked chunked cross-entropy with `[V, H]` head: gathers ONLY the supervised
@@ -751,6 +1000,102 @@ mod wave_b_tests {
     use crate::nn::quantized_linear;
     use crate::transform::value_and_grad;
 
+    fn assert_close_rel(a: &Tensor, b: &Tensor, tol: f32, what: &str) {
+        let (av, bv) = (a.to_vec_f32().unwrap(), b.to_vec_f32().unwrap());
+        let err = av
+            .iter()
+            .zip(&bv)
+            .map(|(p, q)| (p - q).abs())
+            .fold(0.0f32, f32::max);
+        let scale = bv.iter().map(|q| q.abs()).fold(0.0f32, f32::max);
+        assert!(
+            err <= tol * scale.max(1e-3),
+            "{what}: {err} (scale {scale})"
+        );
+    }
+
+    #[test]
+    fn chunked_cross_entropy_gradients_formed_in_forward_match_autodiff() {
+        let _ = crate::runtime::use_backend(crate::runtime::Backend::Cpu);
+        crate::rng::manual_seed(11);
+        let (n, h, v) = (8, 4, 16);
+        let targets = Tensor::from_i32(&[3, 9, 0, 14, 15, 1, 7, 7], &[n]);
+        let weights = Tensor::from_f32(&[1.0, 0.0, 1.0, 1.0, 0.5, 1.0, 0.0, 1.0], &[n]);
+        let plain = |x: &Tensor, w: &Tensor, wt: &Tensor| {
+            let (a, b) = align_lm_head_inputs(x, w);
+            let logits = crate::tensor::einsum_in("mk,nk->mn", &[&a, &b], Dtype::F32);
+            let lse = logits.logsumexp_axis(1);
+            let picked = logits.gather(1, &targets.reshape(&[n, 1])).squeeze(1);
+            ((lse - picked) * wt).sum()
+        };
+        let ones = Tensor::ones(&[n]);
+        // bf16 hidden states with an f32 head (matmuls in bf16), and everything in f32.
+        for (hdt, tol) in [(Dtype::BF16, 2e-2f32), (Dtype::F32, 1e-5)] {
+            let inp = (
+                crate::rng::randn(&[n, h]).to_dtype(hdt),
+                crate::rng::randn(&[v, h]),
+            );
+            // Weighted sum: forward-formed gradients under value_and_grad, plain path in eval.
+            let (l1, (gh1, gw1)) = value_and_grad(
+                |(x, w): (Tensor, Tensor)| {
+                    chunked_cross_entropy_weighted_tn(&x, &w, &targets, &weights, 4) * 0.25
+                },
+                &inp,
+            );
+            let (l2, (gh2, gw2)) = value_and_grad(
+                |(x, w): (Tensor, Tensor)| plain(&x, &w, &weights) * 0.25,
+                &inp,
+            );
+            assert_close_rel(&l1, &l2, 1e-4, "weighted CE loss");
+            assert_eq!(gh1.dtype(), hdt);
+            assert_close_rel(&gh1.to_f32(), &gh2.to_f32(), tol, "weighted CE dhidden");
+            assert_close_rel(&gw1, &gw2, tol, "weighted CE dhead");
+            let eval = chunked_cross_entropy_weighted_tn(&inp.0, &inp.1, &targets, &weights, 4);
+            assert_close_rel(&(eval * 0.25), &l2, 1e-4, "weighted CE eval");
+            // Mean cross-entropy: same split between training and evaluation.
+            let (l3, (gh3, gw3)) = value_and_grad(
+                |(x, w): (Tensor, Tensor)| chunked_cross_entropy_tn(&x, &w, &targets, 4, None),
+                &inp,
+            );
+            let (l4, (gh4, gw4)) = value_and_grad(
+                |(x, w): (Tensor, Tensor)| plain(&x, &w, &ones) * (1.0 / n as f64),
+                &inp,
+            );
+            assert_close_rel(&l3, &l4, 1e-4, "mean CE loss");
+            assert_close_rel(&gh3.to_f32(), &gh4.to_f32(), tol, "mean CE dhidden");
+            assert_close_rel(&gw3, &gw4, tol, "mean CE dhead");
+            let eval = chunked_cross_entropy_tn(&inp.0, &inp.1, &targets, 4, None);
+            assert_close_rel(&eval, &l4, 1e-4, "mean CE eval");
+        }
+    }
+
+    #[test]
+    fn chunked_cross_entropy_higher_order_gradients_use_the_plain_path() {
+        let _ = crate::runtime::use_backend(crate::runtime::Backend::Cpu);
+        crate::rng::manual_seed(15);
+        let (n, h, v) = (4, 3, 6);
+        let targets = Tensor::from_i32(&[1, 5, 0, 2], &[n]);
+        let head = crate::rng::randn(&[v, h]);
+        let x = crate::rng::randn(&[n, h]);
+        let dir = crate::rng::randn(&[n, h]);
+        // d/dt of the directional derivative along `dir` (a Hessian-vector product).
+        let hv = |loss: &dyn Fn(&Tensor) -> Tensor| {
+            crate::transform::grad(
+                |x: Tensor| {
+                    let g = crate::transform::grad(|y: Tensor| loss(&y), &x);
+                    (g * &dir).sum()
+                },
+                &x,
+            )
+        };
+        let ce = |y: &Tensor| chunked_cross_entropy_tn(y, &head, &targets, 2, None);
+        let reference = |y: &Tensor| {
+            let logits = crate::tensor::einsum_in("mk,nk->mn", &[y, &head], Dtype::F32);
+            cross_entropy(&logits, &targets)
+        };
+        assert_close_rel(&hv(&ce), &hv(&reference), 1e-4, "CE Hessian-vector product");
+    }
+
     fn max_abs_diff(a: &Tensor, b: &Tensor) -> (f32, f32) {
         let (av, bv) = (a.to_vec_f32().unwrap(), b.to_vec_f32().unwrap());
         let err = av
@@ -790,6 +1135,55 @@ mod wave_b_tests {
     }
 
     #[test]
+    fn chunked_cross_entropy_fused_fp8_matches_bf16_on_rounded_inputs() {
+        let _ = crate::runtime::use_backend(crate::runtime::Backend::Cpu);
+        crate::rng::manual_seed(12);
+        let (n, h, v) = (8, 16, 32);
+        let hid = crate::rng::randn(&[n, h]).to_bf16();
+        let head = (crate::rng::randn(&[v, h]) * 0.5).cast(Dtype::F8E4M3FN);
+        let targets = Tensor::from_i32(&[3, 9, 0, 14, 15, 1, 7, 31], &[n]);
+        let weights = Tensor::from_f32(&[1.0, 0.0, 1.0, 1.0, 0.5, 1.0, 0.0, 1.0], &[n]);
+        let (tg, wt) = (targets.reshape(&[2, 4]), weights.reshape(&[2, 4]));
+        let inp = (hid.clone(), head.clone());
+        let (l1, (gh1, gw1)) = value_and_grad(
+            |(x, w): (Tensor, Tensor)| {
+                chunked_cross_entropy_fused_fp8(&x, &w, &tg, &wt, n, h, v, 2, 4) * 0.25
+            },
+            &inp,
+        );
+        // The bf16 path on the same FP8-rounded operands: only the E5M2 gradient rounding differs.
+        let hid_r = hid.cast(Dtype::F8E4M3FN).to_bf16();
+        let inp_r = (hid_r, head.to_f32());
+        let (l2, (gh2, gw2)) = value_and_grad(
+            |(x, w): (Tensor, Tensor)| {
+                chunked_cross_entropy_weighted_tn(&x, &w, &targets, &weights, 4) * 0.25
+            },
+            &inp_r,
+        );
+        let a = l1.to_vec_f32().unwrap()[0];
+        let b = l2.to_vec_f32().unwrap()[0];
+        assert!(
+            (a - b).abs() < 1e-3 * b.abs().max(1.0),
+            "FP8 CE loss {a} vs {b}"
+        );
+        assert_eq!(gw1.dtype(), Dtype::F32);
+        assert_eq!(gh1.dtype(), Dtype::BF16);
+        for (x, y) in [(gh1, gh2), (gw1, gw2)] {
+            let (xv, yv) = (x.to_vec_f32().unwrap(), y.to_vec_f32().unwrap());
+            let err = xv
+                .iter()
+                .zip(&yv)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0.0f32, f32::max);
+            let scale = yv.iter().map(|q| q.abs()).fold(0.0f32, f32::max);
+            assert!(
+                err <= 0.15 * scale.max(1e-3),
+                "FP8 CE grad mismatch {err} (scale {scale})"
+            );
+        }
+    }
+
+    #[test]
     fn chunked_cross_entropy_indexed_tn_matches_exact_subset_ce_and_mixed_dtypes() {
         let _ = crate::runtime::use_backend(crate::runtime::Backend::Cpu);
         crate::rng::manual_seed(7);
@@ -820,7 +1214,13 @@ mod wave_b_tests {
             .zip(&g2)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_gdiff < 1e-4, "indexed CE grad mismatch: {max_gdiff}");
+        // Under `value_and_grad` the gradient is formed in the forward pass, with its bf16
+        // matmuls in another order than autodiff's, so it matches to bf16 precision.
+        let g_scale = g2.iter().map(|g| g.abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_gdiff < 1e-2 * g_scale.max(1e-3),
+            "indexed CE grad mismatch: {max_gdiff} (scale {g_scale})"
+        );
     }
 
     #[test]
