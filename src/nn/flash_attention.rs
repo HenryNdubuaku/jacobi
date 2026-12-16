@@ -1733,11 +1733,12 @@ mod fmha_tests {
                     &[(8, 16), (64, 8)],
                 );
                 let (dense, windowed) = chunked_pair((b, t, 4, 2, 16), &mask, &layout, Dtype::F32);
+                // f32 rounding only (seen up to 1.1e-4 on CUDA); a wrong mask gives errors of order 1.
                 for (name, err) in ["out", "dq", "dk", "dv"]
                     .iter()
                     .zip(relative_errors(&dense, &windowed))
                 {
-                    assert!(err < 1e-4, "window {window}, band {band}: {name} mismatch {err}");
+                    assert!(err < 1e-3, "window {window}, band {band}: {name} mismatch {err}");
                 }
             }
         }
