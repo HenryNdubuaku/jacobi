@@ -1402,12 +1402,15 @@ mod fmha_tests {
         (docs, chunks)
     }
 
-    /// `[B, 1, T, T]` mask of chunked prefix-LM attention, built token by token.
+    /// `[B, 1, T, T]` mask of chunked prefix-LM attention, built token by token; with
+    /// `window > 0`, [`Documents::windowed`]'s: an output token reads its document's last
+    /// `window` tokens, a prefix token the prefix tokens within `window / 2` either side.
     fn chunked_mask(
         b: usize,
         t: usize,
         docs: &[(usize, usize, usize)],
         chunks: &[Vec<usize>],
+        window: usize,
     ) -> (Tensor, Tensor) {
         let (mut doc, mut pre, mut chunk) =
             (vec![-1i32; b * t], vec![false; b * t], vec![0; b * t]);
@@ -1427,9 +1430,11 @@ mod fmha_tests {
                     let (qi, kj) = (row * t + i, row * t + j);
                     let same = doc[qi] >= 0 && doc[qi] == doc[kj];
                     let seen = if pre[qi] {
-                        pre[kj] && chunk[kj] <= chunk[qi]
+                        pre[kj]
+                            && chunk[kj] <= chunk[qi]
+                            && (window == 0 || i.abs_diff(j) <= window / 2)
                     } else {
-                        j <= i
+                        j <= i && (window == 0 || i - j < window)
                     };
                     allowed[(row * t + i) * t + j] = same && seen;
                 }
@@ -1517,7 +1522,7 @@ mod fmha_tests {
         crate::rng::manual_seed(11);
         let (b, t) = (2, 64);
         let (docs, chunks) = chunked_case();
-        let mask = chunked_mask(b, t, &docs, &chunks);
+        let mask = chunked_mask(b, t, &docs, &chunks, 0);
         for band in [0, 8] {
             let layout = Documents::chunked(
                 b,
@@ -1600,7 +1605,7 @@ mod fmha_tests {
         // some across block boundaries, none across rows.
         let (b, t, h_q, h_kv, d) = (2, 40, 4, 2, 8);
         let chunks = [(0, 8), (8, 5), (13, 2), (30, 7), (40, 8), (51, 3), (70, 6)];
-        let band = BandChunks::new(b * t, 8, &chunks);
+        let band = BandChunks::new(b * t, 8, &chunks, usize::MAX);
         let scale = 1.0 / (d as f64).sqrt();
         let (q, k, v) = (
             crate::rng::randn(&[b, t, h_q, d]),
@@ -1649,7 +1654,7 @@ mod fmha_tests {
             let b = 2;
             let (docs, chunks) = random_chunked_case(b, t, seed);
             let n = docs.len();
-            let mask = chunked_mask(b, t, &docs, &chunks);
+            let mask = chunked_mask(b, t, &docs, &chunks, 0);
             for band in [0, 16] {
                 let layout = Documents::chunked(
                     b,
@@ -1703,6 +1708,110 @@ mod fmha_tests {
             err < 1e-5,
             "unsplit chunked layout differs from bucketed {err}"
         );
+    }
+
+    #[test]
+    fn test_flash_attention_documents_windowed_matches_dense_mask() {
+        // f32: the dense windowed mask (CPU, Metal, f32 on CUDA) against the token-by-token
+        // mask; windows that bind inside documents, whole and split prefixes, both band paths.
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(19);
+        let (b, t) = (2, 64);
+        let (docs, chunks) = chunked_case();
+        for window in [2, 6, 16] {
+            let mask = chunked_mask(b, t, &docs, &chunks, window);
+            for band in [0, 8] {
+                let layout = Documents::windowed(
+                    b,
+                    t,
+                    &docs,
+                    &chunks,
+                    window,
+                    band,
+                    &[(16, 6), (64, 4)],
+                    &[(16, 6), (64, 4)],
+                    &[(8, 16), (64, 8)],
+                );
+                let (dense, windowed) = chunked_pair((b, t, 4, 2, 16), &mask, &layout, Dtype::F32);
+                for (name, err) in ["out", "dq", "dk", "dv"]
+                    .iter()
+                    .zip(relative_errors(&dense, &windowed))
+                {
+                    assert!(err < 1e-4, "window {window}, band {band}: {name} mismatch {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_windowed_bf16_random_layouts() {
+        // On CUDA: cuDNN's ragged calls with their sliding windows, merged by their statistics,
+        // against the f32 dense windowed mask, to bf16 accuracy.
+        let _ = crate::runtime::default_engine();
+        for (seed, t) in [(3u64, 128usize), (5, 256), (7, 1024)] {
+            crate::rng::manual_seed(seed);
+            let b = 2;
+            let (docs, chunks) = random_chunked_case(b, t, seed);
+            let n = docs.len();
+            for window in [4, 32, 256] {
+                let mask = chunked_mask(b, t, &docs, &chunks, window);
+                for band in [0, 16] {
+                    let layout = Documents::windowed(
+                        b,
+                        t,
+                        &docs,
+                        &chunks,
+                        window,
+                        band,
+                        &[(16, n), (t, n)],
+                        &[(16, n), (t, n)],
+                        &[(8, b * t / 2), (64, b * t / 8), (t, n)],
+                    );
+                    let (dense, windowed) =
+                        chunked_pair((b, t, 4, 2, 64), &mask, &layout, Dtype::BF16);
+                    let errors = relative_errors(&dense, &windowed);
+                    eprintln!(
+                        "windowed bf16 on {:?}, seed {seed}, t {t}, window {window}, band {band}: relative errors (out, dq, dk, dv) {errors:?}",
+                        crate::runtime::backend_name()
+                    );
+                    for (name, err) in ["out", "dq", "dk", "dv"].iter().zip(errors) {
+                        assert!(
+                            err < 3e-2,
+                            "seed {seed}, window {window}, band {band}: windowed bf16 {name} mismatch {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_windowed_wide_window_is_chunked() {
+        // A window wider than every document changes nothing: the windowed layout's parts give
+        // the plain chunked attention.
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(23);
+        let (b, t) = (2, 64);
+        let (docs, chunks) = chunked_case();
+        let mask = chunked_mask(b, t, &docs, &chunks, 0);
+        let layout = Documents::windowed(
+            b,
+            t,
+            &docs,
+            &chunks,
+            256,
+            8,
+            &[(16, 6), (64, 4)],
+            &[(16, 6), (64, 4)],
+            &[(8, 16), (64, 8)],
+        );
+        let (dense, windowed) = chunked_pair((b, t, 4, 2, 16), &mask, &layout, Dtype::F32);
+        for (name, err) in ["out", "dq", "dk", "dv"]
+            .iter()
+            .zip(relative_errors(&dense, &windowed))
+        {
+            assert!(err < 1e-4, "wide window: {name} mismatch {err}");
+        }
     }
 
     #[test]
@@ -2206,6 +2315,72 @@ impl Documents {
         document_buckets: &[(usize, usize)],
         chunk_buckets: &[(usize, usize)],
     ) -> Self {
+        Self::chunked_window(
+            batch,
+            seq_len,
+            documents,
+            chunks,
+            band,
+            prefix_buckets,
+            document_buckets,
+            chunk_buckets,
+            0,
+        )
+    }
+
+    /// [`Documents::chunked`] with a sliding window of `window` tokens (local attention): every
+    /// token reads only the keys its document mask allows that are near it. A token after the
+    /// prefix (causal) reads the last `window` tokens of its document, itself included; a prefix
+    /// token (bidirectional) reads the prefix tokens within `window / 2` on each side, and of a
+    /// split prefix only those of its own and earlier chunks. Positions count tokens in the
+    /// document. `window` is at least 2.
+    ///
+    /// On CUDA each part runs cuDNN's ragged attention with its sliding window, so the cost
+    /// follows the window rather than the documents' lengths: one call over the documents
+    /// (output tokens), one causal call over every prefix (each prefix token up to `window / 2`
+    /// before it), and the keys after each prefix token in its chunk, a whole prefix being one
+    /// chunk: dense blocks for chunks of at most `band` tokens, else calls over the reversed
+    /// chunks from `chunk_buckets`, which must therefore also hold every whole prefix longer
+    /// than `band`. The parts are merged by their softmax statistics, so values and gradients
+    /// equal attention under the dense windowed mask, which is what runs elsewhere.
+    #[allow(clippy::too_many_arguments)]
+    pub fn windowed<C: AsRef<[usize]>>(
+        batch: usize,
+        seq_len: usize,
+        documents: &[(usize, usize, usize)],
+        chunks: &[C],
+        window: usize,
+        band: usize,
+        prefix_buckets: &[(usize, usize)],
+        document_buckets: &[(usize, usize)],
+        chunk_buckets: &[(usize, usize)],
+    ) -> Self {
+        assert!(window >= 2, "a sliding window of {window} tokens: want at least 2");
+        Self::chunked_window(
+            batch,
+            seq_len,
+            documents,
+            chunks,
+            band,
+            prefix_buckets,
+            document_buckets,
+            chunk_buckets,
+            window,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chunked_window<C: AsRef<[usize]>>(
+        batch: usize,
+        seq_len: usize,
+        documents: &[(usize, usize, usize)],
+        chunks: &[C],
+        band: usize,
+        prefix_buckets: &[(usize, usize)],
+        document_buckets: &[(usize, usize)],
+        chunk_buckets: &[(usize, usize)],
+        window: usize,
+    ) -> Self {
         assert_eq!(
             chunks.len(),
             documents.len(),
@@ -2221,19 +2396,27 @@ impl Documents {
         let mut reversed: Vec<usize> = (0..total).collect();
         let (mut prefixes, mut causal, mut later) = (Vec::new(), Vec::new(), Vec::new());
         let mut banded = Vec::new();
+        let radius = if window > 0 { window / 2 } else { usize::MAX };
         for (i, (&(start, p, len), lens)) in documents.iter().zip(chunks).enumerate() {
             let lens = lens.as_ref();
             assert!(
                 p <= len,
                 "prefix of {p} tokens is longer than its {len}-token document"
             );
+            // With a window, a whole prefix is one chunk: its tokens take the prefix call's
+            // row (keys before them) merged with the keys after them, as split prefixes do.
+            let one = [p];
+            let lens: &[usize] = if window > 0 && lens.len() <= 1 && p > 0 { &one } else { lens };
             assert!(start + len <= total, "document overruns the batch");
             for (j, pos) in positions[start..start + len].iter_mut().enumerate() {
                 *pos = j as i32;
             }
             document[start..start + len].fill(i as i32);
             mask[start..start + p].fill(1);
-            let split = lens.len() > 1;
+            let split = lens.len() > 1 || (window > 0 && p > 0);
+            if window > 0 && p > 0 {
+                prefixes.push(Span::same_start(start, p, p));
+            }
             if split {
                 assert!(
                     lens.iter().all(|&l| l > 0) && lens.iter().sum::<usize>() == p,
@@ -2270,7 +2453,7 @@ impl Documents {
                     whole[start..start + p].fill(true);
                 }
             }
-            if p < len || split {
+            if p < len || (split && window == 0) {
                 causal.push(Span::same_start(start, len, len));
             }
         }
@@ -2304,10 +2487,12 @@ impl Documents {
                 document: Tensor::from_i32(&document, &[batch, seq_len]),
                 chunk: Tensor::from_i32(&chunk, &[batch, seq_len]),
                 later: layouts(&later_b),
-                band: (band > 0).then(|| BandChunks::new(total, band.next_power_of_two(), &banded)),
+                band: (band > 0)
+                    .then(|| BandChunks::new(total, band.next_power_of_two(), &banded, radius)),
                 prefix_maps: maps(&prefix_b, None),
                 causal_maps: maps(&causal_b, None),
                 later_maps: maps(&later_b, Some(reversed.as_slice())),
+                window,
             }),
         }
     }
@@ -2343,6 +2528,10 @@ pub(crate) struct PrefixChunks {
     pub(crate) prefix_maps: Vec<RaggedMaps>,
     pub(crate) causal_maps: Vec<RaggedMaps>,
     pub(crate) later_maps: Vec<RaggedMaps>,
+    /// The sliding window of [`Documents::windowed`] (0: none). With it every prefix counts as
+    /// split (`streamed`), `Documents::prefix` holds every prefix for a causal windowed call, and
+    /// `Documents::causal` serves only the tokens after the prefixes.
+    pub(crate) window: usize,
 }
 
 /// Where a layout's queries and keys sit, for merging several cuDNN calls by their softmax
@@ -2405,8 +2594,8 @@ pub(crate) struct BandChunks {
 
 impl BandChunks {
     /// The band of `chunks` (`(start, len)`, flat token indices, `len <= block`) in a batch of
-    /// `total` tokens.
-    fn new(total: usize, block: usize, chunks: &[(usize, usize)]) -> Self {
+    /// `total` tokens; each token reads the tokens after it in its chunk up to `radius` away.
+    fn new(total: usize, block: usize, chunks: &[(usize, usize)], radius: usize) -> Self {
         let n = total.div_ceil(block);
         let mut allowed = vec![false; n * block * 2 * block];
         for &(at, len) in chunks {
@@ -2416,7 +2605,7 @@ impl BandChunks {
             );
             for i in at..at + len {
                 let (blk, row) = (i / block, i % block);
-                for j in i + 1..at + len {
+                for j in i + 1..(at + len).min(i.saturating_add(radius).saturating_add(1)) {
                     allowed[(blk * block + row) * 2 * block + j - blk * block] = true;
                 }
             }
@@ -2681,6 +2870,11 @@ struct ChunkedCall {
 }
 
 impl ChunkedCall {
+    /// With a window (`window > 0`, [`Documents::windowed`]) every call is causal with cuDNN's
+    /// sliding window: the documents' call keeps each output token's last `window` keys, the
+    /// prefixes' call each prefix token's keys up to `window / 2` before it, the reversed chunks'
+    /// call those up to `window / 2` after it.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         segments: &PackedSegments,
         maps: &RaggedMaps,
@@ -2688,17 +2882,25 @@ impl ChunkedCall {
         shape: [usize; 6],
         dt: Dtype,
         scale: f64,
+        window: usize,
     ) -> Self {
         let [b, t, h_q, h_kv, d, d_v] = shape;
         let rows = segments.rows();
         let row_len = b * t / rows;
+        let (causal, band) = match (window, part) {
+            (0, _) => (part != Part::Whole, 0),
+            (w, Part::Causal) => (true, w),
+            (w, Part::Whole) => (true, w / 2 + 1),
+            (w, Part::Later) => (true, w / 2),
+        };
         Self {
             call: CudnnRagged::new(
                 segments,
                 [rows, row_len, h_q, h_kv, d, d_v],
                 dt,
-                part != Part::Whole,
+                causal,
                 scale,
+                band,
             ),
             maps: maps.clone(),
             part,
@@ -2812,7 +3014,7 @@ fn chunked_documents_attention(
         (&chunks.later, &chunks.later_maps, Part::Later),
     ] {
         for (segs, m) in layouts.iter().zip(maps) {
-            calls.push(ChunkedCall::new(segs, m, part, shape, dt, scale_val));
+            calls.push(ChunkedCall::new(segs, m, part, shape, dt, scale_val, chunks.window));
         }
     }
     let total = b * t;
@@ -2825,6 +3027,10 @@ fn chunked_documents_attention(
     let streamed = chunks.streamed.reshape(&[total, 1]);
     let whole = chunks.whole.reshape(&[total, 1]);
     let whole4 = chunks.whole.reshape(&[b, t, 1, 1]);
+    // With a window every prefix token is split: its own row is the prefixes' causal call, and
+    // the documents' call serves only the tokens after the prefixes.
+    let windowed = chunks.window > 0;
+    let streamed4 = chunks.streamed.reshape(&[b, t, 1, 1]);
     let calls_b = calls.clone();
     let band = chunks.band.clone();
     let band_b = band.clone();
@@ -2866,17 +3072,18 @@ fn chunked_documents_attention(
                 lse_l = lse_l.maximum(&lse_b);
             }
             // Split prefixes: the causal row (finite: it holds the query's own key) merged with
-            // the later keys of the chunk.
+            // the later keys of the chunk; with a window, the prefixes' causal row.
+            let (o_own, lse_own) = if windowed { (&o_w, &lse_w) } else { (&o_c, &lse_c) };
             let top = Tensor::where_select(
                 &streamed,
-                &lse_c.maximum(&lse_l),
+                &lse_own.maximum(&lse_l),
                 &Tensor::zeros(&[total, h_q]),
             );
-            let w_c = (&lse_c - &top).exp();
+            let w_c = (lse_own - &top).exp();
             let w_l = (&lse_l - &top).exp();
             let sum = &w_c + &w_l;
             let lse_s = &top + &sum.log();
-            let o_s = (&o_c * &w_c.unsqueeze(2) + &o_l * &w_l.unsqueeze(2)) / sum.unsqueeze(2);
+            let o_s = (o_own * &w_c.unsqueeze(2) + &o_l * &w_l.unsqueeze(2)) / sum.unsqueeze(2);
             let o = Tensor::where_select(
                 &streamed.unsqueeze(2),
                 &o_s,
@@ -2888,19 +3095,24 @@ fn chunked_documents_attention(
                 &Tensor::where_select(&whole, &lse_w, &lse_c),
             );
             let o = o.reshape(&[b, t, h_q, d_v]).cast(dt);
-            (o.clone(), (qi, ki, vi, o, lse))
+            // the documents' call's own statistics at the prefix tokens, which take none of its
+            // gradient (a bounded softmax there whatever the merged statistics are)
+            let lse_doc = windowed.then(|| Tensor::where_select(&streamed, &lse_c, &lse));
+            (o.clone(), (qi, ki, vi, o, lse, lse_doc))
         },
-        move |(qi, ki, vi, o, lse), dout| {
+        move |(qi, ki, vi, o, lse, lse_doc), dout| {
             let dout = dout.cast(dt);
             let zero = Tensor::zeros_like(&dout);
-            let d_causal = Tensor::where_select(&whole4, &zero, &dout);
-            let d_whole = Tensor::where_select(&whole4, &dout, &zero);
+            let own4 = if windowed { &streamed4 } else { &whole4 };
+            let d_causal = Tensor::where_select(own4, &zero, &dout);
+            let d_whole = Tensor::where_select(own4, &dout, &zero);
+            let lse_causal = lse_doc.as_ref().unwrap_or(&lse);
             let rev = |x: &Tensor| reverse_b(x);
             let (qr, kr, vr, or, dr) = (rev(&qi), rev(&ki), rev(&vi), rev(&o), rev(&dout));
             let mut grads = [None, None];
             for c in &calls_b {
                 let g = match c.part {
-                    Part::Causal => c.backward(&qi, &ki, &vi, &o, &lse, &d_causal),
+                    Part::Causal => c.backward(&qi, &ki, &vi, &o, lse_causal, &d_causal),
                     Part::Whole => c.backward(&qi, &ki, &vi, &o, &lse, &d_whole),
                     Part::Later => c.backward(&qr, &kr, &vr, &or, &lse, &dr),
                 };
@@ -2956,10 +3168,15 @@ fn chunked_dense_attention(
     let same = at_q(doc)
         .eq_tensor(&at_k(doc))
         .logical_and(&at_q(&doc.ge_scalar(0.0)));
-    let in_prefix = at_q(pre)
+    let mut in_prefix = at_q(pre)
         .logical_and(&at_k(pre))
         .logical_and(&at_k(&chunks.chunk).le(&at_q(&chunks.chunk)));
-    let after_prefix = at_q(&pre.logical_not()).logical_and(&kp.le(&qp));
+    let mut after_prefix = at_q(&pre.logical_not()).logical_and(&kp.le(&qp));
+    if chunks.window > 0 {
+        let w = chunks.window as f64;
+        in_prefix = in_prefix.logical_and(&(&qp - &kp).abs().le_scalar((chunks.window / 2) as f64));
+        after_prefix = after_prefix.logical_and(&(&qp - &kp).lt_scalar(w));
+    }
     let allowed = same.logical_and(&in_prefix.logical_or(&after_prefix));
     let out = flash_attention_masked(
         &q.permute(&[0, 2, 1, 3]),
@@ -2985,6 +3202,7 @@ fn packed_backend_config(
     causal: bool,
     max_seg: usize,
     bwd: bool,
+    window: usize,
 ) -> String {
     let mask = if causal { "PADDING_CAUSAL" } else { "PADDING" };
     let dims = if bwd {
@@ -2993,7 +3211,7 @@ fn packed_backend_config(
         "\"bmm1_dot_dimension_numbers\": {\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"3\"], \"lhs_batch_dimensions\": [\"0\", \"2\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}, \"bmm2_dot_dimension_numbers\": {\"lhs_contracting_dimensions\": [\"3\"], \"rhs_contracting_dimensions\": [\"1\"], \"lhs_batch_dimensions\": [\"0\", \"1\"], \"rhs_batch_dimensions\": [\"0\", \"2\"]}"
     };
     format!(
-        "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{\"algorithm\": {{\"algo_id\": \"0\", \"math_type\": \"TENSOR_OP_MATH\", \"tuning_knobs\": {{\"17\": \"1\", \"24\": \"0\"}}, \"is_cudnn_frontend\": true, \"workspace_size\": \"0\"}}, \"fmha_scale\": {scale:?}, \"intermediate_tensor_shape\": {{\"element_type\": \"BF16\", \"dimensions\": [\"{b}\", \"{n}\", \"{t}\", \"{s}\"], \"tuple_shapes\": [], \"layout\": {{\"dim_level_types\": [], \"dim_unique\": [], \"dim_ordered\": [], \"minor_to_major\": [\"3\", \"2\", \"1\", \"0\"], \"tiles\": [], \"element_size_in_bits\": \"0\", \"memory_space\": \"0\", \"index_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"pointer_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"dynamic_shape_metadata_prefix_bytes\": \"0\"}}, \"is_dynamic_dimension\": [false, false, false, false]}}, \"is_flash_attention\": true, \"mask_type\": \"{mask}\", {dims}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": 0, \"max_seg_per_batch\": {max_seg}, \"is_paged_attention\": false}}}}"
+        "{{\"operation_queue_id\": \"0\", \"cudnn_fmha_backend_config\": {{\"algorithm\": {{\"algo_id\": \"0\", \"math_type\": \"TENSOR_OP_MATH\", \"tuning_knobs\": {{\"17\": \"1\", \"24\": \"0\"}}, \"is_cudnn_frontend\": true, \"workspace_size\": \"0\"}}, \"fmha_scale\": {scale:?}, \"intermediate_tensor_shape\": {{\"element_type\": \"BF16\", \"dimensions\": [\"{b}\", \"{n}\", \"{t}\", \"{s}\"], \"tuple_shapes\": [], \"layout\": {{\"dim_level_types\": [], \"dim_unique\": [], \"dim_ordered\": [], \"minor_to_major\": [\"3\", \"2\", \"1\", \"0\"], \"tiles\": [], \"element_size_in_bits\": \"0\", \"memory_space\": \"0\", \"index_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"pointer_primitive_type\": \"PRIMITIVE_TYPE_INVALID\", \"dynamic_shape_metadata_prefix_bytes\": \"0\"}}, \"is_dynamic_dimension\": [false, false, false, false]}}, \"is_flash_attention\": true, \"mask_type\": \"{mask}\", {dims}, \"dropout_rate\": 0.0, \"seed\": 42, \"sliding_window_length\": {window}, \"max_seg_per_batch\": {max_seg}, \"is_paged_attention\": false}}}}"
     )
 }
 
@@ -3085,7 +3303,7 @@ pub(crate) fn flash_attention_packed(
         return out.reshape(&[b, t, h_q, d_v]);
     }
     let kv_cov = segments.covered(b, s, false);
-    let call = CudnnRagged::new(segments, [b, t, h_q, h_kv, d, d_v], dt, causal, scale_val);
+    let call = CudnnRagged::new(segments, [b, t, h_q, h_kv, d, d_v], dt, causal, scale_val, 0);
     let call_b = call.clone();
     let (q_cov_b, kv_cov_b) = (q_cov.clone(), kv_cov.clone());
 
@@ -3135,13 +3353,16 @@ struct CudnnRagged {
 }
 
 impl CudnnRagged {
-    /// `shape` is `[B, T, H_q, H_kv, D, D_v]` with `B` the layout's rows (`D == D_v`).
+    /// `shape` is `[B, T, H_q, H_kv, D, D_v]` with `B` the layout's rows (`D == D_v`). With
+    /// `causal` and `window > 0`, cuDNN's sliding window: a query at segment position `i` reads
+    /// the keys at `i - window + 1 ..= i` (0: no window).
     fn new(
         segments: &PackedSegments,
         shape: [usize; 6],
         dt: Dtype,
         causal: bool,
         scale: f64,
+        window: usize,
     ) -> Self {
         let [b, t, h_q, h_kv, d, _] = shape;
         let m = segments.max_segments();
@@ -3154,8 +3375,8 @@ impl CudnnRagged {
             kv_off: elem(&segments.kv_offsets, h_kv * d),
             q_len: segments.q_seqlen.clone(),
             kv_len: segments.kv_seqlen.clone(),
-            fwd_cfg: packed_backend_config(b, h_q, t, t, scale, causal, m, false),
-            bwd_cfg: packed_backend_config(b, h_q, t, t, scale, causal, m, true),
+            fwd_cfg: packed_backend_config(b, h_q, t, t, scale, causal, m, false, window),
+            bwd_cfg: packed_backend_config(b, h_q, t, t, scale, causal, m, true, window),
         }
     }
 
