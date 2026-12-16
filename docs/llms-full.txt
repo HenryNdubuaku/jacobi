@@ -21,7 +21,7 @@ Key rules to avoid PyTorch, Burn, or Candle hallucinations:
 2. Never write `loss.backward()` or `opt.zero_grad()`. Use `let (loss, grads) = value_and_grad(|p| p.loss(&x, &y), &model); opt.step(&mut model, &grads);`.
 3. `jit` takes a single argument implementing `Module` (group multiple items into a tuple `(model, opt)`) and executes via `.call(...)` or `.call_async(...)?.wait()?`.
 4. Tensor operations never panic mid-expression. Errors propagate lazily and surface as `Result` on `.item()?`, `.to_vec_f32()?`, `.to_host()?`, `.check()?`, or `jit.call(...)?`.
-5. Slicing uses `t.slice_axis(axis, start, end)` (never `.slice(...)`), `t.index(-1)`, `t.dynamic_slice(&start, size)`, `t.dynamic_update_slice_axis(&upd, axis, &start)`, `t.take(&ids)`, `t.take_axis(&ids, axis)`, `t.gather(axis, &idx)`, and `t.scatter_add(axis, &idx, &upd)`. Direct-to-device uploads use `Tensor::from_host_on`, `Tensor::from_*_on(..., dev)`, and `Module::to_device(dev)`.
+5. Slicing uses `t.slice_axis(axis, start, end)` (never `.slice(...)`), `t.index(-1)`, `t.dynamic_slice(&start, size)`, `t.dynamic_update_slice_axis(&upd, axis, &start)`, `t.take(&ids)`, `t.take_axis(&ids, axis)`, `t.gather(axis, &idx)`, and `t.scatter_add(axis, &idx, &upd)`. Direct-to-device uploads use `Tensor::from_host_on`, `Tensor::from_*_on(..., dev)`, `on_device(dev, || ...)` (constructors that name no device, and helpers built on them such as `nn::Documents`, upload to `dev` inside it), and `Module::to_device(dev)`.
 6. Convolutions (`Conv1d`, `Conv2d`, `Conv3d`) use channels-last layout (`[B, L, C]`, `[B, H, W, C]`, `[B, D, H, W, C]`).
 7. RNG is implicit on device (`manual_seed(42)`, `Tensor::randn`, `Tensor::randperm`, `nn::dropout`, `logits.sample()`).
 

@@ -129,6 +129,42 @@ impl EngineConfig {
 
 thread_local! {
     static DEFAULT_ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    static UPLOAD_DEVICE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The device that host constructors which name none (`Tensor::from_f32`, `from_i32`,
+/// `from_bool`, `scalar`, `from_bf16`, `from_raw_bytes`, ...) upload to on this thread: device 0,
+/// or the device of the innermost [`on_device`].
+pub fn upload_device() -> usize {
+    UPLOAD_DEVICE.with(|d| d.get())
+}
+
+/// Runs `f` with this thread's host constructors that name no device (`Tensor::from_f32`,
+/// `from_i32`, `from_bool`, `scalar`, ...) uploading to device `device_idx` instead of device 0,
+/// and returns its result; the previous device is restored when `f` returns or panics.
+///
+/// A structure built from host data for one device, such as an attention layout
+/// ([`crate::nn::Documents`]) or a mask, then lands on that device directly. Built on device 0
+/// and copied over (`to_device`), it costs a second transfer, and with several devices in one
+/// process the copy is ordered behind the work already queued on device 0, so the caller can wait
+/// for a whole running step before it returns.
+///
+/// Eager operations run on device 0, so tensors made on another device are inputs to compiled
+/// calls placed there ([`crate::ShardMapFn::call_sharded`], `pmap`) or are read back to the host.
+///
+/// ```no_run
+/// let ids = jacobi::on_device(1, || jacobi::Tensor::from_i32(&[1, 2, 3], &[3]));
+/// assert_eq!(ids.device_index().unwrap(), 1);
+/// ```
+pub fn on_device<R>(device_idx: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UPLOAD_DEVICE.with(|d| d.set(self.0));
+        }
+    }
+    let _restore = Restore(UPLOAD_DEVICE.with(|d| d.replace(device_idx)));
+    f()
 }
 
 pub fn default_engine() -> Result<Engine> {

@@ -12,7 +12,7 @@ Jacobi scales from a single workstation to multi-node GPU and TPU clusters direc
 
 ## Device Discovery and Local Simulation
 
-Query local and cluster-wide PJRT devices with `devices()`, `num_devices()`, `num_global_devices()`, `num_processes()`, and `process_index()`. Upload directly to a specific device with `Tensor::from_host_on`, `Tensor::from_f32_on` (and typed `from_*_on` variants), or move existing tensors and modules with `Tensor::to_device(idx)`, `Module::to_device(idx)`, and `Tensor::device_index()`.
+Query local and cluster-wide PJRT devices with `devices()`, `num_devices()`, `num_global_devices()`, `num_processes()`, and `process_index()`. Upload directly to a specific device with `Tensor::from_host_on`, `Tensor::from_f32_on` (and typed `from_*_on` variants), or move existing tensors and modules with `Tensor::to_device(idx)`, `Module::to_device(idx)`, and `Tensor::device_index()`. Code that builds tensors from host data with constructors that name no device (`Tensor::from_i32`, `Tensor::scalar`, `nn::Documents::new`, ...) can run inside `on_device(idx, || ...)` to build them on device `idx`: built on device 0 and moved with `to_device`, each costs a copy from device 0 that waits behind the work queued there.
 
 ```rust
 use jacobi::prelude::*;

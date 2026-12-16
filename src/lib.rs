@@ -73,8 +73,8 @@ pub use runtime::{
     Backend, DataLoader, Dataset, DeviceInfo, Engine, EngineConfig, HostData, HostTensor,
     MemoryStats, Prefetcher, StageFactory, StageStream, all_memory_stats, backend_name,
     default_engine, deterministic, devices, init_distributed, installed_accelerator, memory_stats,
-    memory_stats_on, num_devices, num_global_devices, num_processes, process_index,
-    set_deterministic, set_engine, use_backend,
+    memory_stats_on, num_devices, num_global_devices, num_processes, on_device, process_index,
+    set_deterministic, set_engine, upload_device, use_backend,
 };
 pub use tensor::{Tensor, einsum, einsum_in};
 pub use transform::{
@@ -130,8 +130,8 @@ pub mod prelude {
     pub use crate::runtime::{
         Backend, DataLoader, Dataset, DeviceInfo, HostTensor, MemoryStats, Prefetcher,
         StageFactory, StageStream, all_memory_stats, backend_name, devices, init_distributed,
-        memory_stats, memory_stats_on, num_devices, num_global_devices, num_processes,
-        process_index, set_deterministic, use_backend,
+        memory_stats, memory_stats_on, num_devices, num_global_devices, num_processes, on_device,
+        process_index, set_deterministic, upload_device, use_backend,
     };
     pub use crate::tensor::{Tensor, einsum, einsum_in};
     pub use crate::transform::{

@@ -50,7 +50,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 ### Constructors
 - `Tensor::from_f32(data: &[f32], shape: &[usize]) -> Tensor`, `Tensor::from_f64(data: &[f64], shape: &[usize])`, `Tensor::from_f16(bits: &[u16], shape: &[usize]) -> Result<Tensor>`, `Tensor::from_bf16(bits: &[u16], shape: &[usize]) -> Result<Tensor>`
 - `Tensor::from_i8`, `Tensor::from_i16`, `Tensor::from_u8`, `Tensor::from_i32`, `Tensor::from_i64`, `Tensor::from_bool`
-- Direct-to-device uploads: `Tensor::from_host_on(&host, dev)`, `Tensor::from_raw_bytes_on(bytes, shape, dtype, dev)`, `Tensor::from_{f32,f64,f16,bf16,i8,i16,i32,i64,u8,u32,bool}_on(..., dev) -> Result<Tensor>`
+- Direct-to-device uploads: `Tensor::from_host_on(&host, dev)`, `Tensor::from_raw_bytes_on(bytes, shape, dtype, dev)`, `Tensor::from_{f32,f64,f16,bf16,i8,i16,i32,i64,u8,u32,bool}_on(..., dev) -> Result<Tensor>`; `on_device(dev, || ...)` makes the constructors that name no device (and code that calls them, such as `nn::Documents`) upload to `dev`, `upload_device()` reads it
 - `Tensor::from_host(host: &HostTensor)`, `Tensor::from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Tensor>`
 - `Tensor::from_host_owned_on(host: HostTensor, dev) -> Result<Tensor>`: no host copy and no wait (the engine keeps `host` until its transfer is done)
 - `Tensor::spec(shape: &[usize], dtype: Dtype)` (zero-allocation AOT placeholder)

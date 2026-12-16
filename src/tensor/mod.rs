@@ -265,7 +265,8 @@ impl Tensor {
         }
     }
 
-    /// Uploads a [`HostTensor`] to the default engine (or embeds it as a constant while tracing).
+    /// Uploads a [`HostTensor`] to the default engine, on device 0 or the device of
+    /// [`crate::runtime::on_device`] (or embeds it as a constant while tracing).
     pub fn from_host(host: &HostTensor) -> Self {
         if is_tracing() {
             let vals = host.to_vec_f64();
@@ -283,7 +284,7 @@ impl Tensor {
             Ok(e) => e,
             Err(e) => return Self::from_error(e),
         };
-        match engine.upload(host) {
+        match engine.upload_on_device(host, crate::runtime::upload_device()) {
             Ok(buf) => Self::from_device_buffer(engine, buf, host.shape().to_vec(), host.dtype()),
             Err(e) => Self::from_error(e),
         }
@@ -311,9 +312,10 @@ impl Tensor {
         Ok(Self::from_device_buffer(engine, buf, shape, dtype))
     }
 
-    /// Uploads raw little-endian `bytes` with explicit `shape` and `dtype` to the default engine.
+    /// Uploads raw little-endian `bytes` with explicit `shape` and `dtype` to the default engine
+    /// (device 0, or the device of [`crate::runtime::on_device`]).
     pub fn from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Self> {
-        Self::from_raw_bytes_on(bytes, shape, dtype, 0)
+        Self::from_raw_bytes_on(bytes, shape, dtype, crate::runtime::upload_device())
     }
 
     /// Uploads raw little-endian `bytes` with explicit `shape` and `dtype` directly to `device_idx`.
@@ -375,7 +377,7 @@ impl Tensor {
             })
             .unwrap();
         }
-        match Self::from_typed_slice_on(data, shape, dtype, 0) {
+        match Self::from_typed_slice_on(data, shape, dtype, crate::runtime::upload_device()) {
             Ok(t) => t,
             Err(e) => Self::from_error(e),
         }
@@ -401,9 +403,10 @@ impl Tensor {
         Self::from_typed_slice_on(data, shape, Dtype::F64, device_idx)
     }
 
-    /// Creates an `F16` tensor from raw IEEE-754 half-precision bit patterns (`u16`).
+    /// Creates an `F16` tensor from raw IEEE-754 half-precision bit patterns (`u16`), on device 0
+    /// or the device of [`crate::runtime::on_device`].
     pub fn from_f16(bits: &[u16], shape: &[usize]) -> Result<Self> {
-        Self::from_f16_on(bits, shape, 0)
+        Self::from_f16_on(bits, shape, crate::runtime::upload_device())
     }
 
     /// Creates an `F16` tensor directly on `device_idx` from raw `u16` bit patterns.
@@ -428,9 +431,10 @@ impl Tensor {
         }
     }
 
-    /// Creates a `BF16` tensor from raw bfloat16 bit patterns (`u16`).
+    /// Creates a `BF16` tensor from raw bfloat16 bit patterns (`u16`), on device 0 or the device
+    /// of [`crate::runtime::on_device`].
     pub fn from_bf16(bits: &[u16], shape: &[usize]) -> Result<Self> {
-        Self::from_bf16_on(bits, shape, 0)
+        Self::from_bf16_on(bits, shape, crate::runtime::upload_device())
     }
 
     /// Creates a `BF16` tensor directly on `device_idx` from raw `u16` bit patterns.

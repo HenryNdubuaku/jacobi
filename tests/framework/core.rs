@@ -1280,6 +1280,44 @@ fn direct_device_upload_half_and_module_to_device() -> Result<()> {
 }
 
 #[test]
+fn host_constructors_upload_to_the_device_of_on_device() -> Result<()> {
+    init_cpu();
+    assert_eq!(jacobi::upload_device(), 0);
+    let nested = jacobi::on_device(3, || {
+        let inner = jacobi::on_device(5, jacobi::upload_device);
+        (jacobi::upload_device(), inner)
+    });
+    assert_eq!(nested, (3, 5));
+    assert_eq!(jacobi::upload_device(), 0);
+    let panicked = std::panic::catch_unwind(|| {
+        jacobi::on_device(2, || -> usize {
+            std::panic::resume_unwind(Box::new("inside"))
+        })
+    });
+    assert!(panicked.is_err());
+    assert_eq!(jacobi::upload_device(), 0, "restored after a panic");
+
+    let last = num_devices()? - 1;
+    let (ids, mask, x, host) = jacobi::on_device(last, || {
+        (
+            Tensor::from_i32(&[1, 2, 3], &[3]),
+            Tensor::from_bool(&[true, false], &[2]),
+            Tensor::scalar(2.5),
+            Tensor::from_host(&HostTensor::from_f32(vec![4.0, 5.0], vec![2]).unwrap()),
+        )
+    });
+    for t in [&ids, &mask, &x, &host] {
+        assert_eq!(t.device_index()?, last);
+    }
+    assert_eq!(ids.to_vec_i32()?, vec![1, 2, 3]);
+    assert_eq!(mask.to_vec_f64()?, vec![1.0, 0.0]);
+    assert_close(&x.to_vec_f32()?, &[2.5], 1e-6);
+    assert_close(&host.to_vec_f32()?, &[4.0, 5.0], 1e-6);
+    assert_eq!(Tensor::from_i32(&[7], &[1]).device_index()?, 0);
+    Ok(())
+}
+
+#[test]
 fn take_axis_and_argsort_stable() -> Result<()> {
     init_cpu();
     let x = Tensor::arange(0.0, 24.0, 1.0).reshape(&[2, 3, 4]);
