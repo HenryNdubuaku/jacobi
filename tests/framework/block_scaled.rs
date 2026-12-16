@@ -463,6 +463,41 @@ fn fp8_matmul_scales_into_the_e4m3_range_and_passes_gradients() -> Result<()> {
 }
 
 #[test]
+fn fp8_backward_scale_of_a_split_output_is_the_whole_gradients() -> Result<()> {
+    // With native FP8 (CUDA, TPU) the output gradient of a bf16 FP8 matmul is cast to E5M2 with
+    // one scale from its absolute maximum. When the output is split, that maximum is taken part
+    // by part; reshaping the output and back hides the split, so the maximum is taken over the
+    // whole gradient. Both must give the same gradients, bit for bit. Elsewhere no gradient is
+    // scaled and both run the same.
+    let x = activations(&[256, 96], 41, 1.0).to_bf16();
+    let w = activations(&[96, 320], 42, 0.02);
+    let loss = |hide: bool| {
+        move |(x, w): (Tensor, Tensor)| {
+            let y = fp8_matmul(&x, &w);
+            let y = if hide {
+                y.reshape(&[256 * 320]).reshape(&[256, 320])
+            } else {
+                y
+            };
+            let (a, b, c) = (
+                y.slice_axis(1, 0, 64).to_f32(),
+                y.slice_axis(1, 64, 192).to_f32(),
+                y.slice_axis(1, 192, 320).to_f32(),
+            );
+            (&a * &a * 9.0).sum() + b.sum() * 0.25 + (c * 0.5).exp().sum()
+        }
+    };
+    let (_, (dx, dw)) = value_and_grad(loss(false), &(x.clone(), w.clone()));
+    let (_, (dx_whole, dw_whole)) = value_and_grad(loss(true), &(x, w));
+    let bits = |t: &Tensor| -> Result<Vec<u32>> {
+        Ok(t.to_vec_f32()?.iter().map(|v| v.to_bits()).collect())
+    };
+    assert_eq!(bits(&dx)?, bits(&dx_whole)?, "dx");
+    assert_eq!(bits(&dw)?, bits(&dw_whole)?, "dw");
+    Ok(())
+}
+
+#[test]
 fn fp4_matmul_is_nvfp4_on_any_shape() -> Result<()> {
     init_cpu();
     // Token count, K and N off the 16-element blocks: zero padding changes no product.

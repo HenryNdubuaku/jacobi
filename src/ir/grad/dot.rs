@@ -54,14 +54,105 @@ impl Graph {
         )
     }
 
-    pub(super) fn quantize_fp8_dynamic(&mut self, g: &Val) -> Result<(Val, Val)> {
-        let g_abs = self.unary("abs", g);
-        let all_axes: Vec<usize> = (0..g.shape.len()).collect();
-        let amax_raw = if all_axes.is_empty() {
-            g_abs
-        } else {
-            self.reduce("maximum", 0.0, &g_abs, &all_axes)
+    /// `max |v|` over all of `v` (a scalar of `v`'s dtype). When `v` is an elementwise function
+    /// of a concatenation, such as the cotangent of a matmul whose output was split into parts
+    /// (through casts and scalings), this is the largest of the parts' own maxima: the same
+    /// value, but each reduction reads one part alone, contiguously, where the computation that
+    /// writes it can fuse it.
+    pub(super) fn abs_max(&mut self, v: &Val) -> Result<Val> {
+        if let Some(parts) = self.split_over_concat(v, 6)? {
+            let mut best: Option<Val> = None;
+            for part in &parts {
+                let m = self.abs_max(part)?;
+                best = Some(match best {
+                    None => m,
+                    Some(b) => self.ewise("maximum", b, m)?,
+                });
+            }
+            if let Some(best) = best {
+                return Ok(best);
+            }
+        }
+        let v_abs = self.unary("abs", v);
+        let axes: Vec<usize> = (0..v.shape.len()).collect();
+        Ok(self.reduce("maximum", 0.0, &v_abs, &axes))
+    }
+
+    /// `v` computed part by part, when `v` is a `Concat` or reaches one through at most `depth`
+    /// elementwise ops (casts, unary ops, binary ops whose other operand is a scalar): each part
+    /// passed through the same ops, so the parts hold exactly `v`'s elements. `None` otherwise.
+    fn split_over_concat(&mut self, v: &Val, depth: usize) -> Result<Option<Vec<Val>>> {
+        let node = self.nodes[v.id].clone();
+        let val_of = |g: &Self, id: usize| Val {
+            id,
+            shape: g.nodes[id].shape.clone(),
+            dtype: g.nodes[id].dtype,
         };
+        if let OpKind::Concat(_) = node.kind {
+            if node.inputs.len() < 2 {
+                return Ok(None);
+            }
+            return Ok(Some(node.inputs.iter().map(|&p| val_of(self, p)).collect()));
+        }
+        if depth == 0 {
+            return Ok(None);
+        }
+        // The scalar behind an operand that is one broadcast everywhere.
+        let scalar_of = |g: &Self, id: usize| -> Option<Val> {
+            let n = &g.nodes[id];
+            match n.kind {
+                OpKind::Constant(_) if n.shape.is_empty() => Some(val_of(g, id)),
+                OpKind::Broadcast(_) if g.nodes[n.inputs[0]].shape.is_empty() => {
+                    Some(val_of(g, n.inputs[0]))
+                }
+                _ => None,
+            }
+        };
+        match &node.kind {
+            OpKind::Convert => {
+                let inner = val_of(self, node.inputs[0]);
+                let Some(parts) = self.split_over_concat(&inner, depth - 1)? else {
+                    return Ok(None);
+                };
+                Ok(Some(
+                    parts.iter().map(|p| self.convert(p, v.dtype)).collect(),
+                ))
+            }
+            OpKind::Unary(name) => {
+                let inner = val_of(self, node.inputs[0]);
+                let Some(parts) = self.split_over_concat(&inner, depth - 1)? else {
+                    return Ok(None);
+                };
+                Ok(Some(parts.iter().map(|p| self.unary(name, p)).collect()))
+            }
+            OpKind::Ewise(name) if node.inputs.len() == 2 => {
+                let (a, b) = (node.inputs[0], node.inputs[1]);
+                let (inner, scalar, scalar_first) = if let Some(s) = scalar_of(self, b) {
+                    (val_of(self, a), s, false)
+                } else if let Some(s) = scalar_of(self, a) {
+                    (val_of(self, b), s, true)
+                } else {
+                    return Ok(None);
+                };
+                let Some(parts) = self.split_over_concat(&inner, depth - 1)? else {
+                    return Ok(None);
+                };
+                let mut out = Vec::with_capacity(parts.len());
+                for p in parts {
+                    out.push(if scalar_first {
+                        self.ewise(name, scalar.clone(), p)?
+                    } else {
+                        self.ewise(name, p, scalar.clone())?
+                    });
+                }
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn quantize_fp8_dynamic(&mut self, g: &Val) -> Result<(Val, Val)> {
+        let amax_raw = self.abs_max(g)?;
         let amax = if amax_raw.dtype == Dtype::F32 {
             amax_raw
         } else {
