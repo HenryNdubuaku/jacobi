@@ -2169,7 +2169,7 @@ impl Documents {
         Self {
             prefix: layouts(&prefixes, prefix_buckets),
             causal: layouts(&causal, document_buckets),
-            is_prefix: Tensor::from_i32(&mask, &[batch, seq_len]).gt_scalar(0.0),
+            is_prefix: Tensor::from_bool(&prefix_flags(&mask), &[batch, seq_len]),
             positions: Tensor::from_i32(&positions, &[batch, seq_len]),
             chunks: None,
         }
@@ -2295,7 +2295,7 @@ impl Documents {
         Self {
             prefix: layouts(&prefix_b),
             causal: layouts(&causal_b),
-            is_prefix: Tensor::from_i32(&mask, &[batch, seq_len]).gt_scalar(0.0),
+            is_prefix: bools(&prefix_flags(&mask)),
             positions: Tensor::from_i32(&positions, &[batch, seq_len]),
             chunks: Some(PrefixChunks {
                 streamed: bools(&streamed),
@@ -2641,6 +2641,12 @@ pub fn flash_attention_documents(
     let s = q.shape();
     let at_prefix = documents.is_prefix.reshape(&[s[0], s[1], 1, 1]);
     Tensor::where_select(&at_prefix, &prefix, &causal)
+}
+
+/// `[B * T]` prefix flags from the per-token prefix mask built on the host (`> 0`: prefix), so a
+/// layout's tensors are all uploaded as built, with no device op to run before a step can read them.
+fn prefix_flags(mask: &[i32]) -> Vec<bool> {
+    mask.iter().map(|&m| m > 0).collect()
 }
 
 /// Whether cuDNN's ragged flash attention runs for these operands (see
