@@ -1640,6 +1640,55 @@ mod fmha_tests {
     }
 
     #[test]
+    fn test_band_chunks_in_room_match_every_block() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(23);
+        // Rows of 40 tokens in blocks of 8: chunks in blocks 0, 1 (from 8 and across into 2),
+        // 3 and 4 (across), 6, 8; blocks 5, 7 and 9 hold none.
+        let (b, t, h_q, h_kv, d) = (2, 40, 4, 2, 8);
+        let chunks = [(1, 6), (8, 5), (13, 6), (30, 7), (48, 8), (66, 3)];
+        assert_eq!(band_blocks(8, &chunks), vec![0, 1, 2, 3, 4, 6, 8]);
+        let docs = [(0, 20, 30), (30, 10, 10), (48, 22, 32)];
+        let lens: [&[usize]; 3] = [&[1, 6, 1, 5, 6, 1], &[7, 1, 1, 1], &[8, 10, 3, 1]];
+        // the chunks above, as `Documents::chunked` finds them (chunks of one token and past the
+        // band are not the band's)
+        assert_eq!(Documents::band_blocks(&docs, &lens, 8), 7);
+        let every = BandChunks::new(b * t, 8, &chunks);
+        let room = BandChunks::in_room(b * t, 8, &chunks, 9);
+        let scale = 1.0 / (d as f64).sqrt();
+        let (q, k, v) = (
+            crate::rng::randn(&[b, t, h_q, d]),
+            crate::rng::randn(&[b, t, h_kv, d]),
+            crate::rng::randn(&[b, t, h_kv, d]),
+        );
+        let w = crate::rng::randn(&[b, t, h_q, d]);
+        let run = |band: &BandChunks| {
+            let (o, lse) = band.forward(&q, &k, &v, scale);
+            let o4 = o.reshape(&[b, t, h_q, d]);
+            let (dq, dk, dv) = band.backward(&q, &k, &v, &o4, &lse, &w, scale);
+            let lse: Vec<f32> = lse
+                .to_vec_f32()
+                .unwrap()
+                .iter()
+                .map(|v| if v.is_finite() { *v } else { -1e4 })
+                .collect();
+            [o, dq, dk, dv]
+                .map(|x| x.to_vec_f32().unwrap())
+                .into_iter()
+                .chain([lse])
+                .collect::<Vec<_>>()
+        };
+        let errors = relative_errors(&run(&every), &run(&room));
+        assert!(errors.iter().all(|e| *e < 1e-5), "band in room {errors:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "past its room")]
+    fn test_band_chunks_past_their_room_panic() {
+        BandChunks::in_room(80, 8, &[(1, 6), (8, 5), (30, 7)], 3);
+    }
+
+    #[test]
     fn test_flash_attention_documents_chunked_bf16_random_layouts() {
         // On CUDA this runs cuDNN's ragged calls merged by their statistics; elsewhere the
         // dense mask in bf16. Either way it must match the f32 dense mask to bf16 accuracy.
@@ -1650,13 +1699,16 @@ mod fmha_tests {
             let (docs, chunks) = random_chunked_case(b, t, seed);
             let n = docs.len();
             let mask = chunked_mask(b, t, &docs, &chunks);
-            for band in [0, 16] {
-                let layout = Documents::chunked(
+            // the band over every block, and over the room its chunks need (and one more)
+            let needed = Documents::band_blocks(&docs, &chunks, 16);
+            for (band, room) in [(0, 0), (16, 0), (16, needed + 1)] {
+                let layout = Documents::chunked_in_room(
                     b,
                     t,
                     &docs,
                     &chunks,
                     band,
+                    room,
                     &[(16, n), (t, n)],
                     &[(16, n), (t, n)],
                     &[(8, b * t / 2), (64, b * t / 8)],
@@ -1664,13 +1716,13 @@ mod fmha_tests {
                 let (dense, chunked) = chunked_pair((b, t, 4, 2, 64), &mask, &layout, Dtype::BF16);
                 let errors = relative_errors(&dense, &chunked);
                 eprintln!(
-                    "chunked bf16 on {:?}, seed {seed}, band {band}: relative errors (out, dq, dk, dv) {errors:?}",
+                    "chunked bf16 on {:?}, seed {seed}, band {band}, room {room}: relative errors (out, dq, dk, dv) {errors:?}",
                     crate::runtime::backend_name()
                 );
                 for (name, err) in ["out", "dq", "dk", "dv"].iter().zip(errors) {
                     assert!(
                         err < 3e-2,
-                        "seed {seed}, band {band}: chunked bf16 {name} mismatch {err}"
+                        "seed {seed}, band {band}, room {room}: chunked bf16 {name} mismatch {err}"
                     );
                 }
             }
@@ -2195,6 +2247,8 @@ impl Documents {
     ///
     /// Every bucket of every kind, and the band when `band > 0`, is laid out even when empty, so
     /// the layout's structure stays the same from batch to batch whichever prefixes are split.
+    /// [`Documents::chunked_in_room`] computes the band over the blocks that hold its chunks
+    /// only.
     #[allow(clippy::too_many_arguments)]
     pub fn chunked<C: AsRef<[usize]>>(
         batch: usize,
@@ -2202,6 +2256,38 @@ impl Documents {
         documents: &[(usize, usize, usize)],
         chunks: &[C],
         band: usize,
+        prefix_buckets: &[(usize, usize)],
+        document_buckets: &[(usize, usize)],
+        chunk_buckets: &[(usize, usize)],
+    ) -> Self {
+        Self::chunked_in_room(
+            batch,
+            seq_len,
+            documents,
+            chunks,
+            band,
+            0,
+            prefix_buckets,
+            document_buckets,
+            chunk_buckets,
+        )
+    }
+
+    /// [`Documents::chunked`] with the band computed over `band_room` blocks of
+    /// `band.next_power_of_two()` tokens, the blocks that hold its chunks gathered into them,
+    /// rather than over every block of the batch: the same attention, at the cost of the room
+    /// instead of the batch when chunks of at most `band` tokens are a small part of it.
+    /// `band_room = 0` is [`Documents::chunked`]. The room is part of the layout's structure, so
+    /// it stays the same from batch to batch; panics if a batch's chunks need more blocks than
+    /// that ([`Documents::band_blocks`] counts them).
+    #[allow(clippy::too_many_arguments)]
+    pub fn chunked_in_room<C: AsRef<[usize]>>(
+        batch: usize,
+        seq_len: usize,
+        documents: &[(usize, usize, usize)],
+        chunks: &[C],
+        band: usize,
+        band_room: usize,
         prefix_buckets: &[(usize, usize)],
         document_buckets: &[(usize, usize)],
         chunk_buckets: &[(usize, usize)],
@@ -2304,12 +2390,41 @@ impl Documents {
                 document: Tensor::from_i32(&document, &[batch, seq_len]),
                 chunk: Tensor::from_i32(&chunk, &[batch, seq_len]),
                 later: layouts(&later_b),
-                band: (band > 0).then(|| BandChunks::new(total, band.next_power_of_two(), &banded)),
+                band: (band > 0).then(|| {
+                    BandChunks::in_room(total, band.next_power_of_two(), &banded, band_room)
+                }),
                 prefix_maps: maps(&prefix_b, None),
                 causal_maps: maps(&causal_b, None),
                 later_maps: maps(&later_b, Some(reversed.as_slice())),
             }),
         }
+    }
+
+    /// The blocks of `band.next_power_of_two()` tokens that the band of
+    /// [`Documents::chunked_in_room`] computes for these documents and chunks: the room a batch
+    /// needs (`0` when `band` is `0`).
+    pub fn band_blocks<C: AsRef<[usize]>>(
+        documents: &[(usize, usize, usize)],
+        chunks: &[C],
+        band: usize,
+    ) -> usize {
+        if band == 0 {
+            return 0;
+        }
+        let mut banded = Vec::new();
+        for (&(start, _, _), lens) in documents.iter().zip(chunks) {
+            let lens = lens.as_ref();
+            if lens.len() > 1 {
+                let mut at = start;
+                for &l in lens {
+                    if l > 1 && l <= band {
+                        banded.push((at, l));
+                    }
+                    at += l;
+                }
+            }
+        }
+        band_blocks(band.next_power_of_two(), &banded).len()
     }
 
     /// `[B, T]` `i32` position of every token within its document (0 outside documents).
@@ -2394,129 +2509,264 @@ impl RaggedMaps {
 /// The short chunks of [`Documents::chunked`]: every token's attention to the tokens after it
 /// in its chunk, computed over the flat batch in blocks of `block` tokens, each block of queries
 /// against its own block of keys and the next (a chunk of at most `block` tokens never reaches
-/// further).
+/// further). With `slots`, only the blocks holding chunks are computed, gathered into a fixed
+/// number of slots ([`Documents::chunked_in_room`]).
 #[jacobi_macros::module]
 #[derive(Debug, Clone)]
 pub(crate) struct BandChunks {
-    /// `[n, block, 2 * block]`: the keys of blocks `i` and `i + 1` that each query of block `i`
-    /// attends to.
+    /// `[n, block, 2 * block]` (`[m, block, 2 * block]` over the slots): the keys of blocks `i`
+    /// and `i + 1` that each query of block `i` attends to.
     pub(crate) allowed: Tensor,
+    /// The blocks the slots hold, when the band is computed over slots.
+    pub(crate) slots: Option<BandSlots>,
 }
 
-impl BandChunks {
-    /// The band of `chunks` (`(start, len)`, flat token indices, `len <= block`) in a batch of
-    /// `total` tokens.
-    fn new(total: usize, block: usize, chunks: &[(usize, usize)]) -> Self {
-        let n = total.div_ceil(block);
-        let mut allowed = vec![false; n * block * 2 * block];
-        for &(at, len) in chunks {
+/// Where the `m` slots of a [`BandChunks`] and the `n` blocks of the batch meet.
+#[jacobi_macros::module]
+#[derive(Debug, Clone)]
+pub(crate) struct BandSlots {
+    /// `[m]` `i32`: the block in each slot (`n`: empty).
+    pub(crate) block: Tensor,
+    /// `[n]` `i32`: the slot of each block (`m`: none).
+    pub(crate) slot: Tensor,
+    /// `[n]` `i32`: the slot of each block's previous block (`m`: none).
+    pub(crate) previous: Tensor,
+}
+
+/// The query blocks of `block` tokens holding a token of `chunks` (`(start, len)`, flat token
+/// indices, `len <= block`), in order.
+fn band_blocks(block: usize, chunks: &[(usize, usize)]) -> Vec<usize> {
+    let mut blocks: Vec<usize> = chunks
+        .iter()
+        .flat_map(|&(at, len)| {
             assert!(
                 len <= block,
                 "a {len}-token chunk is longer than the {block}-token band"
             );
+            (at / block)..=((at + len).max(1) - 1) / block
+        })
+        .collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    blocks
+}
+
+impl BandChunks {
+    /// The band of `chunks` (`(start, len)`, flat token indices, `len <= block`) in a batch of
+    /// `total` tokens, over every block.
+    #[cfg(test)]
+    fn new(total: usize, block: usize, chunks: &[(usize, usize)]) -> Self {
+        Self::in_room(total, block, chunks, 0)
+    }
+
+    /// The band of `chunks` over `room` slots of a block each (`0`: over every block of the
+    /// batch). Panics if the chunks' blocks do not fit.
+    fn in_room(total: usize, block: usize, chunks: &[(usize, usize)], room: usize) -> Self {
+        let n = total.div_ceil(block);
+        let used = band_blocks(block, chunks);
+        let (m, slot) = if room == 0 {
+            (n, (0..n as i32).collect::<Vec<i32>>())
+        } else {
+            assert!(
+                used.len() <= room,
+                "the band's chunks take {} blocks of {block} tokens, past its room for {room}",
+                used.len()
+            );
+            let mut slot = vec![room as i32; n];
+            for (s, &b) in used.iter().enumerate() {
+                slot[b] = s as i32;
+            }
+            (room, slot)
+        };
+        let mut allowed = vec![false; m * block * 2 * block];
+        for &(at, len) in chunks {
             for i in at..at + len {
                 let (blk, row) = (i / block, i % block);
+                let s = slot[blk] as usize;
                 for j in i + 1..at + len {
-                    allowed[(blk * block + row) * 2 * block + j - blk * block] = true;
+                    allowed[(s * block + row) * 2 * block + j - blk * block] = true;
                 }
             }
         }
+        let slots = (room > 0).then(|| {
+            let mut block_of = vec![n as i32; m];
+            for (s, &b) in used.iter().enumerate() {
+                block_of[s] = b as i32;
+            }
+            let previous: Vec<i32> = (0..n)
+                .map(|b| if b == 0 { m as i32 } else { slot[b - 1] })
+                .collect();
+            BandSlots {
+                block: Tensor::from_i32(&block_of, &[m]),
+                slot: Tensor::from_i32(&slot, &[n]),
+                previous: Tensor::from_i32(&previous, &[n]),
+            }
+        });
         Self {
-            allowed: Tensor::from_bool(&allowed, &[n, block, 2 * block]),
+            allowed: Tensor::from_bool(&allowed, &[m, block, 2 * block]),
+            slots,
         }
     }
 
-    /// `(blocks, block)`.
+    /// `(blocks computed, block)`: the batch's blocks, or the slots.
     fn shape(&self) -> (usize, usize) {
         let s = self.allowed.shape();
         (s[0], s[1])
     }
 
-    /// `x` `[B, T, G * R, D]` as f32 query blocks `[n, G, block * R, D]` (zero past the batch).
-    fn rows(&self, x: &Tensor, g: usize) -> Tensor {
-        let (n, block) = self.shape();
-        let s = x.shape();
-        let (total, h, d) = (s[0] * s[1], s[2], s[3]);
-        x.reshape(&[total, h, d])
-            .to_f32()
-            .pad(&[(0, (n * block - total) as i64), (0, 0), (0, 0)], 0.0)
-            .reshape(&[n, block, g, h / g, d])
-            .permute(&[0, 2, 1, 3, 4])
-            .reshape(&[n, g, block * (h / g), d])
+    /// The batch's blocks of `total` tokens.
+    fn blocks(&self, total: usize) -> usize {
+        total.div_ceil(self.shape().1)
     }
 
-    /// The inverse of [`BandChunks::rows`]: `[n, G, block * R, D]` back to `shape`.
+    /// `x` `[total, ...]` as the computed blocks `[m, block, ...]`: zero past the batch and in
+    /// empty slots.
+    fn gather_blocks(&self, x: &Tensor, total: usize) -> Tensor {
+        let block = self.shape().1;
+        let n = self.blocks(total);
+        let s = x.shape();
+        let extra = match self.slots {
+            Some(_) => 1,
+            None => 0,
+        };
+        let mut pad = vec![(0i64, 0i64); s.len()];
+        pad[0] = (0, ((n + extra) * block - total) as i64);
+        let mut blocks = vec![n + extra, block];
+        blocks.extend(&s[1..]);
+        let x = x.pad(&pad, 0.0).reshape(&blocks);
+        match &self.slots {
+            Some(sl) => x.take(&sl.block),
+            None => x,
+        }
+    }
+
+    /// The inverse of [`BandChunks::gather_blocks`]: `[m, block, ...]` back to `[total, ...]`,
+    /// `fill` in blocks no slot holds (with `previous`, the blocks after the slots' blocks).
+    fn scatter_blocks(&self, x: &Tensor, total: usize, fill: f64, previous: bool) -> Tensor {
+        let s = x.shape();
+        let block = s[1];
+        let n = self.blocks(total);
+        let x = match &self.slots {
+            Some(sl) => {
+                let mut one = s.clone();
+                one[0] = 1;
+                let filler = Tensor::full(&one, fill, x.dtype());
+                let map = if previous { &sl.previous } else { &sl.slot };
+                Tensor::concat(&[x, &filler], 0).take(map)
+            }
+            None => x.clone(),
+        };
+        let mut flat = vec![n * block];
+        flat.extend(&s[2..]);
+        x.reshape(&flat).slice_axis(0, 0, total)
+    }
+
+    /// `x` `[B, T, G * R, D]` as f32 query blocks `[m, G, block * R, D]` (zero past the batch).
+    fn rows(&self, x: &Tensor, g: usize) -> Tensor {
+        let (m, block) = self.shape();
+        let s = x.shape();
+        let (total, h, d) = (s[0] * s[1], s[2], s[3]);
+        self.gather_blocks(&x.reshape(&[total, h, d]), total)
+            .to_f32()
+            .reshape(&[m, block, g, h / g, d])
+            .permute(&[0, 2, 1, 3, 4])
+            .reshape(&[m, g, block * (h / g), d])
+    }
+
+    /// The inverse of [`BandChunks::rows`]: `[m, G, block * R, D]` back to `shape`.
     fn unrows(&self, x: &Tensor, shape: &[usize]) -> Tensor {
-        let (n, block) = self.shape();
+        let (m, block) = self.shape();
         let s = x.shape();
         let (g, d) = (s[1], s[3]);
         let r = s[2] / block;
-        x.reshape(&[n, g, block, r, d])
+        let x = x
+            .reshape(&[m, g, block, r, d])
             .permute(&[0, 2, 1, 3, 4])
-            .reshape(&[n * block, g * r, d])
-            .slice_axis(0, 0, shape[0] * shape[1])
+            .reshape(&[m, block, g * r, d]);
+        self.scatter_blocks(&x, shape[0] * shape[1], 0.0, false)
             .reshape(shape)
     }
 
-    /// Per-query statistics `[B * T, G * R]` as `[n, G, block * R]`, and back.
+    /// Per-query statistics `[B * T, G * R]` as `[m, G, block * R]`, and back (`-inf` where no
+    /// slot holds the query).
     fn stat_rows(&self, x: &Tensor, g: usize) -> Tensor {
-        let (n, block) = self.shape();
+        let (m, block) = self.shape();
         let s = x.shape();
         let (total, h) = (s[0], s[1]);
-        x.pad(&[(0, (n * block - total) as i64), (0, 0)], 0.0)
-            .reshape(&[n, block, g, h / g])
+        self.gather_blocks(x, total)
+            .reshape(&[m, block, g, h / g])
             .permute(&[0, 2, 1, 3])
-            .reshape(&[n, g, block * (h / g)])
+            .reshape(&[m, g, block * (h / g)])
     }
 
     fn unstat_rows(&self, x: &Tensor, total: usize) -> Tensor {
-        let (n, block) = self.shape();
+        let (m, block) = self.shape();
         let s = x.shape();
         let (g, r) = (s[1], s[2] / block);
-        x.reshape(&[n, g, block, r])
+        let x = x
+            .reshape(&[m, g, block, r])
             .permute(&[0, 2, 1, 3])
-            .reshape(&[n * block, g * r])
-            .slice_axis(0, 0, total)
+            .reshape(&[m, block, g * r]);
+        self.scatter_blocks(&x, total, f64::NEG_INFINITY, false)
     }
 
-    /// `x` `[B, T, G, D]` as f32 key blocks `[n, G, 2 * block, D]`: block `i`'s keys, then
+    /// `x` `[B, T, G, D]` as f32 key blocks `[m, G, 2 * block, D]`: block `i`'s keys, then
     /// block `i + 1`'s.
     fn keys(&self, x: &Tensor) -> Tensor {
-        let (n, block) = self.shape();
+        let (m, block) = self.shape();
         let s = x.shape();
         let (total, g, d) = (s[0] * s[1], s[2], s[3]);
-        let blocks = x
+        let n = self.blocks(total);
+        // every block and the one after it (zero past the batch and after an empty slot)
+        let all = x
             .reshape(&[total, g, d])
             .to_f32()
             .pad(
-                &[(0, ((n + 1) * block - total) as i64), (0, 0), (0, 0)],
+                &[(0, ((n + 2) * block - total) as i64), (0, 0), (0, 0)],
                 0.0,
             )
-            .reshape(&[n + 1, block, g, d]);
-        Tensor::concat(
-            &[&blocks.slice_axis(0, 0, n), &blocks.slice_axis(0, 1, n + 1)],
-            1,
-        )
-        .permute(&[0, 2, 1, 3])
+            .reshape(&[n + 2, block, g, d]);
+        let (own, next) = match &self.slots {
+            Some(sl) => (
+                all.take(&sl.block),
+                all.take(&(&sl.block + &Tensor::scalar_i32(1))),
+            ),
+            None => (all.slice_axis(0, 0, m), all.slice_axis(0, 1, m + 1)),
+        };
+        Tensor::concat(&[&own, &next], 1).permute(&[0, 2, 1, 3])
     }
 
-    /// The gradient of [`BandChunks::keys`]: `[n, G, 2 * block, D]` back to `shape`, each block
+    /// The gradient of [`BandChunks::keys`]: `[m, G, 2 * block, D]` back to `shape`, each block
     /// summing its own part and the previous block's next part.
     fn unkeys(&self, x: &Tensor, shape: &[usize]) -> Tensor {
-        let (n, block) = self.shape();
+        let (m, block) = self.shape();
         let s = x.shape();
         let (g, d) = (s[1], s[3]);
+        let total = shape[0] * shape[1];
         let x = x.permute(&[0, 2, 1, 3]);
         let own = x.slice_axis(1, 0, block);
-        let all = if n > 1 {
-            let next = x.slice_axis(1, block, 2 * block).slice_axis(0, 0, n - 1);
-            own + Tensor::concat(&[&Tensor::zeros(&[1, block, g, d]), &next], 0)
-        } else {
-            own
+        let next = x.slice_axis(1, block, 2 * block);
+        let all = match &self.slots {
+            Some(_) => {
+                self.scatter_blocks(&own, total, 0.0, false)
+                    + self.scatter_blocks(&next, total, 0.0, true)
+            }
+            None => {
+                let all = if m > 1 {
+                    own + Tensor::concat(
+                        &[
+                            &Tensor::zeros(&[1, block, g, d]),
+                            &next.slice_axis(0, 0, m - 1),
+                        ],
+                        0,
+                    )
+                } else {
+                    own
+                };
+                all.reshape(&[m * block, g, d]).slice_axis(0, 0, total)
+            }
         };
-        all.reshape(&[n * block, g, d])
-            .slice_axis(0, 0, shape[0] * shape[1])
-            .reshape(shape)
+        all.reshape(shape)
     }
 
     /// `[n, G, block * R, 2 * block]` mask of [`BandChunks::allowed`].
