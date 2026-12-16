@@ -115,13 +115,25 @@ let (loss, grads) = value_and_grad(|m| {
 }, &model);
 ```
 
+A prefix can also be read in chunks, in order, so that a model trained this way can encode an input while it streams in (an image band by band, speech as it is heard). `nn::Documents::chunked` takes the lengths of each document's prefix chunks: a prefix token attends to its own chunk in both directions and to the chunks before it, never to later ones, and the output tokens still see the whole prefix. Documents with an empty list keep a whole prefix, so one batch can mix both. Chunks of at most `band` tokens are computed as small dense blocks, whose cost does not grow with the number of chunks; longer chunks (image bands of a few hundred patches) go to cuDNN calls over `chunk_buckets`. On a B200 with 8 rows of 8,192 tokens, 12 query heads of 64 and 2 KV heads, attention's forward and backward take 3.8 ms over mixed documents with whole prefixes and 4.3 ms with every prefix in chunks of 8; when prefixes fill the rows, chunks of 8 take 6.4 ms against 12.1 ms whole, as each token sees fewer keys.
+
+```rust
+// The first document's 300-token prefix streams in 8-token chunks (the last one 4 tokens).
+let mut first = vec![8; 37];
+first.push(4);
+let chunks = [first, vec![], vec![]];
+let buckets = [(4_096, 8)];
+// Chunks of up to 16 tokens take the band; no chunk is longer, so no chunk buckets.
+let layout = nn::Documents::chunked(2, 4_096, &docs, &chunks, 16, &buckets, &buckets, &[]);
+```
+
 ### What the Standard Layers Do Under the Hood
 
 The plain layers and losses pick faster implementations on their own, each falling back to the straightforward one wherever it does not apply (CPU and Metal, f32, higher-order derivatives), with the same values and gradients:
 
 - Matmuls of `[..., M, K]` activations by a `[K, N]` matrix run as one GEMM over all rows, so a weight gradient is one GEMM rather than a batched one plus a sum.
 - `MultiheadAttention` computes its query, key and value projections as one matmul.
-- `forward_documents` and `nn::flash_attention_documents` run cuDNN's ragged flash attention on CUDA, so attention costs follow the documents' lengths rather than the row length squared; a bidirectional prefix costs one extra call over the prefixes.
+- `forward_documents` and `nn::flash_attention_documents` run cuDNN's ragged flash attention on CUDA, so attention costs follow the documents' lengths rather than the row length squared; a bidirectional prefix costs one extra call over the prefixes, a prefix split into chunks one call over its chunks.
 - Under `value_and_grad`, `nn::chunked_cross_entropy_tn` and `nn::chunked_cross_entropy_weighted_tn` form the loss gradients while each chunk's logits are live (three matmuls per chunk instead of four). With an FP8 output table the three matmuls run in FP8, logits and softmax staying in f32.
 - `nn::gelu`, `nn::rms_norm` and `nn::geglu` on bf16 inputs keep only their inputs for the backward pass and recompute the rest when the gradient arrives, so no f32 intermediates stay in memory between the passes.
 

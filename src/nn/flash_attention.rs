@@ -1226,6 +1226,16 @@ mod fmha_tests {
         assert_eq!((buckets[0].rows(), buckets[0].max_segments()), (8, 2));
         assert_eq!((buckets[1].rows(), buckets[1].max_segments()), (2, 2));
         assert_eq!(PackedSegments::bucket_shape(64, 16, 9), (4, 3));
+        // 8,192 chunks of 8 tokens in 65,536: 2,048 rows of 32 tokens, two calls of 4,096.
+        assert_eq!(
+            PackedSegments::bucket_calls(65_536, 8, 8_192),
+            vec![(2_048, 2, 4_096); 2]
+        );
+        assert_eq!(
+            PackedSegments::bucket_calls(65_536, 8, 9_000),
+            vec![(2_048, 2, 3_000); 3]
+        );
+        assert_eq!(PackedSegments::bucket_calls(64, 16, 9), vec![(4, 3, 9)]);
         let by_row = PackedSegments::from_segments(&flat, b * t, b, 3);
         let q = crate::rng::randn(&[b, t, h_q, d]);
         let k = crate::rng::randn(&[b, t, h_kv, d]);
@@ -1329,6 +1339,372 @@ mod fmha_tests {
         }
     }
 
+    /// `(start, prefix, len)` documents and each one's prefix chunk lengths.
+    type ChunkedCase = (Vec<(usize, usize, usize)>, Vec<Vec<usize>>);
+
+    /// Two rows of 64 tokens: prefixes split into chunks that do not divide them, a split
+    /// bidirectional document, chunks of one token, a causal document, a whole prefix and
+    /// padding.
+    fn chunked_case() -> ChunkedCase {
+        let docs = vec![
+            (0, 20, 30),
+            (30, 10, 10),
+            (40, 0, 10),
+            (50, 9, 12),
+            (64, 33, 50),
+            (114, 6, 14),
+        ];
+        let chunks = vec![
+            vec![8, 8, 4],
+            vec![3, 3, 3, 1],
+            vec![],
+            vec![9],
+            vec![16, 16, 1],
+            vec![1; 6],
+        ];
+        (docs, chunks)
+    }
+
+    /// Documents of random lengths, prefixes and chunk sizes filling `b` rows of `t` tokens.
+    fn random_chunked_case(b: usize, t: usize, seed: u64) -> ChunkedCase {
+        let mut state = seed;
+        let mut next = |n: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n
+        };
+        let (mut docs, mut chunks) = (Vec::new(), Vec::new());
+        for row in 0..b {
+            let mut at = 0;
+            while at + 4 < t {
+                let len = (4 + next(t / 2)).min(t - at);
+                let p = match next(4) {
+                    0 => 0,
+                    1 => len,
+                    _ => 1 + next(len - 1),
+                };
+                let size = [1, 3, 8, 16, 37, 0][next(6)];
+                let lens = if size == 0 || p == 0 {
+                    vec![]
+                } else {
+                    let mut v = vec![size; p / size];
+                    if p % size > 0 {
+                        v.push(p % size);
+                    }
+                    v
+                };
+                docs.push((row * t + at, p, len));
+                chunks.push(lens);
+                at += len;
+            }
+        }
+        (docs, chunks)
+    }
+
+    /// `[B, 1, T, T]` mask of chunked prefix-LM attention, built token by token.
+    fn chunked_mask(
+        b: usize,
+        t: usize,
+        docs: &[(usize, usize, usize)],
+        chunks: &[Vec<usize>],
+    ) -> (Tensor, Tensor) {
+        let (mut doc, mut pre, mut chunk) =
+            (vec![-1i32; b * t], vec![false; b * t], vec![0; b * t]);
+        for (i, (&(s0, p, l), lens)) in docs.iter().zip(chunks).enumerate() {
+            doc[s0..s0 + l].fill(i as i32);
+            pre[s0..s0 + p].fill(true);
+            let mut at = s0;
+            for (c, &n) in lens.iter().enumerate() {
+                chunk[at..at + n].fill(c);
+                at += n;
+            }
+        }
+        let mut allowed = vec![false; b * t * t];
+        for row in 0..b {
+            for i in 0..t {
+                for j in 0..t {
+                    let (qi, kj) = (row * t + i, row * t + j);
+                    let same = doc[qi] >= 0 && doc[qi] == doc[kj];
+                    let seen = if pre[qi] {
+                        pre[kj] && chunk[kj] <= chunk[qi]
+                    } else {
+                        j <= i
+                    };
+                    allowed[(row * t + i) * t + j] = same && seen;
+                }
+            }
+        }
+        let keep: Vec<bool> = doc.iter().map(|&d| d >= 0).collect();
+        (
+            Tensor::from_bool(&allowed, &[b, 1, t, t]),
+            Tensor::from_bool(&keep, &[b, t, 1, 1]),
+        )
+    }
+
+    /// Loss, output and gradients of `(o * o * w).sum()` for dense-mask attention (f32) and for
+    /// `layout`'s attention with the inputs cast to `dtype`, as flat f32 vectors.
+    #[allow(clippy::type_complexity)]
+    fn chunked_pair(
+        (b, t, h_q, h_kv, d): (usize, usize, usize, usize, usize),
+        mask: &(Tensor, Tensor),
+        layout: &Documents,
+        dtype: Dtype,
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let w = crate::rng::randn(&[b, t, h_q, d]);
+        let inp = (
+            crate::rng::randn(&[b, t, h_q, d]),
+            crate::rng::randn(&[b, t, h_kv, d]),
+            crate::rng::randn(&[b, t, h_kv, d]),
+        );
+        let (allowed, keep) = (mask.0.clone(), mask.1.clone());
+        let dense = |(q, k, v): (Tensor, Tensor, Tensor)| {
+            let o = flash_attention_masked(
+                &q.permute(&[0, 2, 1, 3]),
+                &k.permute(&[0, 2, 1, 3]),
+                &v.permute(&[0, 2, 1, 3]),
+                Some(&allowed),
+                None,
+                None,
+                None,
+            )
+            .permute(&[0, 2, 1, 3]);
+            Tensor::where_select(&keep, &o, &Tensor::zeros_like(&o))
+        };
+        let chunked = |(q, k, v): (Tensor, Tensor, Tensor)| {
+            flash_attention_documents(&q.cast(dtype), &k.cast(dtype), &v.cast(dtype), layout, None)
+                .to_f32()
+        };
+        let run = |f: &dyn Fn((Tensor, Tensor, Tensor)) -> Tensor| {
+            let o = f(inp.clone()).to_vec_f32().unwrap();
+            let (_, (gq, gk, gv)) = value_and_grad(
+                |x: (Tensor, Tensor, Tensor)| {
+                    let o = f(x);
+                    (&o * &o * &w).sum()
+                },
+                &inp,
+            );
+            vec![
+                o,
+                gq.to_vec_f32().unwrap(),
+                gk.to_vec_f32().unwrap(),
+                gv.to_vec_f32().unwrap(),
+            ]
+        };
+        (run(&dense), run(&chunked))
+    }
+
+    /// Largest difference relative to the largest reference magnitude, per output and gradient.
+    fn relative_errors(reference: &[Vec<f32>], other: &[Vec<f32>]) -> Vec<f32> {
+        reference
+            .iter()
+            .zip(other)
+            .map(|(a, c)| {
+                let top = a.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-6);
+                let err = a
+                    .iter()
+                    .zip(c)
+                    .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+                assert!(err.is_finite(), "non-finite result");
+                err / top
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_flash_attention_documents_chunked_matches_dense_mask() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(11);
+        let (b, t) = (2, 64);
+        let (docs, chunks) = chunked_case();
+        let mask = chunked_mask(b, t, &docs, &chunks);
+        for band in [0, 8] {
+            let layout = Documents::chunked(
+                b,
+                t,
+                &docs,
+                &chunks,
+                band,
+                &[(16, 6), (64, 4)],
+                &[(16, 6), (64, 4)],
+                &[(8, 16), (32, 4)],
+            );
+            let (dense, chunked) = chunked_pair((b, t, 4, 2, 16), &mask, &layout, Dtype::F32);
+            for (name, err) in ["out", "dq", "dk", "dv"]
+                .iter()
+                .zip(relative_errors(&dense, &chunked))
+            {
+                assert!(err < 1e-4, "band {band}: chunked {name} mismatch {err}");
+            }
+        }
+    }
+
+    /// Dense reference of the band: each token's attention to the tokens after it in its chunk,
+    /// `(o [B * T, H, D], lse [B * T, H])`.
+    fn band_reference(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        t: usize,
+        chunks: &[(usize, usize)],
+    ) -> (Tensor, Tensor) {
+        let (qs, g) = (q.shape(), k.shape()[2]);
+        let (b, h, d) = (qs[0], qs[2], qs[3]);
+        let r = h / g;
+        let mut allowed = vec![false; b * t * t];
+        for &(at, len) in chunks {
+            let row = at / t;
+            for i in at..at + len {
+                for j in i + 1..at + len {
+                    allowed[row * t * t + (i - row * t) * t + (j - row * t)] = true;
+                }
+            }
+        }
+        let mask = Tensor::from_bool(&allowed, &[b, 1, 1, t, t]);
+        let qg = q.permute(&[0, 2, 1, 3]).reshape(&[b, g, r * t, d]);
+        let s = qg
+            .matmul(&k.permute(&[0, 2, 3, 1]))
+            .reshape(&[b, g, r, t, t])
+            / (d as f64).sqrt();
+        let s = Tensor::where_select(
+            &mask.broadcast_to(&[b, g, r, t, t]),
+            &s,
+            &Tensor::full(&[b, g, r, t, t], f64::NEG_INFINITY, Dtype::F32),
+        );
+        let top = s.max_axis(4);
+        let any = top.is_finite();
+        let top = Tensor::where_select(&any, &top, &Tensor::zeros_like(&top));
+        let e = (s - top.unsqueeze(4)).exp();
+        let sum = e.sum_axis(4);
+        let lse = Tensor::where_select(
+            &any,
+            &(&top + &sum.log()),
+            &Tensor::full(&sum.shape(), f64::NEG_INFINITY, Dtype::F32),
+        );
+        let p = e / Tensor::where_select(&any, &sum, &Tensor::ones_like(&sum)).unsqueeze(4);
+        let o = p
+            .reshape(&[b, g, r * t, t])
+            .matmul(&v.permute(&[0, 2, 1, 3]))
+            .reshape(&[b, g, r, t, d])
+            .permute(&[0, 3, 1, 2, 4])
+            .reshape(&[b * t, h, d]);
+        let lse = lse.permute(&[0, 3, 1, 2]).reshape(&[b * t, h]);
+        (o, lse)
+    }
+
+    #[test]
+    fn test_band_chunks_match_dense_reference() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(17);
+        // Rows of 40 tokens (not a multiple of the 8-token blocks); chunks of 2 to 8 tokens,
+        // some across block boundaries, none across rows.
+        let (b, t, h_q, h_kv, d) = (2, 40, 4, 2, 8);
+        let chunks = [(0, 8), (8, 5), (13, 2), (30, 7), (40, 8), (51, 3), (70, 6)];
+        let band = BandChunks::new(b * t, 8, &chunks);
+        let scale = 1.0 / (d as f64).sqrt();
+        let (q, k, v) = (
+            crate::rng::randn(&[b, t, h_q, d]),
+            crate::rng::randn(&[b, t, h_kv, d]),
+            crate::rng::randn(&[b, t, h_kv, d]),
+        );
+        let (o, lse) = band.forward(&q, &k, &v, scale);
+        let (o_ref, lse_ref) = band_reference(&q, &k, &v, t, &chunks);
+        let finite = |x: &Tensor| {
+            x.to_vec_f32()
+                .unwrap()
+                .iter()
+                .map(|v| if v.is_finite() { *v } else { -1e4 })
+                .collect::<Vec<f32>>()
+        };
+        let errors = relative_errors(
+            &[o_ref.to_vec_f32().unwrap(), finite(&lse_ref)],
+            &[o.to_vec_f32().unwrap(), finite(&lse)],
+        );
+        // f32 matmuls may run in TF32 on GPUs.
+        assert!(errors.iter().all(|e| *e < 2e-3), "band forward {errors:?}");
+
+        // Alone, the band's output and statistics are the attention's own, so its backward is
+        // the gradient of its forward.
+        let w = crate::rng::randn(&[b * t, h_q, d]);
+        let (_, (gq, gk, gv)) = value_and_grad(
+            |(q, k, v): (Tensor, Tensor, Tensor)| (band.forward(&q, &k, &v, scale).0 * &w).sum(),
+            &(q.clone(), k.clone(), v.clone()),
+        );
+        let o4 = o.reshape(&[b, t, h_q, d]);
+        let (dq, dk, dv) = band.backward(&q, &k, &v, &o4, &lse, &w.reshape(&[b, t, h_q, d]), scale);
+        let errors = relative_errors(
+            &[gq, gk, gv].map(|g| g.to_vec_f32().unwrap()),
+            &[dq, dk, dv].map(|g| g.to_vec_f32().unwrap()),
+        );
+        assert!(errors.iter().all(|e| *e < 2e-3), "band backward {errors:?}");
+    }
+
+    #[test]
+    fn test_flash_attention_documents_chunked_bf16_random_layouts() {
+        // On CUDA this runs cuDNN's ragged calls merged by their statistics; elsewhere the
+        // dense mask in bf16. Either way it must match the f32 dense mask to bf16 accuracy.
+        let _ = crate::runtime::default_engine();
+        for (seed, t) in [(3u64, 128usize), (5, 256)] {
+            crate::rng::manual_seed(seed);
+            let b = 2;
+            let (docs, chunks) = random_chunked_case(b, t, seed);
+            let n = docs.len();
+            let mask = chunked_mask(b, t, &docs, &chunks);
+            for band in [0, 16] {
+                let layout = Documents::chunked(
+                    b,
+                    t,
+                    &docs,
+                    &chunks,
+                    band,
+                    &[(16, n), (t, n)],
+                    &[(16, n), (t, n)],
+                    &[(8, b * t / 2), (64, b * t / 8)],
+                );
+                let (dense, chunked) = chunked_pair((b, t, 4, 2, 64), &mask, &layout, Dtype::BF16);
+                let errors = relative_errors(&dense, &chunked);
+                eprintln!(
+                    "chunked bf16 on {:?}, seed {seed}, band {band}: relative errors (out, dq, dk, dv) {errors:?}",
+                    crate::runtime::backend_name()
+                );
+                for (name, err) in ["out", "dq", "dk", "dv"].iter().zip(errors) {
+                    assert!(
+                        err < 3e-2,
+                        "seed {seed}, band {band}: chunked bf16 {name} mismatch {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_chunked_without_splits_matches_bucketed() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(13);
+        let (b, t) = (2, 64);
+        let (docs, _) = chunked_case();
+        let whole: Vec<Vec<usize>> = vec![vec![]; docs.len()];
+        let buckets = [(16, 6), (64, 4)];
+        let chunked = Documents::chunked(b, t, &docs, &whole, 8, &buckets, &buckets, &[(8, 4)]);
+        let plain = Documents::bucketed(b, t, &docs, &buckets, &buckets);
+        let (q, k, v) = (
+            crate::rng::randn(&[b, t, 4, 16]),
+            crate::rng::randn(&[b, t, 2, 16]),
+            crate::rng::randn(&[b, t, 2, 16]),
+        );
+        let a = flash_attention_documents(&q, &k, &v, &plain, None)
+            .to_vec_f32()
+            .unwrap();
+        let c = flash_attention_documents(&q, &k, &v, &chunked, None)
+            .to_vec_f32()
+            .unwrap();
+        let err = relative_errors(&[a], &[c])[0];
+        assert!(
+            err < 1e-5,
+            "unsplit chunked layout differs from bucketed {err}"
+        );
+    }
+
     #[test]
     fn test_tiled_flash_attention_bwd_exact_gqa_causal_1024() {
         let _ = crate::runtime::default_engine();
@@ -1377,6 +1753,50 @@ mod fmha_tests {
     }
 }
 
+/// One ragged segment: the queries at flat tokens `q_start..q_start + q_len` attend to the keys
+/// and values at `kv_start..kv_start + kv_len`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub(crate) q_start: usize,
+    pub(crate) q_len: usize,
+    pub(crate) kv_start: usize,
+    pub(crate) kv_len: usize,
+}
+
+impl Span {
+    fn same_start(start: usize, q_len: usize, kv_len: usize) -> Self {
+        Self {
+            q_start: start,
+            q_len,
+            kv_start: start,
+            kv_len,
+        }
+    }
+}
+
+/// The most ragged sequences (virtual rows x slots) cuDNN runs in one call; more fail with
+/// `b > REMAP_MAX_BATCH`.
+const MAX_SEQUENCES: usize = 4096;
+
+/// The spans of one cuDNN call of a length bucket and the virtual rows and slots that hold them.
+#[derive(Debug, Clone)]
+struct SpanBucket {
+    spans: Vec<Span>,
+    rows: usize,
+    slots: usize,
+}
+
+impl SpanBucket {
+    fn layout(&self, total_tokens: usize) -> PackedSegments {
+        PackedSegments::from_spans(&self.spans, total_tokens, self.rows, self.slots)
+    }
+
+    /// Tokens of one virtual row.
+    fn row_len(&self, total_tokens: usize) -> usize {
+        total_tokens / self.rows
+    }
+}
+
 /// Ragged ("packed") segment layout for [`flash_attention_packed`]: several independent
 /// sequences (documents) packed back to back inside each `[B, T]` row.
 ///
@@ -1384,8 +1804,7 @@ mod fmha_tests {
 /// segment lengths and `q_offsets`/`kv_offsets` are `[B, M + 1]` `i32` global token offsets
 /// (`row * T + start`), all with every real segment shifted to the front of the flattened array
 /// (lengths padded with `0`, offsets padded with `B * T`). `M` is the maximum number of segments
-/// per row. Build it on the host with [`PackedSegments::from_segments`] or
-/// [`PackedSegments::bucketed`].
+/// per row. Build it on the host with [`PackedSegments::bucketed`].
 #[jacobi_macros::module]
 #[derive(Debug, Clone)]
 pub(crate) struct PackedSegments {
@@ -1396,62 +1815,125 @@ pub(crate) struct PackedSegments {
 }
 
 impl PackedSegments {
-    /// Builds a layout that ignores row boundaries: `segments` are `(start, q_len, kv_len)` with
-    /// `start` a flat token index into the `total_tokens` tokens of the batch, and cuDNN sees the
-    /// batch as `rows` virtual rows of `total_tokens / rows` tokens with `max_segments` slots each.
-    ///
-    /// Every segment must be at most `total_tokens / rows` long and there may be at most
-    /// `rows * max_segments` of them; where a segment sits does not matter. cuDNN's backward
-    /// accumulates `dQ` in an f32 buffer of `rows * max_segments * (total_tokens / rows)` tokens,
-    /// so many short virtual rows with one or two slots each cost far less than full-length rows
-    /// with room for every document. See [`PackedSegments::bucketed`].
+    /// [`PackedSegments::from_spans`] for `(start, q_len, kv_len)` segments whose queries and
+    /// keys start together.
+    #[cfg(test)]
     pub fn from_segments(
         segments: &[(usize, usize, usize)],
         total_tokens: usize,
         rows: usize,
         max_segments: usize,
     ) -> Self {
+        let spans: Vec<Span> = segments
+            .iter()
+            .map(|&(start, q_len, kv_len)| Span::same_start(start, q_len, kv_len))
+            .collect();
+        Self::from_spans(&spans, total_tokens, rows, max_segments)
+    }
+
+    /// Builds a layout that ignores row boundaries: every [`Span`] places its queries and keys
+    /// by flat token index into the `total_tokens` tokens of the batch, and cuDNN sees the batch
+    /// as `rows` virtual rows of `total_tokens / rows` tokens with `max_segments` slots each.
+    ///
+    /// Every span must be at most `total_tokens / rows` long and there may be at most
+    /// `rows * max_segments` of them; where a span sits does not matter. cuDNN's backward
+    /// accumulates `dQ` in an f32 buffer of `rows * max_segments * (total_tokens / rows)` tokens,
+    /// so many short virtual rows with one or two slots each cost far less than full-length rows
+    /// with room for every document. See [`PackedSegments::bucketed`].
+    fn from_spans(spans: &[Span], total_tokens: usize, rows: usize, max_segments: usize) -> Self {
         let m = max_segments.max(2);
-        let (q_len, kv_len, q_off, kv_off) =
-            Self::flat_host_arrays(segments, total_tokens, rows, m);
+        let (q_len, kv_len, q_off, kv_off) = Self::span_host_arrays(spans, total_tokens, rows, m);
         Self::from_host(&q_len, &kv_len, &q_off, &kv_off, rows, m)
     }
 
-    /// Splits `segments` (flat `(start, q_len, kv_len)`, as in [`PackedSegments::from_segments`])
+    /// Splits `segments` (flat `(start, q_len, kv_len)`: queries and keys of `start..start + len`)
     /// into length buckets. `buckets` lists `(virtual_row_len, capacity)` in increasing length;
     /// each segment goes to the first bucket whose virtual rows are long enough. A bucket with
     /// capacity `c` and virtual rows of `l` tokens gets `total_tokens / l` rows of
     /// `max(2, ceil(c * l / total_tokens))` slots (XLA only passes segment offsets to cuDNN with
     /// at least two slots per row, so layouts never use one). Buckets with zero capacity are
-    /// skipped. Panics if a segment fits no bucket or a bucket overflows its capacity.
+    /// skipped. cuDNN runs at most 4,096 segment slots in one call, so a bucket that needs more
+    /// gets at most 2,048 longer virtual rows and is split over several layouts, one call each.
+    /// Panics if a segment fits no bucket or a bucket overflows its capacity.
     pub fn bucketed(
         segments: &[(usize, usize, usize)],
         total_tokens: usize,
         buckets: &[(usize, usize)],
     ) -> Vec<Self> {
-        let mut parts: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); buckets.len()];
-        for &seg in segments {
-            let len = seg.1.max(seg.2);
+        let spans: Vec<Span> = segments
+            .iter()
+            .map(|&(start, q_len, kv_len)| Span::same_start(start, q_len, kv_len))
+            .collect();
+        Self::bucket_spans(&spans, total_tokens, buckets)
+            .iter()
+            .map(|b| b.layout(total_tokens))
+            .collect()
+    }
+
+    /// The buckets of [`PackedSegments::bucketed`] for [`Span`]s: every bucket with a nonzero
+    /// capacity, in order, with the spans it holds.
+    fn bucket_spans(
+        spans: &[Span],
+        total_tokens: usize,
+        buckets: &[(usize, usize)],
+    ) -> Vec<SpanBucket> {
+        let mut parts: Vec<Vec<Span>> = vec![Vec::new(); buckets.len()];
+        for &span in spans {
+            let len = span.q_len.max(span.kv_len);
             let k = buckets
                 .iter()
                 .position(|&(l, _)| len <= l)
                 .unwrap_or_else(|| panic!("segment of {len} tokens fits no bucket"));
-            parts[k].push(seg);
+            parts[k].push(span);
         }
-        buckets
-            .iter()
-            .zip(parts)
-            .filter(|((_, cap), _)| *cap > 0)
-            .map(|(&(l, cap), segs)| {
-                assert!(
-                    segs.len() <= cap,
-                    "{} segments for the {l}-token bucket of capacity {cap}",
-                    segs.len()
-                );
-                let (rows, slots) = Self::bucket_shape(total_tokens, l, cap);
-                Self::from_segments(&segs, total_tokens, rows, slots)
-            })
-            .collect()
+        let mut out = Vec::new();
+        for (&(l, cap), spans) in buckets.iter().zip(parts) {
+            if cap == 0 {
+                continue;
+            }
+            assert!(
+                spans.len() <= cap,
+                "{} segments for the {l}-token bucket of capacity {cap}",
+                spans.len()
+            );
+            let calls = Self::bucket_calls(total_tokens, l, cap);
+            let mut rest = spans.as_slice();
+            for &(rows, slots, held) in &calls {
+                let take = held.min(rest.len());
+                out.push(SpanBucket {
+                    spans: rest[..take].to_vec(),
+                    rows,
+                    slots,
+                });
+                rest = &rest[take..];
+            }
+        }
+        out
+    }
+
+    /// The cuDNN calls of a bucket with virtual rows of `len` tokens and room for `cap`
+    /// segments, each `(rows, slots per row, segments held)`: one call of
+    /// [`PackedSegments::bucket_shape`] when it has at most [`MAX_SEQUENCES`] slots in all;
+    /// otherwise at most `MAX_SEQUENCES / 2` longer virtual rows and as many calls as the
+    /// segments need.
+    fn bucket_calls(total_tokens: usize, len: usize, cap: usize) -> Vec<(usize, usize, usize)> {
+        let (rows, slots) = Self::bucket_shape(total_tokens, len, cap);
+        if rows * slots <= MAX_SEQUENCES {
+            return vec![(rows, slots, cap)];
+        }
+        let rows = (1..=rows.min(MAX_SEQUENCES / 2))
+            .rev()
+            .find(|r| total_tokens % r == 0)
+            .unwrap_or(1);
+        let mut calls = cap.div_ceil(MAX_SEQUENCES);
+        loop {
+            let held = cap.div_ceil(calls);
+            let slots = held.div_ceil(rows).max(2);
+            if rows * slots <= MAX_SEQUENCES {
+                return vec![(rows, slots, held); calls];
+            }
+            calls += 1;
+        }
     }
 
     /// `(rows, slots per row)` of a bucket with virtual rows of `len` tokens and room for `cap`
@@ -1481,9 +1963,9 @@ impl PackedSegments {
         }
     }
 
-    /// Host-side arrays of [`PackedSegments::from_segments`].
-    pub fn flat_host_arrays(
-        segments: &[(usize, usize, usize)],
+    /// Host-side arrays of [`PackedSegments::from_spans`].
+    fn span_host_arrays(
+        spans: &[Span],
         total_tokens: usize,
         rows: usize,
         max_segments: usize,
@@ -1494,29 +1976,30 @@ impl PackedSegments {
         );
         let row_len = total_tokens / rows;
         assert!(
-            segments.len() <= rows * max_segments,
+            spans.len() <= rows * max_segments,
             "{} segments do not fit {rows} x {max_segments} slots",
-            segments.len()
+            spans.len()
         );
         let slots = rows * max_segments;
         let mut q_len = vec![0i32; slots];
         let mut kv_len = vec![0i32; slots];
         let mut q_off = vec![total_tokens as i32; rows * (max_segments + 1)];
         let mut kv_off = vec![total_tokens as i32; rows * (max_segments + 1)];
-        for (n, &(start, ql, kl)) in segments.iter().enumerate() {
+        for (n, span) in spans.iter().enumerate() {
+            let (ql, kl) = (span.q_len, span.kv_len);
             assert!(
                 ql.max(kl) <= row_len,
                 "segment of {} tokens is longer than the {row_len}-token virtual rows",
                 ql.max(kl)
             );
             assert!(
-                start + ql.max(kl) <= total_tokens,
+                span.q_start + ql <= total_tokens && span.kv_start + kl <= total_tokens,
                 "segment overruns the batch"
             );
             q_len[n] = ql as i32;
             kv_len[n] = kl as i32;
-            q_off[n] = start as i32;
-            kv_off[n] = start as i32;
+            q_off[n] = span.q_start as i32;
+            kv_off[n] = span.kv_start as i32;
         }
         (q_len, kv_len, q_off, kv_off)
     }
@@ -1526,7 +2009,7 @@ impl PackedSegments {
         self.q_seqlen.shape()[1]
     }
 
-    /// Rows cuDNN sees (`B`, or the virtual row count of [`PackedSegments::from_segments`]).
+    /// Rows cuDNN sees (`B`, or the virtual row count of [`PackedSegments::from_spans`]).
     pub fn rows(&self) -> usize {
         self.q_seqlen.shape()[0]
     }
@@ -1616,6 +2099,9 @@ pub(crate) fn flash_attention_packed_buckets(
 /// `prefix_len = len` a bidirectional one (an encoder), anything between a prefix-LM (an input of
 /// any kind followed by generated text). Tokens outside every document attend to nothing and
 /// get zeros. The layout also carries every token's position within its document, for RoPE.
+///
+/// [`Documents::chunked`] can split prefixes into chunks that are read in order (a prefix that
+/// streams in): a prefix token then attends to its own chunk and the chunks before it.
 #[jacobi_macros::module]
 #[derive(Debug, Clone)]
 pub struct Documents {
@@ -1623,6 +2109,7 @@ pub struct Documents {
     pub(crate) causal: Vec<PackedSegments>,
     pub(crate) is_prefix: Tensor,
     pub(crate) positions: Tensor,
+    pub(crate) chunks: Option<PrefixChunks>,
 }
 
 impl Documents {
@@ -1684,12 +2171,437 @@ impl Documents {
             causal: layouts(&causal, document_buckets),
             is_prefix: Tensor::from_i32(&mask, &[batch, seq_len]).gt_scalar(0.0),
             positions: Tensor::from_i32(&positions, &[batch, seq_len]),
+            chunks: None,
+        }
+    }
+
+    /// [`Documents::bucketed`] with prefixes split into chunks that are read in order, as when a
+    /// prefix is encoded while it streams in (an image band by band, speech as it is heard).
+    ///
+    /// `chunks[i]` lists the lengths of document `i`'s prefix chunks, in order, summing to its
+    /// prefix length; an empty list (or one chunk) leaves the prefix whole. A prefix token in
+    /// chunk `c` attends to the prefix tokens of chunks `0..=c` (in both directions within its
+    /// own chunk); tokens after the prefix attend to the whole prefix and causally to each other,
+    /// as before.
+    ///
+    /// On CUDA a split prefix costs the causal call over its document plus the attention of
+    /// each token to the tokens after it in its chunk (see [`flash_attention_documents`]). Chunks
+    /// of at most `band` tokens do that part as dense blocks of `band.next_power_of_two()`
+    /// tokens over the whole batch, a small fixed cost however many chunks there are; longer
+    /// chunks go to `chunk_buckets`, `(virtual_row_len, capacity)` buckets like the others (a
+    /// chunk of up to `virtual_row_len` tokens goes to the first bucket that fits, and
+    /// `capacity` bounds the chunks of two or more tokens in it), one cuDNN sequence each.
+    /// `band = 0` puts every chunk in the buckets.
+    ///
+    /// Every bucket of every kind, and the band when `band > 0`, is laid out even when empty, so
+    /// the layout's structure stays the same from batch to batch whichever prefixes are split.
+    #[allow(clippy::too_many_arguments)]
+    pub fn chunked<C: AsRef<[usize]>>(
+        batch: usize,
+        seq_len: usize,
+        documents: &[(usize, usize, usize)],
+        chunks: &[C],
+        band: usize,
+        prefix_buckets: &[(usize, usize)],
+        document_buckets: &[(usize, usize)],
+        chunk_buckets: &[(usize, usize)],
+    ) -> Self {
+        assert_eq!(
+            chunks.len(),
+            documents.len(),
+            "one list of chunk lengths per document"
+        );
+        let total = batch * seq_len;
+        let mut mask = vec![0i32; total];
+        let mut positions = vec![0i32; total];
+        let mut document = vec![-1i32; total];
+        let mut chunk = vec![0i32; total];
+        let mut streamed = vec![false; total];
+        let mut whole = vec![false; total];
+        let mut reversed: Vec<usize> = (0..total).collect();
+        let (mut prefixes, mut causal, mut later) = (Vec::new(), Vec::new(), Vec::new());
+        let mut banded = Vec::new();
+        for (i, (&(start, p, len), lens)) in documents.iter().zip(chunks).enumerate() {
+            let lens = lens.as_ref();
+            assert!(
+                p <= len,
+                "prefix of {p} tokens is longer than its {len}-token document"
+            );
+            assert!(start + len <= total, "document overruns the batch");
+            for (j, pos) in positions[start..start + len].iter_mut().enumerate() {
+                *pos = j as i32;
+            }
+            document[start..start + len].fill(i as i32);
+            mask[start..start + p].fill(1);
+            let split = lens.len() > 1;
+            if split {
+                assert!(
+                    lens.iter().all(|&l| l > 0) && lens.iter().sum::<usize>() == p,
+                    "chunks {lens:?} of document {i} must be nonempty and sum to its {p}-token prefix"
+                );
+                let mut at = start;
+                for (c, &l) in lens.iter().enumerate() {
+                    chunk[at..at + l].fill(c as i32);
+                    streamed[at..at + l].fill(true);
+                    for (j, r) in reversed[at..at + l].iter_mut().enumerate() {
+                        *r = at + l - 1 - j;
+                    }
+                    if l > 1 && l <= band {
+                        banded.push((at, l));
+                    } else if l > 1 {
+                        // In the chunk's reversed order, query j + 1 sees keys 0..=j causally:
+                        // each token sees the tokens after it in the chunk.
+                        later.push(Span {
+                            q_start: at + 1,
+                            q_len: l - 1,
+                            kv_start: at,
+                            kv_len: l - 1,
+                        });
+                    }
+                    at += l;
+                }
+            } else {
+                assert!(
+                    lens.is_empty() || lens[0] == p,
+                    "a single chunk of document {i} must be its {p}-token prefix"
+                );
+                if p > 0 {
+                    prefixes.push(Span::same_start(start, p, p));
+                    whole[start..start + p].fill(true);
+                }
+            }
+            if p < len || split {
+                causal.push(Span::same_start(start, len, len));
+            }
+        }
+        let bucket = |spans: &[Span], buckets: &[(usize, usize)]| {
+            PackedSegments::bucket_spans(spans, total, buckets)
+        };
+        let (prefix_b, causal_b, later_b) = (
+            bucket(&prefixes, prefix_buckets),
+            bucket(&causal, document_buckets),
+            bucket(&later, chunk_buckets),
+        );
+        let maps = |buckets: &[SpanBucket], order: Option<&[usize]>| {
+            buckets
+                .iter()
+                .map(|b| RaggedMaps::new(b, batch, seq_len, order))
+                .collect::<Vec<_>>()
+        };
+        let layouts =
+            |buckets: &[SpanBucket]| buckets.iter().map(|b| b.layout(total)).collect::<Vec<_>>();
+        let rev_i32: Vec<i32> = reversed.iter().map(|&r| r as i32).collect();
+        let bools = |v: &[bool]| Tensor::from_bool(v, &[batch, seq_len]);
+        Self {
+            prefix: layouts(&prefix_b),
+            causal: layouts(&causal_b),
+            is_prefix: Tensor::from_i32(&mask, &[batch, seq_len]).gt_scalar(0.0),
+            positions: Tensor::from_i32(&positions, &[batch, seq_len]),
+            chunks: Some(PrefixChunks {
+                streamed: bools(&streamed),
+                whole: bools(&whole),
+                reversed: Tensor::from_i32(&rev_i32, &[total]),
+                document: Tensor::from_i32(&document, &[batch, seq_len]),
+                chunk: Tensor::from_i32(&chunk, &[batch, seq_len]),
+                later: layouts(&later_b),
+                band: (band > 0).then(|| BandChunks::new(total, band.next_power_of_two(), &banded)),
+                prefix_maps: maps(&prefix_b, None),
+                causal_maps: maps(&causal_b, None),
+                later_maps: maps(&later_b, Some(reversed.as_slice())),
+            }),
         }
     }
 
     /// `[B, T]` `i32` position of every token within its document (0 outside documents).
     pub fn positions(&self) -> &Tensor {
         &self.positions
+    }
+}
+
+/// The split prefixes of [`Documents::chunked`].
+#[jacobi_macros::module]
+#[derive(Debug, Clone)]
+pub(crate) struct PrefixChunks {
+    /// `[B, T]`: tokens of split prefixes.
+    pub(crate) streamed: Tensor,
+    /// `[B, T]`: tokens of prefixes left whole.
+    pub(crate) whole: Tensor,
+    /// `[B * T]` `i32`: the flat token order with every chunk of a split prefix reversed (its
+    /// own inverse).
+    pub(crate) reversed: Tensor,
+    /// `[B, T]` `i32`: each token's document (`-1` outside documents) and, in split prefixes,
+    /// its chunk (`0` elsewhere), for the dense mask.
+    pub(crate) document: Tensor,
+    pub(crate) chunk: Tensor,
+    /// Causal layouts over the `reversed` order in which every chunk's tokens attend to the
+    /// tokens after them in the chunk (the part of a chunk the causal call does not cover),
+    /// for chunks longer than the band.
+    pub(crate) later: Vec<PackedSegments>,
+    /// The same part for chunks of at most `band` tokens.
+    pub(crate) band: Option<BandChunks>,
+    /// [`RaggedMaps`] of `Documents::prefix`, `Documents::causal` and `later`, layout by layout.
+    pub(crate) prefix_maps: Vec<RaggedMaps>,
+    pub(crate) causal_maps: Vec<RaggedMaps>,
+    pub(crate) later_maps: Vec<RaggedMaps>,
+}
+
+/// Where a layout's queries and keys sit, for merging several cuDNN calls by their softmax
+/// statistics. The statistics of a layout with `R` virtual rows of `L` tokens and `M` slots are
+/// read as `[R * M * L, H]` (slot-major, then position in the slot's segment).
+#[jacobi_macros::module]
+#[derive(Debug, Clone)]
+pub(crate) struct RaggedMaps {
+    /// `[B * T]` `i32`: each token's statistics row (`R * M * L` where the layout has no query
+    /// for it), tokens in the batch's own order.
+    pub(crate) stat_of_token: Tensor,
+    /// `[R * M * L]` `i32`: the token (batch order) of each statistics row, `B * T` where none.
+    pub(crate) token_of_stat: Tensor,
+    /// `[B, T]`: query and key positions the layout covers, in the order the call runs in.
+    pub(crate) queries: Tensor,
+    pub(crate) keys: Tensor,
+}
+
+impl RaggedMaps {
+    /// The maps of `bucket` in a `[batch, seq_len]` batch whose call runs over the tokens in
+    /// `order` (call position `p` holds token `order[p]`; `None` for the batch's own order).
+    fn new(bucket: &SpanBucket, batch: usize, seq_len: usize, order: Option<&[usize]>) -> Self {
+        let total = batch * seq_len;
+        let row_len = bucket.row_len(total);
+        let n_stats = bucket.rows * bucket.slots * row_len;
+        let mut stat_of_token = vec![n_stats as i32; total];
+        let mut token_of_stat = vec![total as i32; n_stats];
+        let mut queries = vec![false; total];
+        let mut keys = vec![false; total];
+        for (n, span) in bucket.spans.iter().enumerate() {
+            for a in 0..span.q_len {
+                let at = span.q_start + a;
+                let token = order.map_or(at, |o| o[at]);
+                queries[at] = true;
+                stat_of_token[token] = (n * row_len + a) as i32;
+                token_of_stat[n * row_len + a] = token as i32;
+            }
+            keys[span.kv_start..span.kv_start + span.kv_len].fill(true);
+        }
+        Self {
+            stat_of_token: Tensor::from_i32(&stat_of_token, &[total]),
+            token_of_stat: Tensor::from_i32(&token_of_stat, &[n_stats]),
+            queries: Tensor::from_bool(&queries, &[batch, seq_len]),
+            keys: Tensor::from_bool(&keys, &[batch, seq_len]),
+        }
+    }
+}
+
+/// The short chunks of [`Documents::chunked`]: every token's attention to the tokens after it
+/// in its chunk, computed over the flat batch in blocks of `block` tokens, each block of queries
+/// against its own block of keys and the next (a chunk of at most `block` tokens never reaches
+/// further).
+#[jacobi_macros::module]
+#[derive(Debug, Clone)]
+pub(crate) struct BandChunks {
+    /// `[n, block, 2 * block]`: the keys of blocks `i` and `i + 1` that each query of block `i`
+    /// attends to.
+    pub(crate) allowed: Tensor,
+}
+
+impl BandChunks {
+    /// The band of `chunks` (`(start, len)`, flat token indices, `len <= block`) in a batch of
+    /// `total` tokens.
+    fn new(total: usize, block: usize, chunks: &[(usize, usize)]) -> Self {
+        let n = total.div_ceil(block);
+        let mut allowed = vec![false; n * block * 2 * block];
+        for &(at, len) in chunks {
+            assert!(
+                len <= block,
+                "a {len}-token chunk is longer than the {block}-token band"
+            );
+            for i in at..at + len {
+                let (blk, row) = (i / block, i % block);
+                for j in i + 1..at + len {
+                    allowed[(blk * block + row) * 2 * block + j - blk * block] = true;
+                }
+            }
+        }
+        Self {
+            allowed: Tensor::from_bool(&allowed, &[n, block, 2 * block]),
+        }
+    }
+
+    /// `(blocks, block)`.
+    fn shape(&self) -> (usize, usize) {
+        let s = self.allowed.shape();
+        (s[0], s[1])
+    }
+
+    /// `x` `[B, T, G * R, D]` as f32 query blocks `[n, G, block * R, D]` (zero past the batch).
+    fn rows(&self, x: &Tensor, g: usize) -> Tensor {
+        let (n, block) = self.shape();
+        let s = x.shape();
+        let (total, h, d) = (s[0] * s[1], s[2], s[3]);
+        x.reshape(&[total, h, d])
+            .to_f32()
+            .pad(&[(0, (n * block - total) as i64), (0, 0), (0, 0)], 0.0)
+            .reshape(&[n, block, g, h / g, d])
+            .permute(&[0, 2, 1, 3, 4])
+            .reshape(&[n, g, block * (h / g), d])
+    }
+
+    /// The inverse of [`BandChunks::rows`]: `[n, G, block * R, D]` back to `shape`.
+    fn unrows(&self, x: &Tensor, shape: &[usize]) -> Tensor {
+        let (n, block) = self.shape();
+        let s = x.shape();
+        let (g, d) = (s[1], s[3]);
+        let r = s[2] / block;
+        x.reshape(&[n, g, block, r, d])
+            .permute(&[0, 2, 1, 3, 4])
+            .reshape(&[n * block, g * r, d])
+            .slice_axis(0, 0, shape[0] * shape[1])
+            .reshape(shape)
+    }
+
+    /// Per-query statistics `[B * T, G * R]` as `[n, G, block * R]`, and back.
+    fn stat_rows(&self, x: &Tensor, g: usize) -> Tensor {
+        let (n, block) = self.shape();
+        let s = x.shape();
+        let (total, h) = (s[0], s[1]);
+        x.pad(&[(0, (n * block - total) as i64), (0, 0)], 0.0)
+            .reshape(&[n, block, g, h / g])
+            .permute(&[0, 2, 1, 3])
+            .reshape(&[n, g, block * (h / g)])
+    }
+
+    fn unstat_rows(&self, x: &Tensor, total: usize) -> Tensor {
+        let (n, block) = self.shape();
+        let s = x.shape();
+        let (g, r) = (s[1], s[2] / block);
+        x.reshape(&[n, g, block, r])
+            .permute(&[0, 2, 1, 3])
+            .reshape(&[n * block, g * r])
+            .slice_axis(0, 0, total)
+    }
+
+    /// `x` `[B, T, G, D]` as f32 key blocks `[n, G, 2 * block, D]`: block `i`'s keys, then
+    /// block `i + 1`'s.
+    fn keys(&self, x: &Tensor) -> Tensor {
+        let (n, block) = self.shape();
+        let s = x.shape();
+        let (total, g, d) = (s[0] * s[1], s[2], s[3]);
+        let blocks = x
+            .reshape(&[total, g, d])
+            .to_f32()
+            .pad(
+                &[(0, ((n + 1) * block - total) as i64), (0, 0), (0, 0)],
+                0.0,
+            )
+            .reshape(&[n + 1, block, g, d]);
+        Tensor::concat(
+            &[&blocks.slice_axis(0, 0, n), &blocks.slice_axis(0, 1, n + 1)],
+            1,
+        )
+        .permute(&[0, 2, 1, 3])
+    }
+
+    /// The gradient of [`BandChunks::keys`]: `[n, G, 2 * block, D]` back to `shape`, each block
+    /// summing its own part and the previous block's next part.
+    fn unkeys(&self, x: &Tensor, shape: &[usize]) -> Tensor {
+        let (n, block) = self.shape();
+        let s = x.shape();
+        let (g, d) = (s[1], s[3]);
+        let x = x.permute(&[0, 2, 1, 3]);
+        let own = x.slice_axis(1, 0, block);
+        let all = if n > 1 {
+            let next = x.slice_axis(1, block, 2 * block).slice_axis(0, 0, n - 1);
+            own + Tensor::concat(&[&Tensor::zeros(&[1, block, g, d]), &next], 0)
+        } else {
+            own
+        };
+        all.reshape(&[n * block, g, d])
+            .slice_axis(0, 0, shape[0] * shape[1])
+            .reshape(shape)
+    }
+
+    /// `[n, G, block * R, 2 * block]` mask of [`BandChunks::allowed`].
+    fn mask(&self, g: usize, r: usize) -> Tensor {
+        let (n, block) = self.shape();
+        self.allowed
+            .reshape(&[n, 1, block, 1, 2 * block])
+            .broadcast_to(&[n, g, block, r, 2 * block])
+            .reshape(&[n, g, block * r, 2 * block])
+    }
+
+    /// Scores `[n, G, block * R, 2 * block]` of the query and key blocks.
+    fn scores(&self, qb: &Tensor, kb: &Tensor, scale: f64) -> Tensor {
+        qb.matmul(&kb.permute(&[0, 1, 3, 2])) * scale
+    }
+
+    /// Each token's attention to the tokens after it in its chunk: the output `[B * T, H, D]`
+    /// (f32, zero where there are none) and log-sum-exp `[B * T, H]` (`-inf` where none).
+    fn forward(&self, q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> (Tensor, Tensor) {
+        let (qs, g) = (q.shape(), k.shape()[2]);
+        let (total, h, d) = (qs[0] * qs[1], qs[2], v.shape()[3]);
+        let qb = self.rows(q, g);
+        let mask = self.mask(g, h / g);
+        let s = self.scores(&qb, &self.keys(k), scale);
+        let s = Tensor::where_select(
+            &mask,
+            &s,
+            &Tensor::full(&s.shape(), f64::NEG_INFINITY, Dtype::F32),
+        );
+        let top = s.max_axis(3);
+        let any = top.is_finite();
+        let top = Tensor::where_select(&any, &top, &Tensor::zeros_like(&top));
+        let e = (s - top.unsqueeze(3)).exp();
+        let sum = e.sum_axis(3);
+        let lse = Tensor::where_select(
+            &any,
+            &(&top + &sum.log()),
+            &Tensor::full(&sum.shape(), f64::NEG_INFINITY, Dtype::F32),
+        );
+        let p = e / Tensor::where_select(&any, &sum, &Tensor::ones_like(&sum)).unsqueeze(3);
+        let o = p.matmul(&self.keys(v));
+        (
+            self.unrows(&o, &[qs[0], qs[1], h, d])
+                .reshape(&[total, h, d]),
+            self.unstat_rows(&lse, total),
+        )
+    }
+
+    /// `(dq, dk, dv)` (f32) of the band given the attention's output `o` and log-sum-exp `lse`
+    /// (`[B * T, H]`) over all its keys.
+    #[allow(clippy::too_many_arguments)]
+    fn backward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        o: &Tensor,
+        lse: &Tensor,
+        dout: &Tensor,
+        scale: f64,
+    ) -> (Tensor, Tensor, Tensor) {
+        let (qs, g) = (q.shape(), k.shape()[2]);
+        let h = qs[2];
+        let (qb, kb, vb) = (self.rows(q, g), self.keys(k), self.keys(v));
+        let mask = self.mask(g, h / g);
+        let lse = self.stat_rows(lse, g);
+        let lse = Tensor::where_select(&lse.is_finite(), &lse, &Tensor::zeros_like(&lse));
+        let s = self.scores(&qb, &kb, scale);
+        let p = Tensor::where_select(
+            &mask,
+            &(s - lse.unsqueeze(3)).exp(),
+            &Tensor::zeros(&mask.shape()),
+        );
+        let (dob, ob) = (self.rows(dout, g), self.rows(o, g));
+        let row = (&dob * &ob).sum_axis(3);
+        let dp = dob.matmul(&vb.permute(&[0, 1, 3, 2]));
+        let ds = &p * &(dp - row.unsqueeze(3));
+        let dq = ds.matmul(&kb) * scale;
+        let dk = ds.permute(&[0, 1, 3, 2]).matmul(&qb) * scale;
+        let dv = p.permute(&[0, 1, 3, 2]).matmul(&dob);
+        (
+            self.unrows(&dq, &qs),
+            self.unkeys(&dk, &k.shape()),
+            self.unkeys(&dv, &v.shape()),
+        )
     }
 }
 
@@ -1702,6 +2614,12 @@ impl Documents {
 /// prefix positions and from the second elsewhere. Both calls are exact, so values and gradients
 /// equal attention under the dense document mask, which is what runs elsewhere (CPU, Metal, f32)
 /// and in deterministic mode ([`crate::runtime::set_deterministic`]). `D < D_v` is zero-padded.
+///
+/// With [`Documents::chunked`] a split prefix's tokens take the causal call's row (keys up to
+/// themselves) merged by their softmax statistics with the keys after them in their chunk: dense
+/// blocks for chunks of at most the layout's band, else a call over each chunk in reverse order.
+/// The backward runs every part's backward with the merged output and statistics, so values and
+/// gradients are again those of the dense mask.
 pub fn flash_attention_documents(
     q: &Tensor,
     k: &Tensor,
@@ -1709,6 +2627,9 @@ pub fn flash_attention_documents(
     documents: &Documents,
     scale: Option<f64>,
 ) -> Tensor {
+    if let Some(chunks) = &documents.chunks {
+        return chunked_documents_attention(q, k, v, documents, chunks, scale);
+    }
     let causal = flash_attention_packed_buckets(q, k, v, &documents.causal, true, scale);
     if documents.prefix.is_empty() {
         return causal;
@@ -1720,6 +2641,338 @@ pub fn flash_attention_documents(
     let s = q.shape();
     let at_prefix = documents.is_prefix.reshape(&[s[0], s[1], 1, 1]);
     Tensor::where_select(&at_prefix, &prefix, &causal)
+}
+
+/// Whether cuDNN's ragged flash attention runs for these operands (see
+/// [`flash_attention_documents`]).
+fn cudnn_ragged_applies(q: &Tensor, k: &Tensor, v: &Tensor, d: usize, d_v: usize) -> bool {
+    let dt = q.dtype();
+    std::env::var("JACOBI_CUDNN_FMHA").ok().as_deref() != Some("0")
+        && !crate::runtime::deterministic()
+        && matches!(dt, Dtype::BF16 | Dtype::F16)
+        && k.dtype() == dt
+        && v.dtype() == dt
+        && d == d_v
+        && (16..=256).contains(&d)
+        && d % 8 == 0
+        && crate::runtime::backend_name().ok().as_deref() == Some("cuda")
+}
+
+/// Which attention a cuDNN call of the chunked path computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// Causal over whole documents: output tokens, and split prefixes up to each token.
+    Causal,
+    /// Bidirectional over the prefixes left whole.
+    Whole,
+    /// Each chunk of a split prefix in reverse order: the keys after each token in its chunk.
+    Later,
+}
+
+/// One cuDNN call of the chunked path with its maps.
+#[derive(Clone)]
+struct ChunkedCall {
+    call: CudnnRagged,
+    maps: RaggedMaps,
+    part: Part,
+    rows: usize,
+    slots: usize,
+    row_len: usize,
+}
+
+impl ChunkedCall {
+    fn new(
+        segments: &PackedSegments,
+        maps: &RaggedMaps,
+        part: Part,
+        shape: [usize; 6],
+        dt: Dtype,
+        scale: f64,
+    ) -> Self {
+        let [b, t, h_q, h_kv, d, d_v] = shape;
+        let rows = segments.rows();
+        let row_len = b * t / rows;
+        Self {
+            call: CudnnRagged::new(
+                segments,
+                [rows, row_len, h_q, h_kv, d, d_v],
+                dt,
+                part != Part::Whole,
+                scale,
+            ),
+            maps: maps.clone(),
+            part,
+            rows,
+            slots: segments.max_segments(),
+            row_len,
+        }
+    }
+
+    fn view(&self, x: &Tensor) -> Tensor {
+        let s = x.shape();
+        x.reshape(&[self.rows, self.row_len, s[2], s[3]])
+    }
+
+    /// The call's output `[B, T, H_q, D]` in its own token order, zero at positions it has no
+    /// query for, and each token's (batch order) log-sum-exp `[B * T, H_q]`, `-inf` where none.
+    fn forward(&self, q: &Tensor, k: &Tensor, v: &Tensor) -> (Tensor, Tensor) {
+        let s = q.shape();
+        let (o, stats) = self
+            .call
+            .forward(&self.view(q), &self.view(k), &self.view(v));
+        let o = o.reshape(&s);
+        let keep = self.maps.queries.reshape(&[s[0], s[1], 1, 1]);
+        let o = Tensor::where_select(&keep, &o, &Tensor::zeros_like(&o));
+        let h = s[2];
+        let n = self.rows * self.slots * self.row_len;
+        let rows = stats.permute(&[0, 2, 1]).reshape(&[n, h]);
+        let rows = Tensor::concat(
+            &[&rows, &Tensor::full(&[1, h], f64::NEG_INFINITY, Dtype::F32)],
+            0,
+        );
+        (o, rows.take(&self.maps.stat_of_token))
+    }
+
+    /// `(dq, dk, dv)` in f32 and in the call's own token order, zero where it has no query
+    /// (`dq`) or key (`dk`, `dv`), given the attention's output `o` (call order) and
+    /// log-sum-exp `lse` (`[B * T, H_q]`, batch order).
+    fn backward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        o: &Tensor,
+        lse: &Tensor,
+        dout: &Tensor,
+    ) -> (Tensor, Tensor, Tensor) {
+        let s = q.shape();
+        let (b, t, h) = (s[0], s[1], s[2]);
+        let padded = Tensor::concat(&[lse, &Tensor::zeros(&[1, h])], 0);
+        let stats = padded
+            .take(&self.maps.token_of_stat)
+            .reshape(&[self.rows * self.slots, self.row_len, h])
+            .permute(&[0, 2, 1]);
+        let at_q = self.maps.queries.reshape(&[b, t, 1, 1]);
+        let dout = Tensor::where_select(&at_q, dout, &Tensor::zeros_like(dout));
+        let (dq, dk, dv) = self.call.backward(
+            &self.view(q),
+            &self.view(k),
+            &self.view(v),
+            &stats,
+            &self.view(&dout),
+            &self.view(o),
+        );
+        let at_kv = self.maps.keys.reshape(&[b, t, 1, 1]);
+        let keep = |g: Tensor, at: &Tensor, like: &Tensor| {
+            let g = g.reshape(&like.shape()).to_f32();
+            Tensor::where_select(at, &g, &Tensor::zeros_like(&g))
+        };
+        (keep(dq, &at_q, q), keep(dk, &at_kv, k), keep(dv, &at_kv, v))
+    }
+}
+
+/// [`flash_attention_documents`] over [`Documents::chunked`].
+fn chunked_documents_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    documents: &Documents,
+    chunks: &PrefixChunks,
+    scale: Option<f64>,
+) -> Tensor {
+    let (qs, ks, vs) = (q.shape(), k.shape(), v.shape());
+    if qs.len() != 4 || ks.len() != 4 || vs.len() != 4 {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "flash_attention_documents expects 4D BTNH tensors, got q={qs:?}, k={ks:?}, v={vs:?}"
+        )));
+    }
+    let (b, t, h_q, d) = (qs[0], qs[1], qs[2], qs[3]);
+    let (h_kv, d_v) = (ks[2], vs[3]);
+    if h_kv == 0 || h_q % h_kv != 0 || ks[3] != d || vs[2] != h_kv || ks[1] != t || vs[1] != t {
+        return Tensor::from_error(crate::error::Error::msg(format!(
+            "flash_attention_documents shape mismatch: q={qs:?}, k={ks:?}, v={vs:?}"
+        )));
+    }
+    let scale_val = scale.unwrap_or_else(|| 1.0 / (d as f64).sqrt());
+    if d < d_v {
+        let pad = (d_v - d) as i64;
+        let qp = q.pad(&[(0, 0), (0, 0), (0, 0), (0, pad)], 0.0);
+        let kp = k.pad(&[(0, 0), (0, 0), (0, 0), (0, pad)], 0.0);
+        return chunked_documents_attention(&qp, &kp, v, documents, chunks, Some(scale_val));
+    }
+    if !cudnn_ragged_applies(q, k, v, d, d_v) {
+        return chunked_dense_attention(q, k, v, documents, chunks, scale_val);
+    }
+    let dt = q.dtype();
+    let shape = [b, t, h_q, h_kv, d, d_v];
+    let mut calls = Vec::new();
+    for (layouts, maps, part) in [
+        (&documents.causal, &chunks.causal_maps, Part::Causal),
+        (&documents.prefix, &chunks.prefix_maps, Part::Whole),
+        (&chunks.later, &chunks.later_maps, Part::Later),
+    ] {
+        for (segs, m) in layouts.iter().zip(maps) {
+            calls.push(ChunkedCall::new(segs, m, part, shape, dt, scale_val));
+        }
+    }
+    let total = b * t;
+    let reversed = chunks.reversed.clone();
+    let reverse = move |x: &Tensor| {
+        let s = x.shape();
+        x.reshape(&[total, s[2], s[3]]).take(&reversed).reshape(&s)
+    };
+    let reverse_b = reverse.clone();
+    let streamed = chunks.streamed.reshape(&[total, 1]);
+    let whole = chunks.whole.reshape(&[total, 1]);
+    let whole4 = chunks.whole.reshape(&[b, t, 1, 1]);
+    let calls_b = calls.clone();
+    let band = chunks.band.clone();
+    let band_b = band.clone();
+
+    crate::transform::custom_vjp(
+        &(q.clone(), k.clone(), v.clone()),
+        move |(qi, ki, vi)| {
+            let (qr, kr, vr) = (reverse(&qi), reverse(&ki), reverse(&vi));
+            let neg_inf = Tensor::full(&[total, h_q], f64::NEG_INFINITY, Dtype::F32);
+            let mut outs = [None, None, None];
+            let mut lses = [neg_inf.clone(), neg_inf.clone(), neg_inf];
+            for c in &calls {
+                let (o, lse) = if c.part == Part::Later {
+                    c.forward(&qr, &kr, &vr)
+                } else {
+                    c.forward(&qi, &ki, &vi)
+                };
+                let i = c.part as usize;
+                outs[i] = Some(match outs[i].take() {
+                    Some(acc) => acc + o,
+                    None => o,
+                });
+                lses[i] = lses[i].maximum(&lse);
+            }
+            let flat = |o: Option<Tensor>, later: bool| match o {
+                Some(o) => {
+                    let o = if later { reverse(&o) } else { o };
+                    o.reshape(&[total, h_q, d_v]).to_f32()
+                }
+                None => Tensor::zeros(&[total, h_q, d_v]),
+            };
+            let [o_c, o_w, o_l] = outs;
+            let (o_c, o_w, mut o_l) = (flat(o_c, false), flat(o_w, false), flat(o_l, true));
+            let [lse_c, lse_w, mut lse_l] = lses;
+            // Short chunks: the band (a token is in the band or in a later call, never both).
+            if let Some(band) = &band {
+                let (o_b, lse_b) = band.forward(&qi, &ki, &vi, scale_val);
+                o_l = o_l + o_b;
+                lse_l = lse_l.maximum(&lse_b);
+            }
+            // Split prefixes: the causal row (finite: it holds the query's own key) merged with
+            // the later keys of the chunk.
+            let top = Tensor::where_select(
+                &streamed,
+                &lse_c.maximum(&lse_l),
+                &Tensor::zeros(&[total, h_q]),
+            );
+            let w_c = (&lse_c - &top).exp();
+            let w_l = (&lse_l - &top).exp();
+            let sum = &w_c + &w_l;
+            let lse_s = &top + &sum.log();
+            let o_s = (&o_c * &w_c.unsqueeze(2) + &o_l * &w_l.unsqueeze(2)) / sum.unsqueeze(2);
+            let o = Tensor::where_select(
+                &streamed.unsqueeze(2),
+                &o_s,
+                &Tensor::where_select(&whole.unsqueeze(2), &o_w, &o_c),
+            );
+            let lse = Tensor::where_select(
+                &streamed,
+                &lse_s,
+                &Tensor::where_select(&whole, &lse_w, &lse_c),
+            );
+            let o = o.reshape(&[b, t, h_q, d_v]).cast(dt);
+            (o.clone(), (qi, ki, vi, o, lse))
+        },
+        move |(qi, ki, vi, o, lse), dout| {
+            let dout = dout.cast(dt);
+            let zero = Tensor::zeros_like(&dout);
+            let d_causal = Tensor::where_select(&whole4, &zero, &dout);
+            let d_whole = Tensor::where_select(&whole4, &dout, &zero);
+            let rev = |x: &Tensor| reverse_b(x);
+            let (qr, kr, vr, or, dr) = (rev(&qi), rev(&ki), rev(&vi), rev(&o), rev(&dout));
+            let mut grads = [None, None];
+            for c in &calls_b {
+                let g = match c.part {
+                    Part::Causal => c.backward(&qi, &ki, &vi, &o, &lse, &d_causal),
+                    Part::Whole => c.backward(&qi, &ki, &vi, &o, &lse, &d_whole),
+                    Part::Later => c.backward(&qr, &kr, &vr, &or, &lse, &dr),
+                };
+                let i = (c.part == Part::Later) as usize;
+                grads[i] = Some(match grads[i].take() {
+                    Some((gq, gk, gv)) => (gq + g.0, gk + g.1, gv + g.2),
+                    None => g,
+                });
+            }
+            let [own, later] = grads;
+            let (mut dq, mut dk, mut dv) = own.unwrap_or_else(|| {
+                (
+                    Tensor::zeros(&qi.shape()),
+                    Tensor::zeros(&ki.shape()),
+                    Tensor::zeros(&vi.shape()),
+                )
+            });
+            if let Some((gq, gk, gv)) = later {
+                dq = dq + rev(&gq);
+                dk = dk + rev(&gk);
+                dv = dv + rev(&gv);
+            }
+            if let Some(band) = &band_b {
+                let lse = lse.reshape(&[total, h_q]);
+                let (gq, gk, gv) = band.backward(&qi, &ki, &vi, &o, &lse, &dout, scale_val);
+                dq = dq + gq;
+                dk = dk + gk;
+                dv = dv + gv;
+            }
+            (dq.cast(dt), dk.cast(dt), dv.cast(dt))
+        },
+    )
+}
+
+/// The dense-mask reference of [`chunked_documents_attention`] (CPU, Metal, f32, deterministic
+/// mode).
+fn chunked_dense_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    documents: &Documents,
+    chunks: &PrefixChunks,
+    scale: f64,
+) -> Tensor {
+    let s = q.shape();
+    let (b, t) = (s[0], s[1]);
+    let at_q = |x: &Tensor| x.reshape(&[b, 1, t, 1]);
+    let at_k = |x: &Tensor| x.reshape(&[b, 1, 1, t]);
+    let doc = &chunks.document;
+    let pre = &documents.is_prefix;
+    let qp = Tensor::arange(0.0, t as f64, 1.0).reshape(&[1, 1, t, 1]);
+    let kp = Tensor::arange(0.0, t as f64, 1.0).reshape(&[1, 1, 1, t]);
+    let same = at_q(doc)
+        .eq_tensor(&at_k(doc))
+        .logical_and(&at_q(&doc.ge_scalar(0.0)));
+    let in_prefix = at_q(pre)
+        .logical_and(&at_k(pre))
+        .logical_and(&at_k(&chunks.chunk).le(&at_q(&chunks.chunk)));
+    let after_prefix = at_q(&pre.logical_not()).logical_and(&kp.le(&qp));
+    let allowed = same.logical_and(&in_prefix.logical_or(&after_prefix));
+    let out = flash_attention_masked(
+        &q.permute(&[0, 2, 1, 3]),
+        &k.permute(&[0, 2, 1, 3]),
+        &v.permute(&[0, 2, 1, 3]),
+        Some(&allowed),
+        None,
+        None,
+        Some(scale),
+    )
+    .permute(&[0, 2, 1, 3]);
+    let keep = doc.ge_scalar(0.0).reshape(&[b, t, 1, 1]);
+    Tensor::where_select(&keep, &out, &Tensor::zeros_like(&out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1783,19 +3036,9 @@ pub(crate) fn flash_attention_packed(
         let kp = k.pad(&[(0, 0), (0, 0), (0, 0), (0, pad)], 0.0);
         return flash_attention_packed(&qp, &kp, v, segments, causal, Some(scale_val));
     }
-    let m = segments.max_segments();
     let q_cov = segments.covered(b, t, true);
     let dt = q.dtype();
-    let use_cudnn = std::env::var("JACOBI_CUDNN_FMHA").ok().as_deref() != Some("0")
-        && !crate::runtime::deterministic()
-        && matches!(dt, Dtype::BF16 | Dtype::F16)
-        && k.dtype() == dt
-        && v.dtype() == dt
-        && d == d_v
-        && (16..=256).contains(&d)
-        && d % 8 == 0
-        && crate::runtime::backend_name().ok().as_deref() == Some("cuda");
-    if !use_cudnn {
+    if !cudnn_ragged_applies(q, k, v, d, d_v) {
         let qseg = segments.segment_ids(b, t, true);
         let kseg = segments.segment_ids(b, s, false);
         let mut allowed = qseg
@@ -1842,42 +3085,16 @@ pub(crate) fn flash_attention_packed(
         return out.reshape(&[b, t, h_q, d_v]);
     }
     let kv_cov = segments.covered(b, s, false);
-    let elem = |x: &Tensor, stride: usize| x * &Tensor::scalar_i32(stride as i32);
-    let q_off = elem(&segments.q_offsets, h_q * d);
-    let kv_off = elem(&segments.kv_offsets, h_kv * d);
-    let q_len = segments.q_seqlen.clone();
-    let kv_len = segments.kv_seqlen.clone();
-    let fwd_cfg = packed_backend_config(b, h_q, t, s, scale_val, causal, m, false);
-    let bwd_cfg = packed_backend_config(b, h_q, t, s, scale_val, causal, m, true);
-    let row = vec![3i64, 2, 1, 0];
-    let seg_layouts = vec![vec![1i64, 0], vec![1, 0], vec![1, 0], vec![1, 0]];
-    let (q_off_b, kv_off_b, q_len_b, kv_len_b) =
-        (q_off.clone(), kv_off.clone(), q_len.clone(), kv_len.clone());
+    let call = CudnnRagged::new(segments, [b, t, h_q, h_kv, d, d_v], dt, causal, scale_val);
+    let call_b = call.clone();
     let (q_cov_b, kv_cov_b) = (q_cov.clone(), kv_cov.clone());
 
     crate::transform::custom_vjp(
         &(q.clone(), k.clone(), v.clone()),
         move |(qi, ki, vi)| {
-            let mut layouts = vec![row.clone(), row.clone(), row.clone()];
-            layouts.extend(seg_layouts.clone());
-            let outs = crate::ffi::custom_call_with_layouts(
-                "__cudnn$fmhaSoftmax",
-                &[&qi, &ki, &vi, &q_len, &kv_len, &q_off, &kv_off],
-                &[
-                    (&[b, h_q, t, d_v], dt),
-                    (&[b * m, h_q, t], Dtype::F32),
-                    (&[0usize], Dtype::U8),
-                ],
-                &fwd_cfg,
-                2,
-                false,
-                Some(layouts),
-                Some(vec![vec![3, 1, 2, 0], vec![2, 1, 0], vec![0]]),
-            );
-            let o = outs[0].permute(&[0, 2, 1, 3]);
+            let (o, stats) = call.forward(&qi, &ki, &vi);
             let o =
                 Tensor::where_select(&q_cov.reshape(&[b, t, 1, 1]), &o, &Tensor::zeros_like(&o));
-            let stats = outs[1].clone();
             (o.clone(), (qi, ki, vi, stats, o))
         },
         move |(qi, ki, vi, stats, o), dout| {
@@ -1886,42 +3103,9 @@ pub(crate) fn flash_attention_packed(
                 &dout.cast(dt),
                 &Tensor::zeros(&[b, t, h_q, d_v]).cast(dt),
             );
-            let mut layouts = vec![
-                vec![3i64, 2, 1, 0],
-                vec![3, 2, 1, 0],
-                vec![3, 2, 1, 0],
-                vec![2, 1, 0],
-                vec![3, 2, 1, 0],
-                vec![3, 2, 1, 0],
-            ];
-            layouts.extend(vec![vec![1i64, 0], vec![1, 0], vec![1, 0], vec![1, 0]]);
-            let g = crate::ffi::custom_call_with_layouts(
-                "__cudnn$fmhaSoftmaxBackward",
-                &[
-                    &qi, &ki, &vi, &stats, &dout, &o, &q_len_b, &kv_len_b, &q_off_b, &kv_off_b,
-                ],
-                &[
-                    (&[b, h_q, t, d], dt),
-                    (&[b, h_kv, s, d], dt),
-                    (&[b, h_kv, s, d_v], dt),
-                    (&[0usize], Dtype::U8),
-                ],
-                &bwd_cfg,
-                2,
-                false,
-                Some(layouts),
-                Some(vec![
-                    vec![3, 1, 2, 0],
-                    vec![3, 1, 2, 0],
-                    vec![3, 1, 2, 0],
-                    vec![0],
-                ]),
-            );
+            let (dq, dk, dv) = call_b.backward(&qi, &ki, &vi, &stats, &dout, &o);
             let keep_q = q_cov_b.reshape(&[b, t, 1, 1]);
             let keep_kv = kv_cov_b.reshape(&[b, s, 1, 1]);
-            let dq = g[0].permute(&[0, 2, 1, 3]);
-            let dk = g[1].permute(&[0, 2, 1, 3]);
-            let dv = g[2].permute(&[0, 2, 1, 3]);
             (
                 Tensor::where_select(&keep_q, &dq, &Tensor::zeros_like(&dq)),
                 Tensor::where_select(&keep_kv, &dk, &Tensor::zeros_like(&dk)),
@@ -1929,4 +3113,139 @@ pub(crate) fn flash_attention_packed(
             )
         },
     )
+}
+
+/// One of cuDNN's ragged flash attention calls (`__cudnn$fmhaSoftmax` and its backward) over a
+/// [`PackedSegments`] layout whose rows are the tensors' rows: `q`/`k`/`v`, the output and the
+/// gradients in `BTNH` layout, and the softmax statistics `[rows * slots, H_q, T]` f32, the
+/// natural-log sum of exponentials of each query's scaled scores, at the query's position within
+/// its segment. Outputs are unmasked: positions outside every segment hold whatever cuDNN leaves
+/// there.
+#[derive(Clone)]
+struct CudnnRagged {
+    shape: [usize; 6],
+    dt: Dtype,
+    slots: usize,
+    q_off: Tensor,
+    kv_off: Tensor,
+    q_len: Tensor,
+    kv_len: Tensor,
+    fwd_cfg: String,
+    bwd_cfg: String,
+}
+
+impl CudnnRagged {
+    /// `shape` is `[B, T, H_q, H_kv, D, D_v]` with `B` the layout's rows (`D == D_v`).
+    fn new(
+        segments: &PackedSegments,
+        shape: [usize; 6],
+        dt: Dtype,
+        causal: bool,
+        scale: f64,
+    ) -> Self {
+        let [b, t, h_q, h_kv, d, _] = shape;
+        let m = segments.max_segments();
+        let elem = |x: &Tensor, stride: usize| x * &Tensor::scalar_i32(stride as i32);
+        Self {
+            shape,
+            dt,
+            slots: m,
+            q_off: elem(&segments.q_offsets, h_q * d),
+            kv_off: elem(&segments.kv_offsets, h_kv * d),
+            q_len: segments.q_seqlen.clone(),
+            kv_len: segments.kv_seqlen.clone(),
+            fwd_cfg: packed_backend_config(b, h_q, t, t, scale, causal, m, false),
+            bwd_cfg: packed_backend_config(b, h_q, t, t, scale, causal, m, true),
+        }
+    }
+
+    /// The output `[B, T, H_q, D_v]` and the softmax statistics.
+    fn forward(&self, q: &Tensor, k: &Tensor, v: &Tensor) -> (Tensor, Tensor) {
+        let [b, t, h_q, _, _, d_v] = self.shape;
+        let row = vec![3i64, 2, 1, 0];
+        let mut layouts = vec![row.clone(), row.clone(), row];
+        layouts.extend(vec![vec![1i64, 0], vec![1, 0], vec![1, 0], vec![1, 0]]);
+        let outs = crate::ffi::custom_call_with_layouts(
+            "__cudnn$fmhaSoftmax",
+            &[
+                q,
+                k,
+                v,
+                &self.q_len,
+                &self.kv_len,
+                &self.q_off,
+                &self.kv_off,
+            ],
+            &[
+                (&[b, h_q, t, d_v], self.dt),
+                (&[b * self.slots, h_q, t], Dtype::F32),
+                (&[0usize], Dtype::U8),
+            ],
+            &self.fwd_cfg,
+            2,
+            false,
+            Some(layouts),
+            Some(vec![vec![3, 1, 2, 0], vec![2, 1, 0], vec![0]]),
+        );
+        (outs[0].permute(&[0, 2, 1, 3]), outs[1].clone())
+    }
+
+    /// `(dq, dk, dv)` from the statistics `stats` and output `o` of the attention being
+    /// differentiated and the output gradient `dout` (all in the forward's layouts).
+    fn backward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        stats: &Tensor,
+        dout: &Tensor,
+        o: &Tensor,
+    ) -> (Tensor, Tensor, Tensor) {
+        let [b, t, h_q, h_kv, d, d_v] = self.shape;
+        let mut layouts = vec![
+            vec![3i64, 2, 1, 0],
+            vec![3, 2, 1, 0],
+            vec![3, 2, 1, 0],
+            vec![2, 1, 0],
+            vec![3, 2, 1, 0],
+            vec![3, 2, 1, 0],
+        ];
+        layouts.extend(vec![vec![1i64, 0], vec![1, 0], vec![1, 0], vec![1, 0]]);
+        let g = crate::ffi::custom_call_with_layouts(
+            "__cudnn$fmhaSoftmaxBackward",
+            &[
+                q,
+                k,
+                v,
+                stats,
+                dout,
+                o,
+                &self.q_len,
+                &self.kv_len,
+                &self.q_off,
+                &self.kv_off,
+            ],
+            &[
+                (&[b, h_q, t, d], self.dt),
+                (&[b, h_kv, t, d], self.dt),
+                (&[b, h_kv, t, d_v], self.dt),
+                (&[0usize], Dtype::U8),
+            ],
+            &self.bwd_cfg,
+            2,
+            false,
+            Some(layouts),
+            Some(vec![
+                vec![3, 1, 2, 0],
+                vec![3, 1, 2, 0],
+                vec![3, 1, 2, 0],
+                vec![0],
+            ]),
+        );
+        (
+            g[0].permute(&[0, 2, 1, 3]),
+            g[1].permute(&[0, 2, 1, 3]),
+            g[2].permute(&[0, 2, 1, 3]),
+        )
+    }
 }
