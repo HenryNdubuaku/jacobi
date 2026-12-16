@@ -52,6 +52,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 - `Tensor::from_i8`, `Tensor::from_i16`, `Tensor::from_u8`, `Tensor::from_i32`, `Tensor::from_i64`, `Tensor::from_bool`
 - Direct-to-device uploads: `Tensor::from_host_on(&host, dev)`, `Tensor::from_raw_bytes_on(bytes, shape, dtype, dev)`, `Tensor::from_{f32,f64,f16,bf16,i8,i16,i32,i64,u8,u32,bool}_on(..., dev) -> Result<Tensor>`
 - `Tensor::from_host(host: &HostTensor)`, `Tensor::from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Tensor>`
+- `Tensor::from_host_owned_on(host: HostTensor, dev) -> Result<Tensor>`: no host copy and no wait (the engine keeps `host` until its transfer is done)
 - `Tensor::spec(shape: &[usize], dtype: Dtype)` (zero-allocation AOT placeholder)
 - `Tensor::scalar(v: f64)`, `Tensor::scalar_f32`, `Tensor::scalar_f64`, `Tensor::scalar_i32`, `Tensor::scalar_i64`
 - `Tensor::zeros(shape)`, `Tensor::ones(shape)`, `Tensor::full(shape, val: f64, dtype)`, `t.zeros_like()`, `t.ones_like()`, `t.full_like(val: f64)`
@@ -80,7 +81,7 @@ and (under default `hf` feature) `hub` and `Tokenizer`.
 
 ## 5. Transforms (`jacobi::transform`)
 
-- Compilation: `jit(f)` (`.donate(bool)`, `.autocast(dt)`, `.compile_for(&spec)?`, `.call(inp)?`, `.call_async(inp)?`, `.mlir(&ex)?`), `jit_autocast(dt, f)`, `jit_on(&eng, f)`, `PendingCall<O>` (`.wait()?`, `.outputs()?` for the outputs before the call finishes, with a `CallCompletion`), `eval(f)`, `eval_shape(&inp, f)`, `with_autocast(dt, f)`
+- Compilation: `jit(f)` (`.donate(bool)`, `.autocast(dt)`, `.compile_for(&spec)?`, `.call(inp)?` (returns once queued; reading an output waits), `.call_async(inp)?`, `.mlir(&ex)?`), `jit_autocast(dt, f)`, `jit_on(&eng, f)`, `PendingCall<O>` (`.wait()?`, `.outputs()?` for the outputs before the call finishes, with a `CallCompletion`), `eval(f)`, `eval_shape(&inp, f)`, `with_autocast(dt, f)`
 - Autodiff: `grad(f, &p)`, `value_and_grad(f, &p)`, `efficient_grad(f, &p, rank)`, `efficient_grad_with(f, &p, cfg)`, `value_and_efficient_grad(f, &p, rank)`, `value_and_efficient_grad_with`, `value_and_efficient_grad_warm`, `jvp`, `jacfwd`, `hvp`, `hessian`, `jacobian`, `checkpoint` / `remat`, `custom_vjp`, `vmap`
 - Control flow: `for_loop(steps, init, |step, st| ...)`, `for_loop_selective`, `for_loop_auto`, `scan(&xs, init, |carry, x_t| (next, y))`, `scan_selective`, `scan_auto`, `auto_ckpt_steps(steps, &sample_state)`, `map_chunks(chunk_size, &inputs, |chunk| ...)`, `while_loop(init, cond, body)`, `cond(&pred, &op, on_true, on_false)`, `switch(&idx, &op, &[...])`
 - Multi-device and SPMD: `Sharded<M>` (`from_shards`, `from_fn`, `replicate`, `replicate_n`, `unreplicate`, `map`, `try_map`, `into_map`, `try_into_map`, `zip`, `zip3`, `unzip`, `unzip3`), `pmap` (`.call`, `.call_sharded`), `pmap_on`, `replicate`, `replicate_n`, `unreplicate`, `shard_batch`, `shard_batch_n`, `gather_shards`, `psum`, `pmean`, `pmax`, `pmin`, `all_gather`, `replica_id`, `Mesh::new` / `Mesh::data_parallel` / `Mesh::hybrid_dp_ep`, `PartitionSpec`, `NamedSharding`, `with_sharding_constraint`, `shard_map` (`.call`, `.call_sharded`, `.call_sharded_handle`, `.compile_for`), `shard_map_on`, `axis_index`, `psum_axis`, `pmean_axis`, `pmax_axis`, `pmin_axis`, `all_gather_axis`, `all_to_all_axis(&t, axis_name, split_dim, concat_dim)`, `barrier`, `barrier_on`

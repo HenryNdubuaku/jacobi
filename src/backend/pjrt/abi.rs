@@ -914,6 +914,9 @@ pub(super) unsafe extern "C" fn pjrt_kv_put_cb(
     }
 }
 
+/// `PJRT_HostBufferSemantics_kImmutableOnlyDuringCall`: the plugin copies the host data before
+/// the call returns, so the transfer itself can finish later.
+pub(super) const HOST_BUFFER_IMMUTABLE_ONLY_DURING_CALL: c_uint = 0;
 pub(super) const HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES: c_uint = 1;
 
 pub(super) fn pb_write_varint(out: &mut Vec<u8>, mut v: u64) {

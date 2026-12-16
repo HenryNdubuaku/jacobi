@@ -43,6 +43,7 @@ pub enum Precision {
 | Typed slices | `Tensor::from_f32(&[f32], &[usize])`, `from_f64`, `from_i8`, `from_i16`, `from_i32`, `from_i64`, `from_u8`, `from_bool`, `from_f16(&[u16], &[usize]) -> Result<Tensor>`, `from_bf16(&[u16], &[usize]) -> Result<Tensor>` | Upload host slice with static shape |
 | Direct-to-device | `Tensor::from_host_on(&HostTensor, dev)`, `from_raw_bytes_on(&[u8], &[usize], Dtype, dev)`, `from_{f32,f64,f16,bf16,i8,i16,i32,i64,u8,u32,bool}_on(..., dev) -> Result<Tensor>` | Upload directly to target `device_idx` without bouncing through device 0 |
 | Host / raw bytes | `Tensor::from_host(&HostTensor)`, `Tensor::from_raw_bytes(&[u8], &[usize], Dtype) -> Result<Tensor>` | Zero-copy or raw byte buffer upload |
+| Owned upload | `Tensor::from_host_owned_on(HostTensor, dev) -> Result<Tensor>` | Upload read in place by the transfer, with no host copy and no wait; the engine keeps the `HostTensor` until the transfer is done (large inputs uploaded while the device is busy) |
 | AOT placeholder | `Tensor::spec(&[usize], Dtype)` | Zero-allocation shape/dtype placeholder for `compile_for` |
 | Scalars | `Tensor::scalar(f64)`, `scalar_f32`, `scalar_f64`, `scalar_i32`, `scalar_i64`, `constant(f64, Dtype)` | Rank-0 scalar tensor |
 | Fills | `Tensor::zeros(&[usize])`, `ones`, `full(&[usize], f64, Dtype)` | Filled constant tensors |

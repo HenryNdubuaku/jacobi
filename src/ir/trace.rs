@@ -474,13 +474,23 @@ pub fn flush_lazy_graph() {
         buf_refs.push(rng_buf);
     }
 
-    let mut outputs = match engine.run_buffer_refs(&exec, &buf_refs) {
+    let (mut outputs, event) = match engine.run_buffers_async(&exec, &buf_refs) {
         Ok(o) => o,
         Err(e) => {
             fail_all(e);
             return;
         }
     };
+    drop(buf_refs);
+    // The outputs are returned while the computation runs (reading one waits for it); the
+    // executable and the buffers made for this computation alone are held until it is done.
+    if let Err(e) = engine.hold_until_done(
+        event.into_iter().collect(),
+        Box::new((exec, scalar_bufs, owned_rng)),
+    ) {
+        fail_all(e);
+        return;
+    }
     LAZY_FLUSH_COUNT.with(|c| c.set(c.get() + 1));
 
     if !debug_meta.is_empty() {

@@ -118,6 +118,11 @@ pub struct PendingEvent {
 }
 
 impl PendingEvent {
+    /// Takes ownership of `ptr` (null: an event that is already ready).
+    pub(super) fn from_raw(api: Api, ptr: *mut PJRT_Event) -> Self {
+        Self { api, ptr }
+    }
+
     pub fn is_ready(&self) -> Result<bool> {
         if self.ptr.is_null() {
             return Ok(true);
@@ -334,9 +339,24 @@ impl LoadedExecutable {
     }
 
     pub fn execute_multi(&self, per_device_inputs: &[Vec<&Buffer>]) -> Result<Vec<Vec<Buffer>>> {
+        let (outputs, events) = self.execute_multi_async(per_device_inputs)?;
+        for ev in events {
+            ev.wait()?;
+        }
+        Ok(outputs)
+    }
+
+    /// Queues the computation on every device and returns its outputs at once, with one
+    /// completion event per device. The outputs' buffers become ready when the computation is
+    /// done: another computation that reads them is queued behind it, and copying one to the host
+    /// waits for it.
+    pub fn execute_multi_async(
+        &self,
+        per_device_inputs: &[Vec<&Buffer>],
+    ) -> Result<(Vec<Vec<Buffer>>, Vec<PendingEvent>)> {
         let num_devices = per_device_inputs.len();
         if num_devices == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let num_args = per_device_inputs[0].len();
         let num_outputs = self.num_outputs;
@@ -352,8 +372,8 @@ impl LoadedExecutable {
         let mut complete_events: Vec<*mut PJRT_Event> = vec![ptr::null_mut(); num_devices];
 
         // SAFETY: `self.ptr` and all per-device `PJRT_Buffer` handles are live; pointer arrays and
-        // zeroed `PJRT_ExecuteOptions` outlive `exec_fn`; every completion event is awaited and every
-        // output buffer is wrapped in an owning `Buffer`.
+        // zeroed `PJRT_ExecuteOptions` outlive `exec_fn`; every completion event is wrapped in an
+        // owning `PendingEvent` and every output buffer in an owning `Buffer`.
         unsafe {
             let exec_fn = self
                 .client
@@ -378,11 +398,14 @@ impl LoadedExecutable {
             };
             self.client.api().check_err(exec_fn(&mut args))?;
 
-            for ev in complete_events {
-                if !ev.is_null() {
-                    self.client.api().await_event(ev)?;
-                }
-            }
+            let events: Vec<PendingEvent> = complete_events
+                .into_iter()
+                .filter(|ev| !ev.is_null())
+                .map(|ptr| PendingEvent {
+                    api: self.client.api(),
+                    ptr,
+                })
+                .collect();
             let mut all_out = Vec::with_capacity(num_devices);
             for dev_ptrs in out_vecs {
                 let mut dev_bufs = Vec::with_capacity(num_outputs);
@@ -396,7 +419,7 @@ impl LoadedExecutable {
                 }
                 all_out.push(dev_bufs);
             }
-            Ok(all_out)
+            Ok((all_out, events))
         }
     }
 }

@@ -2,8 +2,9 @@ use super::host::{
     HostData, HostTensor, f4e2m1fn_to_f32, f8e4m3fn_to_f32, f8e8m0fnu_to_f32, f16_to_f32,
     slice_as_bytes, slice_as_bytes_mut,
 };
+use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -272,6 +273,11 @@ struct EngineInner {
     cache_dir: Option<PathBuf>,
     max_disk_cache_bytes: u64,
     api: Api,
+    /// Calls still running on the devices, oldest first (see [`Engine::hold_until_done`]).
+    in_flight: RefCell<VecDeque<InFlight>>,
+    /// Host data of uploads still being read, oldest first (see
+    /// [`Engine::upload_owned_on_device`]).
+    uploads: RefCell<VecDeque<InFlight>>,
     client: RefCell<Client>,
     exec_cache: RefCell<ExecCache>,
     compile_count: Cell<u64>,
@@ -279,7 +285,45 @@ struct EngineInner {
 
 impl Drop for EngineInner {
     fn drop(&mut self) {
+        // Wait for the calls and uploads still running before anything they use is released.
+        self.in_flight.borrow_mut().clear();
+        self.uploads.borrow_mut().clear();
         self.exec_cache.borrow_mut().clear();
+    }
+}
+
+/// A call queued on the devices: its completion events, then what it reads (its input buffers),
+/// held until the events are ready. Dropping it waits for the events first.
+struct InFlight {
+    events: Vec<PendingEvent>,
+    _hold: Box<dyn Any>,
+}
+
+impl InFlight {
+    fn is_done(&self) -> bool {
+        self.events.iter().all(|e| e.is_ready().unwrap_or(true))
+    }
+}
+
+/// The most calls [`Engine::hold_until_done`] keeps in flight. Queuing one more waits for the
+/// oldest to finish, so a loop that never reads a result cannot queue work (and the memory its
+/// outputs take) without bound.
+const MAX_IN_FLIGHT: usize = 16;
+
+/// `host`'s buffer type and bytes, as uploads read them.
+fn host_bytes(host: &HostTensor) -> (BufferType, &[u8]) {
+    match host.data() {
+        HostData::F32(v) => (BufferType::F32, slice_as_bytes(v)),
+        HostData::F64(v) => (BufferType::F64, slice_as_bytes(v)),
+        HostData::BF16(v) => (BufferType::BF16, slice_as_bytes(v)),
+        HostData::F16(v) => (BufferType::F16, slice_as_bytes(v)),
+        HostData::I8(v) => (BufferType::S8, slice_as_bytes(v)),
+        HostData::I16(v) => (BufferType::S16, slice_as_bytes(v)),
+        HostData::I32(v) => (BufferType::S32, slice_as_bytes(v)),
+        HostData::I64(v) => (BufferType::S64, slice_as_bytes(v)),
+        HostData::U8(v) => (BufferType::U8, slice_as_bytes(v)),
+        HostData::U32(v) => (BufferType::U32, slice_as_bytes(v)),
+        HostData::Bool(v) => (BufferType::Pred, slice_as_bytes(v)),
     }
 }
 
@@ -469,6 +513,8 @@ impl Engine {
                 cache_dir,
                 max_disk_cache_bytes: config.max_disk_cache_bytes,
                 api,
+                in_flight: RefCell::new(VecDeque::new()),
+                uploads: RefCell::new(VecDeque::new()),
                 client: RefCell::new(client),
                 exec_cache: RefCell::new(ExecCache::new(config.max_cached_executables)),
                 compile_count: Cell::new(0),
@@ -722,22 +768,38 @@ impl Engine {
     pub fn upload_on_device(&self, host: &HostTensor, device_idx: usize) -> Result<Buffer> {
         let dims: Vec<i64> = host.shape().iter().map(|&d| d as i64).collect();
         let client = self.inner.client.borrow().clone();
-        let (ty, bytes) = match host.data() {
-            HostData::F32(v) => (BufferType::F32, slice_as_bytes(v)),
-            HostData::F64(v) => (BufferType::F64, slice_as_bytes(v)),
-            HostData::BF16(v) => (BufferType::BF16, slice_as_bytes(v)),
-            HostData::F16(v) => (BufferType::F16, slice_as_bytes(v)),
-            HostData::I8(v) => (BufferType::S8, slice_as_bytes(v)),
-            HostData::I16(v) => (BufferType::S16, slice_as_bytes(v)),
-            HostData::I32(v) => (BufferType::S32, slice_as_bytes(v)),
-            HostData::I64(v) => (BufferType::S64, slice_as_bytes(v)),
-            HostData::U8(v) => (BufferType::U8, slice_as_bytes(v)),
-            HostData::U32(v) => (BufferType::U32, slice_as_bytes(v)),
-            HostData::Bool(v) => (BufferType::Pred, slice_as_bytes(v)),
-        };
+        let (ty, bytes) = host_bytes(host);
         client
             .buffer_from_host_on_device(bytes, ty, &dims, device_idx)
             .map_err(|e| Error::msg(format!("host-to-device transfer failed: {}", e)))
+    }
+
+    /// Uploads `host` to device `device_idx` without copying it on the host or waiting for the
+    /// transfer: the transfer reads `host`'s bytes in place, in order with the work already
+    /// queued on the device, and the engine keeps `host` until it is done. The way to upload
+    /// large inputs while the device is busy (a training step's next batches): the call costs
+    /// next to nothing on the host, whatever the size.
+    pub fn upload_owned_on_device(&self, host: HostTensor, device_idx: usize) -> Result<Buffer> {
+        let dims: Vec<i64> = host.shape().iter().map(|&d| d as i64).collect();
+        let client = self.inner.client.borrow().clone();
+        let (ty, bytes) = host_bytes(&host);
+        // SAFETY: `host` owns `bytes` (its heap data does not move with it) and is held below
+        // until `done` is ready.
+        let (buf, done) = unsafe { client.buffer_from_host_in_place(bytes, ty, &dims, device_idx) }
+            .map_err(|e| Error::msg(format!("host-to-device transfer failed: {}", e)))?;
+        let mut finished = Vec::new();
+        {
+            let mut q = self.inner.uploads.borrow_mut();
+            while q.front().is_some_and(InFlight::is_done) {
+                finished.extend(q.pop_front());
+            }
+            q.push_back(InFlight {
+                events: vec![done],
+                _hold: Box::new(host),
+            });
+        }
+        drop(finished);
+        Ok(buf)
     }
 
     pub fn upload_raw(&self, bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Buffer> {
@@ -1041,6 +1103,69 @@ impl Engine {
         executable
             .execute_multi(per_device_inputs)
             .map_err(|e| Error::msg(format!("XLA multi-device execution failed: {}", e)))
+    }
+
+    /// [`Engine::run_multi`] without waiting: the outputs at once, with one completion event per
+    /// device.
+    pub(crate) fn run_multi_async(
+        &self,
+        executable: &LoadedExecutable,
+        per_device_inputs: &[Vec<&Buffer>],
+    ) -> Result<(Vec<Vec<Buffer>>, Vec<PendingEvent>)> {
+        executable
+            .execute_multi_async(per_device_inputs)
+            .map_err(|e| Error::msg(format!("XLA multi-device execution failed: {}", e)))
+    }
+
+    /// Keeps `hold` (a queued call's input buffers) alive until every event in `events` is
+    /// ready, without waiting for them: a call can return its outputs while it still runs. Calls
+    /// found finished are released here, oldest first; past [`MAX_IN_FLIGHT`] calls, this waits
+    /// for the oldest.
+    pub(crate) fn hold_until_done(
+        &self,
+        events: Vec<PendingEvent>,
+        hold: Box<dyn Any>,
+    ) -> Result<()> {
+        let mut done = Vec::new();
+        let mut oldest = None;
+        {
+            let mut q = self.inner.in_flight.borrow_mut();
+            while q.front().is_some_and(InFlight::is_done) {
+                done.extend(q.pop_front());
+            }
+            q.push_back(InFlight {
+                events,
+                _hold: hold,
+            });
+            if q.len() > MAX_IN_FLIGHT {
+                oldest = q.pop_front();
+            }
+        }
+        // Released outside the borrow: dropping a buffer may run plugin callbacks.
+        drop(done);
+        if let Some(call) = oldest {
+            let InFlight { events, _hold } = call;
+            for e in events {
+                e.wait()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for every call queued on this engine's devices to finish (calls return their
+    /// outputs while they still run; reading an output waits only for the call that wrote it).
+    pub fn synchronize(&self) -> Result<()> {
+        let mut calls: Vec<InFlight> = self.inner.in_flight.borrow_mut().drain(..).collect();
+        calls.extend(self.inner.uploads.borrow_mut().drain(..));
+        let mut first_err = None;
+        for InFlight { events, _hold } in calls {
+            for e in events {
+                if let Err(err) = e.wait() {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     pub fn run_buffers(

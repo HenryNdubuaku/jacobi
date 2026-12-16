@@ -301,6 +301,16 @@ impl Tensor {
         ))
     }
 
+    /// Moves `host` onto device `device_idx` of the default engine without copying it on the
+    /// host or waiting for the transfer (see [`crate::runtime::Engine::upload_owned_on_device`]):
+    /// for inputs uploaded while the device is busy, such as a training step's next batches.
+    pub fn from_host_owned_on(host: HostTensor, device_idx: usize) -> Result<Self> {
+        let engine = crate::runtime::default_engine()?;
+        let (shape, dtype) = (host.shape().to_vec(), host.dtype());
+        let buf = engine.upload_owned_on_device(host, device_idx)?;
+        Ok(Self::from_device_buffer(engine, buf, shape, dtype))
+    }
+
     /// Uploads raw little-endian `bytes` with explicit `shape` and `dtype` to the default engine.
     pub fn from_raw_bytes(bytes: &[u8], shape: &[usize], dtype: Dtype) -> Result<Self> {
         Self::from_raw_bytes_on(bytes, shape, dtype, 0)

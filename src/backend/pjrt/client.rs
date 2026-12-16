@@ -6,9 +6,22 @@ use std::slice;
 use std::sync::{Mutex, OnceLock};
 
 use super::abi::*;
-use super::{Buffer, BufferType, DeviceInfo, LoadedExecutable, MemoryStats, NativeLogSilencer, dl};
+use super::{
+    Buffer, BufferType, DeviceInfo, LoadedExecutable, MemoryStats, NativeLogSilencer, PendingEvent,
+    dl,
+};
 use crate::backend::distributed::{DistributedConfig, KvStoreClient};
 use crate::error::{Error, Result};
+
+/// The largest upload `Client::buffer_from_host_on_device` returns from before its transfer
+/// is done (1 GiB); larger ones wait, so the plugin never stages a second copy of them.
+pub(crate) const ASYNC_UPLOAD_MAX_BYTES: usize = 1 << 30;
+
+/// `JACOBI_SYNC_UPLOADS=1`: every upload waits for its transfer (the behaviour before 0.1.6).
+fn sync_uploads() -> bool {
+    static SYNC: OnceLock<bool> = OnceLock::new();
+    *SYNC.get_or_init(|| std::env::var("JACOBI_SYNC_UPLOADS").is_ok_and(|v| v == "1"))
+}
 
 #[derive(Clone, Copy)]
 pub struct Api {
@@ -809,6 +822,13 @@ impl Client {
         self.buffer_from_host_on_device(data, ty, dims, 0)
     }
 
+    /// Uploads `data` to device `device_idx` and returns the buffer without waiting for the
+    /// transfer: the plugin copies the host bytes during the call, and the transfer runs in the
+    /// background, ordered before any computation that reads the buffer. A batch uploaded while a
+    /// step runs therefore does not wait for that step, so the next step can be dispatched at
+    /// once. Uploads over `ASYNC_UPLOAD_MAX_BYTES` (or every upload with `JACOBI_SYNC_UPLOADS=1`)
+    /// are read in place and the call returns once the transfer is done, so a large upload never
+    /// holds a second host copy.
     pub fn buffer_from_host_on_device(
         &self,
         data: &[u8],
@@ -816,6 +836,61 @@ impl Client {
         dims: &[i64],
         device_idx: usize,
     ) -> Result<Buffer> {
+        let semantics = if data.len() <= ASYNC_UPLOAD_MAX_BYTES && !sync_uploads() {
+            HOST_BUFFER_IMMUTABLE_ONLY_DURING_CALL
+        } else {
+            HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES
+        };
+        // SAFETY: the done event is awaited before `data` is released (at once for
+        // `HOST_BUFFER_IMMUTABLE_ONLY_DURING_CALL`, whose bytes the plugin has copied when the call
+        // returns).
+        let (buf, done) =
+            unsafe { self.transfer_from_host(data, ty, dims, device_idx, semantics)? };
+        done.wait()?;
+        Ok(buf)
+    }
+
+    /// Uploads `data` to device `device_idx` read in place: no host copy is made and nothing is
+    /// waited for. Returns the buffer and the event after which the plugin no longer reads `data`
+    /// (the transfer is done; like every transfer, it runs in order with the device's work).
+    ///
+    /// # Safety
+    ///
+    /// `data` must stay alive and unchanged until the returned event is ready (or has been
+    /// waited on or dropped, which waits).
+    pub unsafe fn buffer_from_host_in_place(
+        &self,
+        data: &[u8],
+        ty: BufferType,
+        dims: &[i64],
+        device_idx: usize,
+    ) -> Result<(Buffer, PendingEvent)> {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            self.transfer_from_host(
+                data,
+                ty,
+                dims,
+                device_idx,
+                HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES,
+            )
+        }
+    }
+
+    /// `PJRT_Client_BufferFromHostBuffer` with `semantics`, returning the buffer and its
+    /// `done_with_host_buffer` event unawaited.
+    ///
+    /// # Safety
+    ///
+    /// `data` must stay alive and unchanged until the returned event is ready.
+    unsafe fn transfer_from_host(
+        &self,
+        data: &[u8],
+        ty: BufferType,
+        dims: &[i64],
+        device_idx: usize,
+        semantics: c_uint,
+    ) -> Result<(Buffer, PendingEvent)> {
         let devs = self.addressable_devices()?;
         let device = *devs.get(device_idx).ok_or_else(|| {
             Error::msg(format!(
@@ -824,8 +899,8 @@ impl Client {
                 devs.len()
             ))
         })?;
-        // SAFETY: `self.raw.ptr` and `device` are live PJRT handles; `data` and `dims` stay live
-        // until `await_event(args.done_with_host_buffer)` completes as required by host buffer semantics.
+        // SAFETY: `self.raw.ptr` and `device` are live PJRT handles; `dims` outlives the call and
+        // the caller keeps `data` alive until the returned done event is ready.
         unsafe {
             let transfer_fn = self
                 .raw
@@ -845,7 +920,7 @@ impl Client {
                 num_dims: dims.len(),
                 byte_strides: ptr::null(),
                 num_byte_strides: 0,
-                host_buffer_semantics: HOST_BUFFER_IMMUTABLE_UNTIL_TRANSFER_COMPLETES,
+                host_buffer_semantics: semantics,
                 device,
                 memory: ptr::null_mut(),
                 device_layout: ptr::null_mut(),
@@ -853,9 +928,9 @@ impl Client {
                 buffer: ptr::null_mut(),
             };
             self.raw.api.check_err(transfer_fn(&mut args))?;
-            let done_res = self.raw.api.await_event(args.done_with_host_buffer);
+            let done = PendingEvent::from_raw(self.raw.api, args.done_with_host_buffer);
             if args.buffer.is_null() {
-                done_res?;
+                done.wait()?;
                 return Err(Error::msg(
                     "PJRT_Client_BufferFromHostBuffer returned null buffer",
                 ));
@@ -864,8 +939,7 @@ impl Client {
                 client: self.clone(),
                 ptr: args.buffer,
             };
-            done_res?;
-            Ok(buf)
+            Ok((buf, done))
         }
     }
 }

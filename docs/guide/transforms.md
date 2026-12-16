@@ -23,7 +23,7 @@ let pending = f.call_async(Tensor::randn(&[1024]))?;
 let out_async = pending.wait()?;
 ```
 
-Pair `call_async` with `DataLoader` or `Prefetcher::new(batch_iter, 2)` to load and preprocess the next host batch on a background thread while the accelerator runs the current step.
+`call` returns as soon as the call is queued on the device; reading an output (`item_f32`, `to_vec_f32`, ...) waits for the call that writes it, and the engine keeps each call's inputs until it has finished (up to 16 calls in flight; queuing one more waits for the oldest). `Engine::synchronize` waits for everything queued. Pair this with `DataLoader` or `Prefetcher::new(batch_iter, 2)` to load and preprocess the next host batch on a background thread while the accelerator runs the current step.
 
 `PendingCall::outputs` returns the outputs at once, before the device has produced them, together with a `CallCompletion` that waits when it is waited on or dropped. Passing those outputs to the next call queues it behind the first on the device, so a training loop can dispatch step `n + 1` before reading step `n`'s loss and the device never idles while the host logs and dispatches:
 

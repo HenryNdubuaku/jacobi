@@ -35,6 +35,13 @@ impl InputBuf {
             InputBuf::Shared(rc) => rc,
         }
     }
+
+    fn into_owned(self) -> Option<Buffer> {
+        match self {
+            InputBuf::Owned(b) => Some(b),
+            InputBuf::Shared(_) => None,
+        }
+    }
 }
 
 struct CompiledPmapEntry<O> {
@@ -433,8 +440,18 @@ where
             .iter()
             .map(|v| v.iter().map(InputBuf::as_ref).collect())
             .collect();
-        let mut all_out_bufs = engine.run_multi(&entry.executable, &per_dev_refs)?;
-        drop(owned_per_dev);
+        let (mut all_out_bufs, events) =
+            engine.run_multi_async(&entry.executable, &per_dev_refs)?;
+        drop(per_dev_refs);
+        // The outputs are returned while the call runs. The buffers made for this call alone
+        // (donated inputs, copies) are held until it is done; shared ones are released now, so a
+        // later call can take them (PJRT frees a released buffer once the calls reading it end).
+        let held: Vec<Buffer> = owned_per_dev
+            .into_iter()
+            .flatten()
+            .filter_map(InputBuf::into_owned)
+            .collect();
+        engine.hold_until_done(events, Box::new(held))?;
 
         if !entry.debug_meta.is_empty() {
             for (d, dev_out) in all_out_bufs.iter_mut().enumerate() {

@@ -196,4 +196,4 @@ for batch in loader.iter_epoch_from(epoch, resume_batch) {
 }
 ```
 
-The loader builds host batches; copying one to the device takes the host as long as the transfer. To overlap that with computation too, dispatch the step with `call_async` and upload the next batch before waiting on it (see [Transforms](transforms.md)), or dispatch step `n + 1` from step `n`'s pending outputs so the device always has queued work.
+The loader builds host batches. Uploads and calls return without waiting for the device: an upload runs after the work already queued, and a call's outputs come back while it runs, so the loop can upload the next batches and dispatch step `n + 1` before reading step `n`'s loss, and the device always has queued work (see [Transforms](transforms.md)). Upload large inputs with `Tensor::from_host_owned_on`, which hands the `HostTensor` to the transfer instead of copying it on the host.

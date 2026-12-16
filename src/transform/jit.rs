@@ -29,6 +29,13 @@ impl InputBuf {
             InputBuf::Shared(rc) => rc,
         }
     }
+
+    fn into_owned(self) -> Option<Buffer> {
+        match self {
+            InputBuf::Owned(b) => Some(b),
+            InputBuf::Shared(_) => None,
+        }
+    }
 }
 
 struct CompiledEntry<O> {
@@ -480,8 +487,31 @@ where
         })
     }
 
+    /// Runs the compiled function on `input` and returns its outputs without waiting for the
+    /// device: they become ready when the computation is done, a call that reads them is queued
+    /// behind it, and reading one on the host waits for it. A training loop that reads step `n`'s
+    /// loss after calling step `n + 1` so keeps the device busy while the host prepares the next
+    /// step. With debug prints or NaN checks on, waits for the call and checks its outputs.
     pub fn call(&self, input: I) -> Result<O> {
-        self.call_async(input)?.wait()
+        let pending = self.call_async(input)?;
+        if !pending.debug_meta.is_empty() || crate::ir::trace::debug_nans_enabled() {
+            return pending.wait();
+        }
+        let engine = pending.engine.clone();
+        let (out, done) = pending.outputs()?;
+        // The buffers made for this call alone (donated inputs, copies) are held until it is
+        // done; shared ones are released now, so a later call can take them (PJRT frees a
+        // released buffer once the calls reading it end).
+        let CallCompletion {
+            _input_buffers,
+            event,
+        } = done;
+        let held: Vec<Buffer> = _input_buffers
+            .into_iter()
+            .filter_map(InputBuf::into_owned)
+            .collect();
+        engine.hold_until_done(event.into_iter().collect(), Box::new(held))?;
+        Ok(out)
     }
 
     pub fn compile_for(&self, example: &I) -> Result<String> {

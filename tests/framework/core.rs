@@ -1124,6 +1124,92 @@ fn lazy_eager_varying_scalars_cap_rollback_rng_and_engine_switch() -> Result<()>
 }
 
 #[test]
+fn uploads_copy_the_host_data_before_returning() -> Result<()> {
+    init_cpu();
+    // Uploads return before their transfers finish, so the host data may change or be freed at
+    // once: every tensor keeps the values it was uploaded with.
+    let mut tensors = Vec::new();
+    let mut want = Vec::new();
+    for i in 0..16 {
+        let mut data: Vec<f32> = (0..4096).map(|j| (i * 4096 + j) as f32).collect();
+        tensors.push(Tensor::from_f32_on(&data, &[64, 64], 0)?);
+        want.push(data.iter().map(|&v| v as f64).sum::<f64>());
+        data.iter_mut().for_each(|v| *v = -1.0);
+        drop(data);
+    }
+    for (t, w) in tensors.iter().zip(&want) {
+        let got = t.to_f64().sum().item_f64()?;
+        assert!(
+            (got - w).abs() < 1e-6 * w.abs().max(1.0),
+            "{got} against {w}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn calls_return_while_running_and_chain_in_order() -> Result<()> {
+    init_cpu();
+    // Calls return their outputs before the device finishes them; each call reads the previous
+    // one's donated output, far more calls than are held in flight at once.
+    let step = jit(|x: Tensor| &x * 0.5 + 1.0);
+    let mut x = Tensor::from_f32(&[0.0; 4096], &[64, 64]);
+    let mut want = 0.0f64;
+    for _ in 0..40 {
+        x = step.call(x)?;
+        want = want * 0.5 + 1.0;
+    }
+    assert_eq!(step.donation_copies(), 0);
+    let got = x.to_vec_f32()?;
+    assert!(
+        got.iter().all(|&v| (v as f64 - want).abs() < 1e-6),
+        "{} against {want}",
+        got[0]
+    );
+    jacobi::default_engine()?.synchronize()?;
+    Ok(())
+}
+
+#[test]
+fn a_call_reading_a_tensor_leaves_it_free_to_donate() -> Result<()> {
+    init_cpu();
+    // The first call reads `w` without taking it; the second takes it. Returning before the
+    // first finishes must not keep `w` from being donated (no copy).
+    let read = jit(|w: Tensor| w.sum()).donate(false);
+    let take = jit(|w: Tensor| &w + 1.0).donate_strict(true);
+    let w = Tensor::from_f32(&[2.0; 4096], &[64, 64]);
+    let total = read.call(w.clone())?;
+    let w = take.call(w)?;
+    assert_eq!(take.donation_copies(), 0);
+    approx_eq(total.item_f32()?, 8192.0, 1e-3);
+    approx_eq(w.sum().item_f32()?, 12288.0, 1e-3);
+    Ok(())
+}
+
+#[test]
+fn owned_uploads_are_read_in_place_until_their_transfers_finish() -> Result<()> {
+    init_cpu();
+    // Each upload hands its host data to the engine and returns at once; a computation queued
+    // before the next upload is still reading the earlier tensors.
+    let step = jit(|(x, y): (Tensor, Tensor)| &x * 2.0 + &y);
+    let n = 1 << 16;
+    let mut acc = Tensor::from_f32(&vec![0.0; n], &[n]);
+    let mut want = vec![0.0f32; n];
+    // 16 doublings of values under 101 stay exact in f32.
+    for i in 0..16 {
+        let data: Vec<f32> = (0..n).map(|j| ((i * 7 + j) % 101) as f32).collect();
+        for (w, d) in want.iter_mut().zip(&data) {
+            *w = *w * 2.0 + d;
+        }
+        let y = Tensor::from_host_owned_on(HostTensor::from_f32(data, vec![n])?, 0)?;
+        acc = step.call((acc, y))?;
+    }
+    assert_eq!(acc.to_vec_f32()?, want);
+    jacobi::default_engine()?.synchronize()?;
+    Ok(())
+}
+
+#[test]
 fn direct_device_upload_half_and_module_to_device() -> Result<()> {
     init_cpu();
     let host = HostTensor::from_f32(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2])?;
