@@ -1210,6 +1210,32 @@ fn owned_uploads_are_read_in_place_until_their_transfers_finish() -> Result<()> 
 }
 
 #[test]
+fn recycled_buffers_reuse_finished_owned_uploads_and_come_back_zeroed() -> Result<()> {
+    init_cpu();
+    // Each buffer goes to an owned upload and is read back (so its transfer is done); the upload
+    // after it hands its memory back, and a later `recycled_bf16` of that length reuses it.
+    let n = (1 << 16) + 3;
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..8 {
+        let mut data = jacobi::recycled_bf16(n);
+        assert!(data.len() == n && data.iter().all(|&b| b == 0));
+        seen.insert(data.as_ptr() as usize);
+        let v = i as f32 + 1.0;
+        data.fill(jacobi::runtime::f32_to_bf16(v));
+        let t = Tensor::from_host_owned_on(HostTensor::from_bf16(data, vec![n])?, 0)?;
+        assert_eq!(t.to_vec_f32()?, vec![v; n]);
+    }
+
+    assert!(
+        seen.len() < 8,
+        "no buffer was reused: {} distinct",
+        seen.len()
+    );
+    jacobi::default_engine()?.synchronize()?;
+    Ok(())
+}
+
+#[test]
 fn direct_device_upload_half_and_module_to_device() -> Result<()> {
     init_cpu();
     let host = HostTensor::from_f32(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2])?;

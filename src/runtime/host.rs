@@ -1,4 +1,6 @@
 use std::fmt;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{Error, Result};
 use crate::ir::graph::Dtype;
@@ -485,6 +487,51 @@ impl HostTensor {
             HostData::U32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
             HostData::Bool(v) => v.iter().map(|&x| x as u8).collect(),
         }
+    }
+}
+
+/// Buffers of finished owned uploads ([`crate::Tensor::from_host_owned_on`]), kept for
+/// [`recycled_bf16`] once a caller has asked for one.
+static SPENT: Mutex<Vec<Vec<u16>>> = Mutex::new(Vec::new());
+static RECYCLING: AtomicBool = AtomicBool::new(false);
+/// The most spent buffers kept; more are freed.
+const SPENT_KEPT: usize = 64;
+
+/// A zeroed bf16 buffer of `len` elements, reusing the memory of a finished owned upload of the
+/// same length when there is one. A loop that builds a large input every step and hands it to
+/// [`crate::Tensor::from_host_owned_on`] then refills the same memory: a fresh buffer is mapped
+/// and faulted in by whoever fills it, and unmapped on the thread that drives the devices when
+/// its transfer is done, which costs a busy multi-threaded process tens of milliseconds a step.
+pub fn recycled_bf16(len: usize) -> Vec<u16> {
+    RECYCLING.store(true, Ordering::Relaxed);
+    let reused = {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        spent
+            .iter()
+            .rposition(|v| v.len() == len)
+            .map(|i| spent.swap_remove(i))
+    };
+
+    match reused {
+        Some(mut v) => {
+            v.fill(0);
+            v
+        }
+        None => vec![0u16; len],
+    }
+}
+
+/// Keeps the buffer of a finished owned upload for [`recycled_bf16`] once that is in use, and
+/// frees it otherwise.
+pub(crate) fn recycle(host: HostTensor) {
+    if !RECYCLING.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let HostData::BF16(v) = host.data else { return };
+    let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.len() < SPENT_KEPT {
+        spent.push(v);
     }
 }
 

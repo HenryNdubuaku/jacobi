@@ -16,7 +16,7 @@ pub use engine::{
     set_engine, upload_device, use_backend,
 };
 pub(crate) use host::slice_as_bytes;
-pub use host::{HostData, HostTensor, bf16_to_f32, f32_to_bf16};
+pub use host::{HostData, HostTensor, bf16_to_f32, f32_to_bf16, recycled_bf16};
 
 static DETERMINISTIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

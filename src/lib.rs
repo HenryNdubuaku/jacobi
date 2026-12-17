@@ -74,7 +74,7 @@ pub use runtime::{
     MemoryStats, Prefetcher, StageFactory, StageStream, all_memory_stats, backend_name,
     default_engine, deterministic, devices, init_distributed, installed_accelerator, memory_stats,
     memory_stats_on, num_devices, num_global_devices, num_processes, on_device, process_index,
-    set_deterministic, set_engine, upload_device, use_backend,
+    recycled_bf16, set_deterministic, set_engine, upload_device, use_backend,
 };
 pub use tensor::{Tensor, einsum, einsum_in};
 pub use transform::{

@@ -834,7 +834,13 @@ impl Engine {
                 _hold: Box::new(host),
             });
         }
-        drop(finished);
+        // finished uploads' buffers go back to `recycled_bf16` when it is in use
+        for InFlight { _hold, .. } in finished {
+            if let Ok(host) = _hold.downcast::<HostTensor>() {
+                super::host::recycle(*host);
+            }
+        }
+
         Ok(buf)
     }
 
